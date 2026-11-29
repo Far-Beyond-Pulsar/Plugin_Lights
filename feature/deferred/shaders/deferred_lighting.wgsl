@@ -1333,25 +1333,27 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
     }
     let V = normalize(eye - world_pos);
     let NdV = max(dot(N, V), 0.0);
-    let F_ibl = bsdf_fresnel_roughness(NdV, F0, roughness);
     let R = reflect(-V, N);
+    // What the specular lobe makes of radiance arriving along it (the split
+    // sum): the probes' and every layer's radiance alike.
+    let env_brdf = bsdf_environment_split_sum(NdV, roughness);
+    let lobe = F0 * env_brdf.x + env_brdf.y;
 
     var spec_ind = vec3<f32>(0.0);
     if globals.enable_env_reflections != 0u {
         let env_lod = roughness * ENV_MAX_LOD;
         let env_sample = sample_reflection_environment(world_pos, R, env_lod);
-        let env_brdf = bsdf_environment_split_sum(NdV, roughness);
-        spec_ind = env_sample * (F0 * env_brdf.x + env_brdf.y);
+        spec_ind = env_sample * lobe;
     }
 
     // Screen-space hits are of the host's view; a remapped pixel has none of its own.
     if !remapped && globals.enable_reflections != 0u && ssr_hit.a > 0.0 {
-        spec_ind = spec_ind * (1.0 - ssr_hit.a) + ssr_hit.rgb * F_ibl;
+        spec_ind = spec_ind * (1.0 - ssr_hit.a) + ssr_hit.rgb * lobe;
     }
 
     let planar_hit = indirect_specular_at(specular_layer_1, uv);
     if !remapped && globals.enable_reflections != 0u && planar_hit.a > 0.0 {
-        spec_ind = spec_ind * (1.0 - planar_hit.a) + planar_hit.rgb * F_ibl;
+        spec_ind = spec_ind * (1.0 - planar_hit.a) + planar_hit.rgb * lobe;
     }
 
     let contribution = spec_ind * ao_combined;
