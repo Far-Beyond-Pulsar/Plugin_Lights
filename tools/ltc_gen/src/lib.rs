@@ -1,10 +1,10 @@
 //! The lights' linearly transformed cosines (Heitz, Dupuy, Hill and Neubelt,
 //! "Real-Time Polygonal-Light Shading with Linearly Transformed Cosines",
 //! SIGGRAPH 2016), fitted here to the frame's own specular lobe
-//! (`helio_frame_api`'s `surface_bsdf.wgsl`, `bsdf_specular`: GGX with
-//! alpha = roughness^2 and its `1e-4` terms, Smith-Schlick masking with
-//! `k = (roughness + 1)^2 / 8`), so the closed form integrates the lobe the
-//! lighting evaluates and not a textbook GGX. Our own fit, written from the
+//! (`helio_frame_api`'s `surface_bsdf.wgsl`, `bsdf_specular`: GGX of width
+//! alpha = roughness^2, never below the contract's `BSDF_MIN_ALPHA`
+//! ([`MIN_ALPHA`]), with Smith's height-correlated masking-shadowing), so
+//! the closed form integrates the lobe the lighting evaluates. Our own fit, written from the
 //! paper's method; no third party's table or code.
 //!
 //! For each roughness `r` (columns) and view `cos_o = 1 - v^2` (rows, `v`
@@ -110,24 +110,29 @@ fn inverse(m: &M3) -> M3 {
     ]
 }
 
-/// The frame's specular lobe times the cosine, Fresnel 1: `bsdf_specular`
-/// (isotropic) term for term.
+/// The frame's narrowest lobe (`surface_bsdf.wgsl`'s `BSDF_MIN_ALPHA`).
+pub const MIN_ALPHA: f64 = 0.002025;
+
+/// The lobe's width at `roughness` (`bsdf_alphas`, isotropic).
+pub fn alpha_of(roughness: f64) -> f64 {
+    (roughness * roughness).max(MIN_ALPHA)
+}
+
+/// The frame's specular lobe times the cosine, Fresnel 1 (`bsdf_specular`,
+/// isotropic): `D V cos_i`, GGX's `D` and Smith's height-correlated
+/// `V = G2 / (4 n.wo n.wi) = 1 / (2 (n.wi |A wo| + n.wo |A wi|))`.
 pub fn lobe(roughness: f64, wo: V3, wi: V3) -> f64 {
     let cos_i = wi[2];
-    if cos_i <= 0.0 {
+    if cos_i <= 0.0 || wo[2] <= 0.0 {
         return 0.0;
     }
-    let cos_o = wo[2].max(0.0);
+    let a = alpha_of(roughness);
     let h = normalize(add(wo, wi));
-    let cos_h = h[2].max(0.0);
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let e = cos_h * cos_h * (a2 - 1.0) + 1.0;
-    let d = a2 / (PI * e * e + 0.0001);
-    let r = roughness + 1.0;
-    let k = r * r / 8.0;
-    let g = cos_o / (cos_o * (1.0 - k) + k + 0.0001) * (cos_i / (cos_i * (1.0 - k) + k + 0.0001));
-    d * g / (4.0 * cos_o * cos_i + 0.0001) * cos_i
+    let e = (h[0] * h[0] + h[1] * h[1]) / (a * a) + h[2] * h[2];
+    let d = 1.0 / (PI * a * a * e * e);
+    let width = |w: V3| (a * a * (w[0] * w[0] + w[1] * w[1]) + w[2] * w[2]).sqrt();
+    let v = 0.5 / (cos_i * width(wo) + wo[2] * width(wi));
+    d * v * cos_i
 }
 
 /// Schlick's `(1 - wo.h)^5`, the share of `f90` in the Fresnel term.
@@ -239,8 +244,7 @@ const SHIFTS: [[f64; 2]; 3] = [
 ];
 
 /// One entry's lobe: roughness, view, and the width its visible normals are
-/// drawn with (wide enough for the frame's lobe, whose `1e-4` term flattens
-/// the peak of a smooth one to about 0.075 in sine).
+/// drawn with (the lobe's own).
 struct Lobe {
     roughness: f64,
     wo: V3,
@@ -253,7 +257,7 @@ impl Lobe {
         Lobe {
             roughness,
             wo: [sin_o, 0.0, cos_o],
-            alpha: (roughness * roughness).max(0.08),
+            alpha: alpha_of(roughness),
         }
     }
 
@@ -419,7 +423,7 @@ pub fn fit(roughness: f64, cos_o: f64, start: [f64; 4], isotropic: bool) -> Entr
         // width about its mean direction, no shear), each search restarted
         // once from where it stopped (Nelder-Mead stalls on a collapsed
         // simplex): the best.
-        let width = (roughness * roughness).max(0.02);
+        let width = alpha_of(roughness);
         let fresh = [width, width, 0.0, mean_beta];
         let mut best: Option<(Vec<f64>, f64)> = None;
         for from in [start, fresh] {
