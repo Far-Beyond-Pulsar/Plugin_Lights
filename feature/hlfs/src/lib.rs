@@ -15,6 +15,8 @@
 
 pub mod feature;
 pub use feature::{HlfsFeature, HLFS, HLFS_FXAA};
+mod settings;
+pub use settings::{ManyLightSettings, MANY_LIGHTS};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::graph::{ResourceBuilder, ResourceSize};
@@ -173,7 +175,7 @@ impl HlfsConfig {
             ..Self::default()
         }
     }
-    fn normalized(mut self) -> Self {
+    pub(crate) fn normalized(mut self) -> Self {
         self.samples_per_pixel = self.samples_per_pixel.clamp(1, 4);
         self.candidates_per_sample = self.candidates_per_sample.clamp(1, 16);
         self.sample_scale = self.sample_scale.clamp(1, 2);

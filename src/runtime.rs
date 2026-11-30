@@ -35,6 +35,12 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         group: &helio_light_api::SHADOWS,
     });
 
+    // The project's `many_lights` settings group (the HLFS pipelines' quality).
+    p.add(SettingsGroupRegistration {
+        origin: p.origin(),
+        group: &lights_component::MANY_LIGHTS,
+    });
+
     // The lights' join: the light list, its directional light and the editor's
     // light icons, after the meshes' join (a light reads no mesh row, but the
     // meshes' join is the group's first by convention).

@@ -80,8 +80,20 @@ impl Feature for HlfsFeature {
                         .copied()
                         .unwrap_or_default()
                         .quality;
-                    let mut pass =
-                        HlfsPass::new(build.env.device, queue, iw, ih, build.env.scene_format());
+                    let config = build
+                        .env
+                        .setting::<crate::ManyLightSettings>()
+                        .copied()
+                        .unwrap_or_default()
+                        .config;
+                    let mut pass = HlfsPass::with_config(
+                        build.env.device,
+                        queue,
+                        iw,
+                        ih,
+                        build.env.scene_format(),
+                        config,
+                    );
                     pass.set_shadow_quality(quality, queue);
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
