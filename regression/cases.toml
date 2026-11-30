@@ -1,0 +1,219 @@
+# The lights plugin's render regression cases: Pulsar-Native's
+# `tools/render_regress` (`just render-regress`; Pulsar
+# `.agents/RENDER_REGRESSION.md`) runs each as its own GPU run of a
+# lights-examples executable and measures its frames. `refs/<case>/` holds the
+# stored values (`expect.toml`: reference, noise floor, tolerance) and the
+# reduced reference images; `render_regress bless <case>` refreshes them.
+#
+# Placeholders: {out} the run's folder, {cache} the case's persistent working
+# folder, {repo} the checkout, {plugin} this plugin's folder. The captures
+# render at a fixed 1/60 s step counted from the first frame with no pipeline
+# compile in flight (`helio_capture::SurfaceCapture`); the city and its lights
+# are seeded and written once, the camera still.
+
+[[case]]
+name = "lights_many_path_traced_1k"
+guards = """
+The reference `lights_many_1k` is measured against: Helio's reference
+path tracer (helio-pass-reference) at one bounce (`max_depth` 1: direct light,
+with every light's shadow ray), its image (debug view 62) summed over 2400
+frames. Refreshed only when the path tracer, the lights' sampler or the city
+changes."""
+exe = "light_benchmark"
+package = "lights-examples"
+reference_only = true
+runs = 1
+timeout_s = 2400
+env = { HELIO_LIGHT_COUNT = "1000", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "2400" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f.png"
+
+[[case]]
+name = "lights_many_1k"
+guards = """
+A city 2 km across at night lit by 1,000 street lights (point and spot, the
+lights' total power fixed: the more lights, the fainter each), the lights'
+`light_benchmark`: 16 frames from frame 600, the lit image (no GI, no sky
+light: direct light alone) against its stored image and against the reference
+path tracer's direct light. Catches lights dropped by the tile lists' cap or
+the faint-light cut, a falloff or spot cone change, light lost to the lights'
+culling, and (reported) what the light passes cost as lights grow (the light join runs once,
+before the frames timed)."""
+exe = "light_benchmark"
+package = "lights-examples"
+timeout_s = 900
+env = { HELIO_LIGHT_COUNT = "1000", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "path_traced"
+id = "lit_pt"
+frames = "f_*.png"
+reference = "lights_many_path_traced_1k"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "light_cull_ms"
+prefix = "[timings] LightCull "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "deferred_light_ms"
+prefix = "[timings] DeferredLight "
+report_only = true
+
+[[case]]
+name = "lights_many_path_traced_10k"
+guards = """
+The reference `lights_many_10k` is measured against: Helio's reference
+path tracer (helio-pass-reference) at one bounce (`max_depth` 1: direct light,
+with every light's shadow ray), its image (debug view 62) summed over 2400
+frames. Refreshed only when the path tracer, the lights' sampler or the city
+changes."""
+exe = "light_benchmark"
+package = "lights-examples"
+reference_only = true
+runs = 1
+timeout_s = 2400
+env = { HELIO_LIGHT_COUNT = "10000", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "2400" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f.png"
+
+[[case]]
+name = "lights_many_10k"
+guards = """
+A city 2 km across at night lit by 10,000 street lights (point and spot, the
+lights' total power fixed: the more lights, the fainter each), the lights'
+`light_benchmark`: 16 frames from frame 600, the lit image (no GI, no sky
+light: direct light alone) against its stored image and against the reference
+path tracer's direct light. Catches lights dropped by the tile lists' cap or
+the faint-light cut, a falloff or spot cone change, light lost to the lights'
+culling, and (reported) what the light passes cost as lights grow (the light join runs once,
+before the frames timed)."""
+exe = "light_benchmark"
+package = "lights-examples"
+timeout_s = 900
+env = { HELIO_LIGHT_COUNT = "10000", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "path_traced"
+id = "lit_pt"
+frames = "f_*.png"
+reference = "lights_many_path_traced_10k"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "light_cull_ms"
+prefix = "[timings] LightCull "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "deferred_light_ms"
+prefix = "[timings] DeferredLight "
+report_only = true
+
+[[case]]
+name = "lights_many_path_traced_50k"
+guards = """
+The reference `lights_many_50k` is measured against: Helio's reference
+path tracer (helio-pass-reference) at one bounce (`max_depth` 1: direct light,
+with every light's shadow ray), its image (debug view 62) summed over 2400
+frames. Refreshed only when the path tracer, the lights' sampler or the city
+changes."""
+exe = "light_benchmark"
+package = "lights-examples"
+reference_only = true
+runs = 1
+timeout_s = 2400
+env = { HELIO_LIGHT_COUNT = "50000", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "2400" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f.png"
+
+[[case]]
+name = "lights_many_50k"
+guards = """
+A city 2 km across at night lit by 50,000 street lights (point and spot, the
+lights' total power fixed: the more lights, the fainter each), the lights'
+`light_benchmark`: 16 frames from frame 600, the lit image (no GI, no sky
+light: direct light alone) against its stored image and against the reference
+path tracer's direct light. Catches lights dropped by the tile lists' cap or
+the faint-light cut, a falloff or spot cone change, light lost to the lights'
+culling, and (reported) what the light passes cost as lights grow (the light join runs once,
+before the frames timed)."""
+exe = "light_benchmark"
+package = "lights-examples"
+timeout_s = 900
+env = { HELIO_LIGHT_COUNT = "50000", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "path_traced"
+id = "lit_pt"
+frames = "f_*.png"
+reference = "lights_many_path_traced_50k"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "light_cull_ms"
+prefix = "[timings] LightCull "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "deferred_light_ms"
+prefix = "[timings] DeferredLight "
+report_only = true
