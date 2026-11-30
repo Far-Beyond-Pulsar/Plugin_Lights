@@ -44,8 +44,6 @@ pub static SHADOWS: Group = Group {
                 choice("512", "512"),
                 choice("1024", "1024"),
                 choice("2048", "2048"),
-                choice("4096", "4096"),
-                choice("8192", "8192"),
             ],
             "2048",
             "Largest shadow tile a light gets",
@@ -54,7 +52,7 @@ pub static SHADOWS: Group = Group {
             "updates_per_frame",
             "Shadow Updates per Frame",
             "Shadows",
-            (1, 1024),
+            (3, 1024),
             32,
             "Shadow faces redrawn a frame at most",
         ),
@@ -139,6 +137,33 @@ mod tests {
             format!("{:?}", ShadowSettings::from_settings(&SHADOWS.defaults())),
             format!("{:?}", ShadowSettings::default())
         );
+    }
+
+    /// A value the settings screen accepts must be one the shadow budget
+    /// accepts: a rejected budget fails the shadow nodes' graph build.
+    #[test]
+    fn every_value_a_host_may_set_is_a_valid_budget() {
+        use helio_settings::{Kind, Value};
+        for setting in SHADOWS.settings {
+            let extremes: Vec<Value> = match setting.kind {
+                Kind::Toggle => vec![Value::Bool(false), Value::Bool(true)],
+                Kind::Number { min, max, .. } => vec![Value::Number(min), Value::Number(max)],
+                Kind::Integer { min, max } => {
+                    vec![Value::Number(min as f64), Value::Number(max as f64)]
+                }
+                Kind::Choice(options) => options
+                    .iter()
+                    .map(|option| Value::Text(option.value.into()))
+                    .collect(),
+                Kind::Color => Vec::new(),
+            };
+            for value in extremes {
+                let settings = SHADOWS.resolve(|key| (key == setting.key).then(|| value.clone()));
+                if let Err(reason) = ShadowSettings::from_settings(&settings).atlas(16_384) {
+                    panic!("`{}` = {value:?}: {reason}", setting.key);
+                }
+            }
+        }
     }
 
     #[test]
