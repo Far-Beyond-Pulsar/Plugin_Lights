@@ -62,7 +62,8 @@ const GRID_GLOBALS: &str = "light_sample_grid_globals";
 const GRID_PARAMS: &str = "light_sample_grid_params";
 
 /// The snippets `light_sampler.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
+    helio_frame_api::sampling::HASH_SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
     helio_light_api::LIGHT_INCIDENCE_SNIPPET,
     SKY_SNIPPET,
