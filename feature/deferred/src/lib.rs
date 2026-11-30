@@ -30,11 +30,12 @@ pub use gpu_types::*;
 /// (their pipeline layouts; a test counts them).
 ///
 /// Base lighting uses nine G-buffer inputs (the depth and the sun's
-/// visibility included) and four scene textures (the dynamic and static
-/// shadow atlases, the IES profiles, the shadow transmittance). Reflection
+/// visibility included) and five scene textures (the dynamic and static
+/// shadow atlases, the IES profiles, the shadow transmittance, the shaped
+/// lights' closed-form table). Reflection
 /// composition uses five G-buffer inputs, the environment cubes, two
 /// indirect-specular layers and the transmission.
-pub const BASE_SAMPLED_TEXTURE_COUNT: u32 = 13;
+pub const BASE_SAMPLED_TEXTURE_COUNT: u32 = 14;
 pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 9;
 const _: () = assert!(BASE_SAMPLED_TEXTURE_COUNT <= 16);
 const _: () = assert!(REFLECTION_SAMPLED_TEXTURE_COUNT <= 16);
@@ -46,6 +47,8 @@ const SHADER_SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
     helio_light_api::LIGHT_INCIDENCE_SNIPPET,
+    helio_light_api::LIGHT_SHAPES_SNIPPET,
+    helio_light_api::LIGHT_LTC_SNIPPET,
     SKY_SNIPPET,
     SKY_TABLE_SNIPPET,
     helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
@@ -155,6 +158,8 @@ pub struct DeferredLightPass {
     fallback_ssr_view: wgpu::TextureView,
     fallback_planar_view: wgpu::TextureView,
     fallback_ies_view: wgpu::TextureView,
+    /// The shaped lights' closed-form table (`helio_light_api::ltc_table`).
+    ltc_table: wgpu::TextureView,
     /// The lights' IES profiles ([`helio_light_api::IesProfiles`]); the
     /// stand-in without.
     ies_profiles: Option<wgpu::TextureView>,
@@ -602,6 +607,7 @@ impl DeferredLightPass {
 
         // Without the lights' IES profiles: their stand-in (the sampler's too).
         let fallback_ies_view = helio_light_api::ies_stand_in(device, queue);
+        let ltc_table = helio_light_api::ltc_table(device, queue);
         let ies_sampler = helio_light_api::ies_sampler(device);
 
         let fallback_reflection_captures = device.create_buffer(&wgpu::BufferDescriptor {
@@ -704,6 +710,7 @@ impl DeferredLightPass {
             fallback_ssr_view,
             fallback_planar_view,
             fallback_ies_view,
+            ltc_table,
             ies_profiles: None,
             ies_sampler,
             debug_mode: 0,
@@ -1114,6 +1121,7 @@ impl RenderPass for DeferredLightPass {
                         binding: 21,
                         resource: wgpu::BindingResource::Sampler(&self.fallback_env_sampler),
                     },
+                    texture_view_entry(22, &self.ltc_table),
                 ],
             }));
             self.bind_group_2_key = Some(scene_key);
@@ -1754,6 +1762,8 @@ fn base_group_2_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         },
+        // The shaped lights' closed-form table (binding 22).
+        helio_light_api::ltc_table_layout_entry(22, wgpu::ShaderStages::FRAGMENT),
     ]
 }
 

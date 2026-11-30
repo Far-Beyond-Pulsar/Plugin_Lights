@@ -327,7 +327,7 @@ fn compute_shadow_matrices(@builtin(global_invocation_id) gid: vec3u) {
     if light.color_intensity.w <= 0.0 || light.shadow_index == 0xFFFFFFFFu { return; }
 
     // Compute matrices based on light type
-    if light.light_type == LIGHT_POINT {
+    if light_shadow_is_cube(light) {
         compute_point_light_matrices(light_idx, light.position_range.xyz, light.position_range.w);
     } else if light.light_type == LIGHT_DIRECTIONAL {
         compute_directional_cascades(light_idx, light.direction_outer.xyz);

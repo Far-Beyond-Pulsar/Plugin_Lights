@@ -1,5 +1,6 @@
 # lights plugin, level editor UI - ar
 
 LevelEditor.Create.DirectionalLight: "ضوء اتجاهي"
+LevelEditor.Create.RectLight: "ضوء مستطيل"
 LevelEditor.Create.PointLight: "ضوء نقطي"
 LevelEditor.Create.SpotLight: "ضوء موجّه"

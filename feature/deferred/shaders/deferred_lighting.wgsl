@@ -6,6 +6,8 @@
 //!use frame_indirect_specular
 //!use light_list
 //!use light_incidence
+//!use light_shapes
+//!use light_ltc
 //!use shadow_atlas
 
 //! Deferred lighting pass.
@@ -192,6 +194,9 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 @group(2) @binding(17) var planar_sampler: sampler;
 // IES light profile textures (R8Unorm, 256×256 per slice, C type angular distribution)
 @group(2) @binding(18) var ies_textures: texture_2d_array<f32>;
+// The closed form's table (`helio_light_api::ltc_table`): a shaped light's
+// linearly transformed cosines (`light_ltc`).
+@group(2) @binding(22) var ltc_table: texture_2d_array<f32>;
 @group(2) @binding(19) var ies_sampler: sampler;
 // Coloured transmittance of translucent shadow casters (stained glass), stored
 // as complements: rgb = 1 - T, a = 1 - light-space depth of the nearest pane.
@@ -524,7 +529,7 @@ fn light_transmittance(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>) -> ve
     let biased_pos = world_pos + N * NORMAL_OFFSET_SCALE * (1.0 - NdotL);
 
     var layer = light.shadow_index;
-    if light.light_type == 1u {
+    if light_shadow_is_cube(light) {
         layer = light.shadow_index + point_light_face(biased_pos - light.position_range.xyz);
     } else if light.light_type == 0u {
         let dist   = length(world_pos - cameras[0].position_near.xyz);
@@ -576,7 +581,7 @@ fn raster_shadow_factor(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>, frag
     let biased_pos    = world_pos + normal_offset;
 
     var layer: u32;
-    if light.light_type > 0u && light.light_type < 2u {  // Point light (type 1)
+    if light_shadow_is_cube(light) {  // A point or area light: six faces
         let to_frag = biased_pos - light.position_range.xyz;
         layer = light.shadow_index + point_light_face(to_frag);
         return sample_cascade_shadow(layer, 0u, 1.0, biased_pos, frag_coord, frame);
@@ -1096,6 +1101,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 let dist = length(light.position_range.xyz - world_pos);
                 if dist > light.position_range.w { continue; }
             }
+            // A rect, disk, sphere or tube light (not a point): shaded over
+            // its shape by its closed form (`light_ltc`), shadowed at its
+            // centre. Part of a shape can rise above a surface its centre is
+            // below, so no side is skipped for it.
+            let shaped = light.light_type != 0u && light_has_extent(light);
             // A surface facing away from the light receives nothing from it:
             // `bsdf_eval` is exactly zero whenever N·L <= 0 on a one-sided
             // surface, so its shadow and transmittance lookups cannot change
@@ -1111,8 +1121,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             // Two-sided foliage takes light from behind through itself
             // (`SURFACE_FLAG_TWO_SIDED`), shadowed as its back face.
             let back = dot(N, to_light_dir) < -1e-4;
-            if back && !two_sided { continue; }
-            let N_lit = select(N, -N, back);
+            if back && !two_sided && !shaped { continue; }
+            let N_lit = select(N, -N, back && two_sided);
             // Local shadow maps are light-relative and can be sampled in
             // content space. Directional cascades and screen contact shadows
             // are built around the primary eye.
@@ -1141,11 +1151,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             // surface returns it (`bsdf_eval`, the frame's one BSDF: a
             // two-sided surface's back passes `subsurface_color / pi`). A
             // subsurface surface lets some light past its shadow.
+            let visible = select(sf, mix(sf, 1.0, 0.3), has_subsurface && !back);
+            if shaped {
+                Lo += transmit * light_ltc(light, world_pos, lit_surface, V) * visible;
+                continue;
+            }
             let incidence = light_incidence(light, world_pos, eye);
             // Light too faint to see is skipped (the lighting's cut before
             // the BSDF moved to the frame; light_forward's too).
             if !back && all(incidence.radiance < vec3<f32>(0.002)) { continue; }
-            let visible = select(sf, mix(sf, 1.0, 0.3), has_subsurface && !back);
             Lo += transmit * bsdf_eval_prepared(lit, V, incidence.L) * incidence.radiance * visible;
         }
     }

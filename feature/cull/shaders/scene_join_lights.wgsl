@@ -1,6 +1,7 @@
 // Light join: one thread per light-instance row. A placed, enabled light is
 // copied to the same row of the output with its position at the owner's
-// position and its direction the owner's rotation of -Y; every other row
+// position and its direction and tangent (a rect's width, a tube's axis)
+// turned by the owner's rotation; every other row
 // stays zero (zero color and intensity: no light). Editor billboards are
 // written alongside when enabled.
 
@@ -66,6 +67,7 @@ fn cs_join_lights(@builtin(global_invocation_id) gid: vec3<u32>) {
     let direction = object_rotation(t) * local_direction;
     light.position_range = vec4<f32>(relative, light.position_range.w);
     light.direction_outer = vec4<f32>(direction, light.direction_outer.w);
+    light.tangent = vec4<f32>(object_rotation(t) * light.tangent.xyz, light.tangent.w);
     var space = 0u;
     if index < arrayLength(&object_spaces) {
         space = object_spaces[index];
