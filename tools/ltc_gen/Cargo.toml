@@ -1,0 +1,9 @@
+[package]
+name = "lights_ltc_gen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Fits the lights' linearly transformed cosines (Heitz et al. 2016) to the frame's specular lobe and writes the table the closed form reads (helio_light_api::ltc), deterministically"
+license = "MPL-2.0"
+
+[dependencies]

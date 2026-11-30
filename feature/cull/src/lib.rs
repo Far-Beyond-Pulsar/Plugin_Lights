@@ -20,8 +20,8 @@ use bytemuck::{Pod, Zeroable};
 use helio_core::graph::ResourceBuilder;
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use std::sync::{
+    atomic::{AtomicU32, AtomicU8, Ordering},
     Arc,
-    atomic::{AtomicU8, AtomicU32, Ordering},
 };
 
 // The light list and its binning are the lights' contract (the api's).

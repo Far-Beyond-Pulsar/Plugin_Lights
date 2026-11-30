@@ -25,9 +25,10 @@ fn sparse_light_ids_reach_every_tile_and_deleted_lights_disappear() {
         device.on_uncaptured_error(std::sync::Arc::new(|error| panic!("{error:?}")));
         let pass = LightCullPass::new(&device, 32, 32);
         // Above the demo's two million slots where the adapter can bind that
-        // many lights (128 B each); otherwise the highest ID it can bind, still
-        // far past any dense range (lavapipe binds 128 MB: about a million).
-        let max_lights = adapter.limits().max_storage_buffer_binding_size as u64 / 128;
+        // many lights (a light row each); otherwise the highest ID it can
+        // bind, still far past any dense range.
+        let row = crate::GPU_LIGHT_BYTES as u64;
+        let max_lights = adapter.limits().max_storage_buffer_binding_size as u64 / row;
         let high = 2_000_003u32.min((max_lights - 2) as u32);
         let buffer = |label, size, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -38,9 +39,9 @@ fn sparse_light_ids_reach_every_tile_and_deleted_lights_disappear() {
             })
         };
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        // GpuLight is 128 bytes; intensity is word 11. All other words zero
-        // describe a directional light, which must reach all four tiles.
-        let lights = buffer("sparse lights", (high as u64 + 1) * 128, usage);
+        // A light row's intensity is word 11. All other words zero describe
+        // a directional light, which must reach all four tiles.
+        let lights = buffer("sparse lights", (high as u64 + 1) * row, usage);
         let active = buffer("active IDs", (high as u64 + 2) * 4, usage);
         // Two views of the frame's camera (`GpuCameraUniforms`).
         let camera = buffer(
@@ -109,6 +110,18 @@ fn sparse_light_ids_reach_every_tile_and_deleted_lights_disappear() {
                     binding: 6,
                     resource: pass.tile_light_counts.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: pass.tile_light_offsets.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: pass.binned_tile_lights.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: pass.light_list_allocator.as_entire_binding(),
+                },
             ],
         });
         let staging = buffer(
@@ -123,7 +136,7 @@ fn sparse_light_ids_reach_every_tile_and_deleted_lights_disappear() {
                 } else {
                     0.0f32
                 };
-                queue.write_buffer(&lights, i as u64 * 128 + 44, bytemuck::bytes_of(&intensity));
+                queue.write_buffer(&lights, i as u64 * row + 44, bytemuck::bytes_of(&intensity));
             }
             let mut encoder = device.create_command_encoder(&Default::default());
             encoder.clear_buffer(&active, 0, Some(4));

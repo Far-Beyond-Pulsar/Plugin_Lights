@@ -104,7 +104,7 @@ fn score_lights(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocati
     }
     var mask=1u;
     if l.light_type==0u { mask=15u; }
-    if l.light_type==1u { mask=point_mask(l.position_range.xyz); }
+    if light_shadow_is_cube(l) { mask=point_mask(l.position_range.xyz); }
     if mask==0u { if !incumbent { return; } offscreen=true; }
     if offscreen {
         let held=committed.slots[l.shadow_index/6u];

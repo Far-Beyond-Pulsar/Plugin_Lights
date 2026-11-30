@@ -16,6 +16,8 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
     helio_light_api::LIGHT_INCIDENCE_SNIPPET,
+    helio_light_api::LIGHT_SHAPES_SNIPPET,
+    helio_light_api::LIGHT_LTC_SNIPPET,
     helio_frame_api::lighting::sky::SKY_SNIPPET,
     helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
     helio_frame_api::lighting::sun_transmittance::SNIPPET,
@@ -126,7 +128,7 @@ impl Gpu {
                     | wgpu::BufferUsages::COPY_DST,
             )
         };
-        let lights = buf(rows as u64 * 128);
+        let lights = buf(rows as u64 * helio_light_api::GPU_LIGHT_BYTES as u64);
         let matrices = buf(MAX_SHADOW_FACES as u64 * 96);
         let camera = buf(2 * std::mem::size_of::<helio_core::GpuCameraUniforms>() as u64);
         let pass = ShadowMatrixPass::new(
@@ -188,13 +190,13 @@ impl Gpu {
         staging.unmap();
         bytes
     }
-    fn run(&self, rows: &[[u32; 32]], active: &ResidencyTable) -> ResidencyTable {
+    fn run(&self, rows: &[[u32; ROW_WORDS]], active: &ResidencyTable) -> ResidencyTable {
         self.run_timed(rows, active, None)
     }
     /// `run`, its solve's GPU time written to timestamps 0 and 1 of `query`.
     fn run_timed(
         &self,
-        rows: &[[u32; 32]],
+        rows: &[[u32; ROW_WORDS]],
         active: &ResidencyTable,
         query: Option<&wgpu::QuerySet>,
     ) -> ResidencyTable {
@@ -236,8 +238,11 @@ impl Gpu {
         bytemuck::cast_slice::<u8, u32>(&self.read(&self.lights)).to_vec()
     }
 }
-fn light(x: f32, radius: f32, kind: u32) -> [u32; 32] {
-    let mut l = [0u32; 32];
+/// Words of a light row (`GpuLight`).
+const ROW_WORDS: usize = helio_light_api::GPU_LIGHT_BYTES / 4;
+
+fn light(x: f32, radius: f32, kind: u32) -> [u32; ROW_WORDS] {
+    let mut l = [0u32; ROW_WORDS];
     l[0] = x.to_bits();
     l[2] = 0.5f32.to_bits();
     l[3] = radius.to_bits();
@@ -270,7 +275,7 @@ fn no_overlap(t: &ResidencyTable, extent: u32) {
 #[test]
 fn gpu_ranking_tiers_hysteresis_fades_faces_and_fallback() {
     let mut gpu = Gpu::new(600, 64);
-    let mut rows = vec![[0u32; 32]; 600];
+    let mut rows = vec![[0u32; ROW_WORDS]; 600];
     // Hundreds of requests, including sparse rows and offscreen high intensity lights.
     for i in 0..500 {
         rows[i] = light(0., 0.01 + (i as f32) * 0.0001, 2);
@@ -293,10 +298,10 @@ fn gpu_ranking_tiers_hysteresis_fades_faces_and_fallback() {
         15,
         "nonresident preserves shadow request and RT intent"
     );
-    assert_eq!(committed[599 * 32 + 12], u32::MAX);
+    assert_eq!(committed[599 * ROW_WORDS + 12], u32::MAX);
     // Small perturbation cannot evict an incumbent; substantial change fades it first.
     gpu.params.caster_capacity = 1;
-    rows.fill([0; 32]);
+    rows.fill([0; ROW_WORDS]);
     rows[0] = light(0., 0.1, 2);
     rows[1] = light(0., 0.105, 2);
     let mut active = ResidencyTable::default();
@@ -332,7 +337,7 @@ fn gpu_ranking_tiers_hysteresis_fades_faces_and_fallback() {
     assert_eq!(replaced.residents[0].owner, 2);
     // Quantized coverage tiers and an author cap.
     gpu.params.caster_capacity = 4;
-    rows.fill([0; 32]);
+    rows.fill([0; ROW_WORDS]);
     for (i, r) in [0.08, 0.2, 0.4, 0.8].iter().enumerate() {
         rows[i] = light(0., *r, 2);
     }
@@ -358,14 +363,14 @@ fn gpu_ranking_tiers_hysteresis_fades_faces_and_fallback() {
         strength: 1.,
         ..Default::default()
     };
-    rows.fill([0; 32]);
+    rows.fill([0; ROW_WORDS]);
     rows[0] = light(0., 0.26, 2);
     rows[0][15] = 12;
     let tier = gpu.run(&rows, &active);
     assert_eq!(tier.residents[0].resolution, 256);
     assert!(tier.residents[0].target > 0);
     // Outside the receiver frustum, only the cube face pointing back toward it is resident.
-    rows.fill([0; 32]);
+    rows.fill([0; ROW_WORDS]);
     rows[0] = light(3., 2.1, 1);
     let faces = gpu.run(&rows, &ResidencyTable::default());
     let r = faces.residents.iter().find(|r| r.owner == 1).unwrap();
@@ -373,7 +378,7 @@ fn gpu_ranking_tiers_hysteresis_fades_faces_and_fallback() {
     assert_eq!(r.tiles[0].size, 0);
     assert!(r.tiles.iter().filter(|t| t.size > 0).count() < 6);
     // Explicitly disabling both caster sets yields no map; RT explicit-off stays off.
-    rows.fill([0; 32]);
+    rows.fill([0; ROW_WORDS]);
     rows[0] = light(0., 0.5, 2);
     rows[0][15] = 48 | 1;
     let disabled = gpu.run(&rows, &ResidencyTable::default());
@@ -543,7 +548,7 @@ fn gpu_ranking_prefers_the_lights_nearest_the_camera() {
     let view_proj = projection * view;
     gpu.params.view_proj = view_proj.to_cols_array();
     gpu.params.inv_view_proj = view_proj.inverse().to_cols_array();
-    let mut rows = vec![[0u32; 32]; 320];
+    let mut rows = vec![[0u32; ROW_WORDS]; 320];
     // Row i sits 2 + i/4 units in front of the camera, on the view axis.
     for (i, row) in rows.iter_mut().take(300).enumerate() {
         *row = light(0., 1.0, 2);
@@ -583,14 +588,14 @@ fn gpu_ranking_prefers_the_lights_nearest_the_camera() {
 
 /// A crowded scene facing the camera: thousands of point lights competing
 /// for 256 residents and a full atlas (`crowded_lights`).
-fn crowded_lights(gpu: &mut Gpu, rows: u32) -> Vec<[u32; 32]> {
+fn crowded_lights(gpu: &mut Gpu, rows: u32) -> Vec<[u32; ROW_WORDS]> {
     let view =
         glam::camera::rh::view::look_at_mat4(glam::Vec3::ZERO, glam::Vec3::NEG_Z, glam::Vec3::Y);
     let projection = helio_core::depth::perspective(70f32.to_radians(), 16.0 / 9.0, 0.1);
     let view_proj = projection * view;
     gpu.params.view_proj = view_proj.to_cols_array();
     gpu.params.inv_view_proj = view_proj.inverse().to_cols_array();
-    let mut lights = vec![[0u32; 32]; rows as usize];
+    let mut lights = vec![[0u32; ROW_WORDS]; rows as usize];
     for (i, row) in lights.iter_mut().enumerate() {
         let (a, b) = ((i % 64) as f32, (i / 64) as f32);
         *row = light(0., 6.0 + (i % 7) as f32, 1);
@@ -675,7 +680,7 @@ fn gpu_residency_keeps_lights_that_leave_the_view() {
     let (vp, inv) = look(glam::Vec3::NEG_Z);
     gpu.params.view_proj = vp;
     gpu.params.inv_view_proj = inv;
-    let mut rows = vec![[0u32; 32]; 8];
+    let mut rows = vec![[0u32; ROW_WORDS]; 8];
     rows[0] = light(0., 3.0, 2);
     rows[0][1] = 0f32.to_bits();
     rows[0][2] = (-8f32).to_bits();

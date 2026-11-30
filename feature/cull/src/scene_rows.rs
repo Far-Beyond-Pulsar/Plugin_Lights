@@ -8,13 +8,12 @@
 use helio_scene_join::{
     entry, origin_bits, origin_pair, rows_of, signature, BufferHandle, BufferKey, JoinOutput,
     SceneBufferProjection, SceneDerivation, SceneDerivationContext, SceneDerivationOutput,
-    GENERATION_ROW_BYTES, HIDDEN_ROW_BYTES, OWNER_ROW_BYTES, TRANSFORM_ROW_BYTES,
-    OBJECT_SPACE_KEY,
+    GENERATION_ROW_BYTES, HIDDEN_ROW_BYTES, OBJECT_SPACE_KEY, OWNER_ROW_BYTES, TRANSFORM_ROW_BYTES,
 };
 
 /// A `GpuLight` in light space, bit 31 of its `_pad` word carrying `enabled`.
-pub const LIGHT_SOURCE_ROW_BYTES: u64 = 128;
-const LIGHT_ROW_BYTES: u64 = 128;
+pub const LIGHT_SOURCE_ROW_BYTES: u64 = crate::GPU_LIGHT_BYTES as u64;
+const LIGHT_ROW_BYTES: u64 = crate::GPU_LIGHT_BYTES as u64;
 const BILLBOARD_ROW_BYTES: u64 = std::mem::size_of::<view_icons_api::BillboardRow>() as u64;
 const WORKGROUP: u32 = 64;
 

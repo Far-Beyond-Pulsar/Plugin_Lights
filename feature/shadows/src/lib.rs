@@ -214,7 +214,7 @@ impl ShadowMatrixPass {
         let candidates = buffer(
             device,
             "Shadow candidate scores",
-            lights.size() / 128 * 16,
+            lights.size() / helio_light_api::GPU_LIGHT_BYTES as u64 * 16,
             U::STORAGE,
         );
         let params = buffer(

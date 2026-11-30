@@ -240,7 +240,7 @@ fn scalar_shadow_factor(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>, frag
     let biased_pos = world_pos + normal_offset;
 
     var layer: u32;
-    if light.light_type > 0u && light.light_type < 2u {
+    if light.light_type == 1u || light.light_type == 3u {
         let to_frag = biased_pos - light.position_range.xyz;
         layer = light.shadow_index + point_light_face(to_frag);
         return sample_cascade_shadow(layer, 0u, 1.0, biased_pos, frag_coord, frame);
@@ -327,7 +327,7 @@ fn glass_transmittance(id: u32, position: vec3<f32>, normal: vec3<f32>) -> vec3<
     if light.light_type != 0u { light_dir = normalize(light.position_range.xyz - position); }
     let biased = position + normal * NORMAL_OFFSET_SCALE * (1.0 - max(dot(normal, light_dir), 0.0));
     var layer = light.shadow_index;
-    if light.light_type == 1u {
+    if light.light_type == 1u || light.light_type == 3u {
         layer += point_light_face(biased - light.position_range.xyz);
     } else if light.light_type == 0u {
         let dist = length(position - cameras[0].position_near.xyz);

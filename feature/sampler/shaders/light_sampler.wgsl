@@ -1,5 +1,6 @@
 //!use light_list
 //!use light_incidence
+//!use light_shapes
 //!use frame_sky
 //!use frame_ray_stream
 //!use frame_hash
@@ -167,15 +168,29 @@ struct Choice {
 
 // What light `index` can bring to query `q`, before anything between them
 // and its profile, light function and air (each at most one): its falloff
-// (`light_arrival`) times the cosine on the side the point is lit from (one
-// for a point lit from every side). Zero for a light the query's space does
-// not see.
+// from its centre (`light_arrival`) times the cosine on the side the point
+// is lit from (one for a point lit from every side). A shaped light's
+// cosine is bounded over the cone its bounding sphere (a directional
+// light's disc) subtends, so a light whose centre is below the point's
+// horizon but whose shape rises above it keeps a weight: the choice must
+// give every light that brings anything a chance. Zero for a light the
+// query's space does not see.
 fn candidate_weight(q: LightQuery, light: GpuLight) -> f32 {
     if !light_query_sees_space(q, light_space(light)) { return 0.0; }
     let reach = light_arrival(light, q.position);
     var cosine = 1.0;
     if (q.space & LIGHT_QUERY_ANY_SIDE) == 0u {
-        cosine = max(dot(scene_unpack_unit(q.normal), reach.L), 0.0);
+        let c = dot(scene_unpack_unit(q.normal), reach.L);
+        cosine = max(c, 0.0);
+        if light_has_extent(light) {
+            var sin_b = sin(light.shape.y);
+            if light.light_type != LIGHT_DIRECTIONAL {
+                sin_b = min(light_shape_bound_radius(light) / max(reach.distance, 1e-6), 1.0);
+            }
+            let cos_b = sqrt(max(1.0 - sin_b * sin_b, 0.0));
+            // cos(max(theta - theta_b, 0)).
+            cosine = select(1.0, clamp(c * cos_b + sqrt(max(1.0 - c * c, 0.0)) * sin_b, 0.0, 1.0), c < cos_b);
+        }
     }
     return light_luminance(reach.radiance) * cosine;
 }
@@ -214,14 +229,18 @@ fn light_sample(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if c.light == NO_LIGHT { return; }
     let light = lights[c.light];
-    var incidence = light_incidence(light, p, grid.eye.xyz);
+    let drawn = light_sample_evaluate(light, p, light_query_position_uniforms(q), grid.eye.xyz);
+    var radiance = drawn.radiance;
     // The sun through the media above (the clouds' transmittance), as the
-    // deferred lighting takes it through the sun's visibility.
-    if light.light_type == LIGHT_DIRECTIONAL && dot(-sun_transmittance_frame.forward.xyz, incidence.L) > 0.99999 {
-        incidence.radiance *= sun_transmittance_at(p - grid.eye.xyz);
+    // deferred lighting takes it through the sun's visibility: the light
+    // whose centre is the transmittance's sun.
+    if light.light_type == LIGHT_DIRECTIONAL && dot(-sun_transmittance_frame.forward.xyz, normalize(-light.direction_outer.xyz)) > 0.99999 {
+        radiance *= sun_transmittance_at(p - grid.eye.xyz);
     }
-    let distance = select(incidence.distance, LIGHT_SAMPLE_FAR, light.light_type == LIGHT_DIRECTIONAL);
+    let distance = select(drawn.distance, LIGHT_SAMPLE_FAR, light.light_type == LIGHT_DIRECTIONAL);
     let sampler_id = grid.info.y;
-    let offer = light_sample_of(incidence.radiance * (c.total / c.weight), incidence.L, distance, 0.0, sampler_id, c.light);
+    // The chance this light was chosen among the point's.
+    let chosen = c.weight / c.total;
+    let offer = light_sample_of(radiance / chosen, drawn.L, distance, drawn.pdf * chosen, sampler_id, c.light);
     samples[id.x] = light_sample_offer(samples[id.x], offer, q, sampler_id);
 }

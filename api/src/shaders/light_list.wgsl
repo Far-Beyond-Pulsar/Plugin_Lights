@@ -1,13 +1,15 @@
 // The lights' light list (`helio_light_api`, `//!use light_list`): the row
-// of the scene's light list (`GpuLight`, 128 bytes, `helio_light_api::GpuLight`
-// field for field), its kinds and flags, the screen-tile binning's shape and
-// the directional light published with the list. A reader declares its own
-// bindings of these rows; it never declares the rows.
+// of the scene's light list (`GpuLight`, 160 bytes, `helio_light_api::GpuLight`
+// field for field), its kinds, shapes and flags, the screen-tile binning's
+// shape and the directional light published with the list. A reader declares
+// its own bindings of these rows; it never declares the rows.
 
 struct GpuLight {
-    position_range:  vec4<f32>,  // xyz position, w range
-    direction_outer: vec4<f32>,  // xyz direction it shines along, w spot outer cos
-    color_intensity: vec4<f32>,  // xyz linear colour, w intensity
+    position_range:  vec4<f32>,  // xyz position (a shape's centre), w range
+    direction_outer: vec4<f32>,  // xyz direction it shines along (its axis), w spot outer cos
+    // xyz linear colour, w intensity: candela for a local light (along its
+    // axis for a shaped one), lux for a directional light.
+    color_intensity: vec4<f32>,
     shadow_index:    u32,        // first atlas face, or LIGHT_NO_SHADOW
     light_type:      u32,        // LIGHT_DIRECTIONAL / POINT / SPOT / AREA
     inner_angle:     f32,        // spot inner cos
@@ -35,12 +37,80 @@ struct GpuLight {
     light_function_index: i32,
     ies_angle_scale:      f32,
     ies_angle_offset:     f32,
+    // The emitter's shape: x the kind (`LIGHT_SHAPE_*`), y the radius (a
+    // directional light's: its disc's angular radius, radians), z a tube's
+    // length or a rect's width, w a rect's height. All zero: a point.
+    shape:   vec4<f32>,
+    // xyz a rect's width axis or a tube's axis (unit, across the light's
+    // axis); w 1 for a rect or disk that emits from both faces.
+    tangent: vec4<f32>,
 }
 
 const LIGHT_DIRECTIONAL: u32 = 0u;
 const LIGHT_POINT: u32 = 1u;
 const LIGHT_SPOT: u32 = 2u;
 const LIGHT_AREA: u32 = 3u;
+// `GpuLight::shape.x` (`helio_light_api::LightShape`).
+const LIGHT_SHAPE_SPHERE: u32 = 0u;
+const LIGHT_SHAPE_RECT: u32 = 1u;
+const LIGHT_SHAPE_DISK: u32 = 2u;
+const LIGHT_SHAPE_TUBE: u32 = 3u;
+
+fn light_shape(light: GpuLight) -> u32 {
+    return u32(light.shape.x + 0.5);
+}
+
+// Whether `light` has an extent (a sphere or disk of nonzero radius, a rect,
+// a tube; a directional light with a disc): a light a ray could meet,
+// sampled over its shape, not a delta.
+fn light_has_extent(light: GpuLight) -> bool {
+    if light.light_type == LIGHT_DIRECTIONAL { return light.shape.y > 0.0; }
+    let kind = light_shape(light);
+    if kind == LIGHT_SHAPE_RECT { return light.shape.z > 0.0 && light.shape.w > 0.0; }
+    if kind == LIGHT_SHAPE_TUBE { return light.shape.y > 0.0 || light.shape.z > 0.0; }
+    return light.shape.y > 0.0;
+}
+
+// The area of `light`'s shape projected along its axis (across the tube's
+// axis for a tube), m^2: what its axial intensity is spread over, so its
+// radiance is `intensity / light_projected_area`. Zero for a point.
+fn light_projected_area(light: GpuLight) -> f32 {
+    let r = light.shape.y;
+    switch light_shape(light) {
+        case 1u: { return light.shape.z * light.shape.w; }
+        case 3u: { return 2.0 * r * light.shape.z + 3.14159265 * r * r; }
+        default: { return 3.14159265 * r * r; }
+    }
+}
+
+// How `light`'s emission falls off away from its axis, seen from unit
+// direction `from_light` (light toward the point): a flat shape's cosine
+// (both faces for a two-sided one), a tube's projected area against its
+// largest; 1 for a sphere or a point. What the far field of a shape is: its
+// projected area toward the point over the axial one.
+fn light_shape_emission(light: GpuLight, from_light: vec3<f32>) -> f32 {
+    let kind = light_shape(light);
+    if kind == LIGHT_SHAPE_RECT || kind == LIGHT_SHAPE_DISK {
+        let c = dot(normalize(light.direction_outer.xyz), from_light);
+        return select(max(c, 0.0), abs(c), light.tangent.w > 0.5);
+    }
+    if kind == LIGHT_SHAPE_TUBE {
+        let r = light.shape.y;
+        let along = dot(light.tangent.xyz, from_light);
+        let across = sqrt(max(1.0 - along * along, 0.0));
+        let full = 2.0 * r * light.shape.z + 3.14159265 * r * r;
+        return select(1.0, (2.0 * r * light.shape.z * across + 3.14159265 * r * r) / full, full > 0.0);
+    }
+    return 1.0;
+}
+
+// Whether `light`'s shadow map is a cube of six faces about its centre (a
+// point light, and an area light shadowed at its centre); a spot light has
+// one face, a directional light its cascades.
+fn light_shadow_is_cube(light: GpuLight) -> bool {
+    return light.light_type == LIGHT_POINT || light.light_type == LIGHT_AREA;
+}
+
 // `shadow_index` of a light with no shadow map.
 const LIGHT_NO_SHADOW: u32 = 0xffffffffu;
 
@@ -106,13 +176,18 @@ struct LightIncidence {
     distance: f32,
 }
 
-// How `light` reaches frame point `p` by its kind alone: a directional
-// light's colour and intensity along its direction; a point or spot light's
-// inverse square, windowed to zero at its range by `(1 - (d / range)^4)`,
-// and a spot's cone (`smoothstep` from its outer to its inner cosine).
-// Nothing past a local light's range. The lights' one falloff: the lighting
-// models, the forward function and the sampler start from it
-// (`light_incidence` adds the profile, the light function and the air).
+// How `light` reaches frame point `p` by its kind alone, as the point its
+// shape shrinks to: a directional light's colour and intensity along its
+// direction; a local light's inverse square from its centre, windowed to
+// zero at its range by `(1 - (d / range)^4)`, a spot's cone (`smoothstep`
+// from its outer to its inner cosine) and a shape's emission toward the
+// point (`light_shape_emission`). Nothing past a local light's range. The
+// lights' one falloff: the lighting models and the forward function start
+// from it (`light_incidence` adds the profile, the light function and the
+// air); a shape's near field is `light_sample_evaluate`'s (sampled,
+// `//!use light_shapes`) and `light_ltc`'s (closed form, `//!use
+// light_ltc`), which take the range, the cone and the profile alike, from
+// the centre.
 fn light_arrival(light: GpuLight, p: vec3<f32>) -> LightIncidence {
     if light.light_type == LIGHT_DIRECTIONAL {
         return LightIncidence(normalize(-light.direction_outer.xyz), light.color_intensity.xyz * light.color_intensity.w, 1e30);
@@ -126,6 +201,7 @@ fn light_arrival(light: GpuLight, p: vec3<f32>) -> LightIncidence {
     if light.light_type == LIGHT_SPOT {
         atten *= smoothstep(light.direction_outer.w, light.inner_angle, dot(-L, light.direction_outer.xyz));
     }
+    atten *= light_shape_emission(light, -L);
     return LightIncidence(L, light.color_intensity.xyz * light.color_intensity.w * atten, dist);
 }
 

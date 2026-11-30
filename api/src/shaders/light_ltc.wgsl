@@ -1,0 +1,273 @@
+// A shaped light's closed form (`helio_light_api`, `//!use light_ltc`, with
+// `//!use light_list`, `//!use light_incidence`, `//!use light_shapes` and
+// the frame's `frame_surface` and `frame_bsdf`): what a surface returns of a
+// rect, disk, sphere or tube light toward the eye, unshadowed, without
+// sampling. The lighting models' shading of a shaped light where nothing is
+// sampled (the deferred lighting today; the closed form of the tier without
+// rays and of `direct.quality = analytic`).
+//
+// Linearly transformed cosines (Heitz, Dupuy, Hill and Neubelt, SIGGRAPH
+// 2016): the light's outline seen from the point is a polygon of directions;
+// the diffuse lobe takes the polygon's cosine form factor (exact), the
+// specular lobe its integral under the clamped cosine that the table's
+// `M^-1` turns the frame's specular lobe into (`helio_light_api::ltc`, our
+// own fit of `bsdf_specular`, table bound as `ltc_table`). The outlines:
+//
+// - **Rect**: its four corners (exact).
+// - **Disk**: an octagon of the disk's area (within 0.1% of the disk's form
+//   factor).
+// - **Sphere**: the octagon of its silhouette circle (the cap it subtends is
+//   exactly a disk's), its whole lobe from inside it.
+// - **Tube**: the capsule's silhouette, exact where it is straight (the
+//   cylinder's two silhouette lines end on the end spheres' silhouette
+//   circles) and four chords of each end's outer arc pushed out to the arc's
+//   area (within 2% of the capsule's form factor, 0.5% typical).
+//
+// Each lobe is clipped to its own horizon. The diffuse lobe's reflectance is
+// the frame's under light from every direction (`bsdf_diffuse_reflectance`);
+// the specular lobe's `f0 (A - B) + f90 B` (Schlick's Fresnel inside the
+// lobe's integral, the table's layer 1); a thin two-sided surface passes the
+// light behind it by the back hemisphere's form factor (`subsurface_color`).
+// The light's range, cone and profile are taken from its centre.
+
+const LIGHT_LTC_SIZE: u32 = 64u;
+const LIGHT_LTC_MIN_COS: f32 = 0.001;
+const LIGHT_LTC_MAX_VERTICES: u32 = 12u;
+const LIGHT_LTC_PI: f32 = 3.14159265358979;
+
+// The table at `roughness` and view cosine `cos_o`, `layer` 0 (`M^-1`'s
+// four numbers) or 1 (`A`, `B`, the fit's L1 error), bilinear between
+// entries (the texels are `Rgba32Float`, loaded: no filtering needed).
+fn light_ltc_fetch(layer: u32, roughness: f32, cos_o: f32) -> vec4<f32> {
+    let last = f32(LIGHT_LTC_SIZE - 1u);
+    let x = clamp(roughness, 0.0, 1.0) * last;
+    let y = sqrt(clamp(1.0 - cos_o, 0.0, 1.0)) * last;
+    let x0 = min(u32(x), LIGHT_LTC_SIZE - 2u);
+    let y0 = min(u32(y), LIGHT_LTC_SIZE - 2u);
+    let f = vec2<f32>(x - f32(x0), y - f32(y0));
+    let a = textureLoad(ltc_table, vec2<u32>(x0, y0), layer, 0);
+    let b = textureLoad(ltc_table, vec2<u32>(x0 + 1u, y0), layer, 0);
+    let c = textureLoad(ltc_table, vec2<u32>(x0, y0 + 1u), layer, 0);
+    let d = textureLoad(ltc_table, vec2<u32>(x0 + 1u, y0 + 1u), layer, 0);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// `M^-1` from the table's layer-0 texel `t` (as columns).
+fn light_ltc_matrix(t: vec4<f32>) -> mat3x3<f32> {
+    return mat3x3<f32>(vec3<f32>(t.x, 0.0, t.z), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(t.y, 0.0, t.w));
+}
+
+// A light's outline: frame-space vertices relative to the shading point.
+struct LightLtcPolygon {
+    v: array<vec3<f32>, 12>,
+    n: u32,
+    // The point is inside the light (a sphere): every direction sees it.
+    inside: bool,
+}
+
+// The z part of the integral of the cosine over the arc from unit `a` to
+// unit `b` (an edge of the polygon), `theta / sin(theta)` times `a x b`.
+fn light_ltc_edge(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    let c = cross(a, b);
+    let x = dot(a, b);
+    var f: f32;
+    if x > 0.9999 {
+        // theta^2 is 2 (1 - x): theta / sin(theta) is 1 + theta^2 / 6.
+        f = 1.0 + (1.0 - x) / 3.0;
+    } else {
+        f = acos(clamp(x, -1.0, 1.0)) / max(length(c), 1e-7);
+    }
+    return c.z * f;
+}
+
+// The form factor of the polygon under the clamped cosine about +z after
+// the polygon is moved by `m`: the polygon clipped to the horizon (z >= 0),
+// its edges' integrals summed over 2 pi.
+fn light_ltc_integrate(poly: LightLtcPolygon, m: mat3x3<f32>) -> f32 {
+    if poly.n < 3u { return 0.0; }
+    var sum = 0.0;
+    var exit = vec3<f32>(0.0);
+    var entry = vec3<f32>(0.0);
+    var crossed = 0u;
+    var prev = m * poly.v[poly.n - 1u];
+    for (var i = 0u; i < poly.n; i++) {
+        let cur = m * poly.v[i];
+        if prev.z >= 0.0 && cur.z >= 0.0 {
+            sum += light_ltc_edge(normalize(prev), normalize(cur));
+        } else if prev.z >= 0.0 {
+            var q = prev + (cur - prev) * (prev.z / (prev.z - cur.z));
+            q.z = 0.0;
+            if dot(q, q) > 0.0 { sum += light_ltc_edge(normalize(prev), normalize(q)); exit = q; crossed |= 1u; }
+        } else if cur.z >= 0.0 {
+            var q = prev + (cur - prev) * (prev.z / (prev.z - cur.z));
+            q.z = 0.0;
+            if dot(q, q) > 0.0 { sum += light_ltc_edge(normalize(q), normalize(cur)); entry = q; crossed |= 2u; }
+        }
+        prev = cur;
+    }
+    if crossed == 3u {
+        sum += light_ltc_edge(normalize(exit), normalize(entry));
+    }
+    return abs(sum) / (2.0 * LIGHT_LTC_PI);
+}
+
+// The octagon of the circle of centre `c` (relative to the point), radius
+// `r`, in the plane across unit `n`, of the circle's area.
+fn light_ltc_circle(c: vec3<f32>, r: f32, n: vec3<f32>) -> LightLtcPolygon {
+    var poly: LightLtcPolygon;
+    let basis = light_shape_basis(n);
+    // An octagon of circumradius r' has area 2 sqrt(2) r'^2: pi r^2 at
+    // r' = r sqrt(pi / (2 sqrt(2))).
+    let rr = r * 1.0539080;
+    for (var k = 0u; k < 8u; k++) {
+        let t = f32(k) * (LIGHT_LTC_PI / 4.0);
+        poly.v[k] = c + rr * (cos(t) * basis[0] + sin(t) * basis[1]);
+    }
+    poly.n = 8u;
+    poly.inside = false;
+    return poly;
+}
+
+// A sphere's silhouette circle from point `p`: centre (relative to `p`) and
+// radius, about the direction to it. `inside`: `p` is in the sphere.
+fn light_ltc_sphere(centre: vec3<f32>, r: f32, p: vec3<f32>) -> LightLtcPolygon {
+    let gap = centre - p;
+    let d2 = dot(gap, gap);
+    if d2 <= r * r {
+        var poly: LightLtcPolygon;
+        poly.n = 0u;
+        poly.inside = true;
+        return poly;
+    }
+    return light_ltc_circle(gap * (1.0 - r * r / d2), r * sqrt(d2 - r * r) / sqrt(d2), gap / sqrt(d2));
+}
+
+// `light`'s outline from frame point `p`.
+fn light_ltc_polygon(light: GpuLight, p: vec3<f32>) -> LightLtcPolygon {
+    let c = light.position_range.xyz;
+    let kind = light_shape(light);
+    if kind == LIGHT_SHAPE_RECT {
+        let f = light_rect_frame(light);
+        var poly: LightLtcPolygon;
+        let o = f.corner - p;
+        poly.v[0] = o;
+        poly.v[1] = o + f.w * f.ex;
+        poly.v[2] = o + f.w * f.ex + f.h * f.ey;
+        poly.v[3] = o + f.h * f.ey;
+        poly.n = 4u;
+        poly.inside = false;
+        return poly;
+    }
+    if kind == LIGHT_SHAPE_DISK {
+        return light_ltc_circle(c - p, light.shape.y, light_shape_axis(light));
+    }
+    if kind == LIGHT_SHAPE_TUBE {
+        let v = light_tube_view(light, p);
+        let r = v.radius;
+        let a = c + 0.5 * v.length * v.axis;
+        let b = c - 0.5 * v.length * v.axis;
+        let rel = p - c;
+        let dist = length(rel - dot(rel, v.axis) * v.axis);
+        if dist <= r {
+            // Along the axis: the nearer end's sphere hides the rest.
+            return light_ltc_sphere(select(b, a, dot(rel, v.axis) > 0.0), r, p);
+        }
+        // The cylinder's silhouette lines, from end to end.
+        let ch = r / dist;
+        let sh = sqrt(max(1.0 - ch * ch, 0.0));
+        let up = r * (ch * v.e1 + sh * v.e2);
+        let down = r * (ch * v.e1 - sh * v.e2);
+        var poly: LightLtcPolygon;
+        poly.inside = false;
+        poly.v[0] = b + up - p;
+        poly.v[1] = a + up - p;
+        var n = 2u;
+        // Each end's outer arc of its silhouette circle, from one line's end
+        // to the other's, through the end's far side: four chords pushed out
+        // so their fan has the arc's sector's area.
+        for (var e = 0u; e < 2u; e++) {
+            if e == 1u {
+                // The other silhouette line, back to `b`.
+                poly.v[n] = b + down - p;
+                n += 1u;
+            }
+            let end = select(b, a, e == 0u);
+            let outward = select(-v.axis, v.axis, e == 0u);
+            let first = select(b + down, a + up, e == 0u);
+            let last = select(b + up, a + down, e == 0u);
+            let w = end - p;
+            let d2 = dot(w, w);
+            let s = p + w * (1.0 - r * r / d2);
+            let rho = r * sqrt(max(d2 - r * r, 0.0)) / sqrt(d2);
+            let u = normalize(first - s);
+            let nrm = w / sqrt(d2);
+            let vv = cross(nrm, u);
+            // Go the way that passes the outward side.
+            let t_end = atan2(dot(last - s, vv), dot(last - s, u));
+            var span = select(t_end + 2.0 * LIGHT_LTC_PI, t_end, t_end > 0.0);
+            let mid = cos(0.5 * span) * u + sin(0.5 * span) * vv;
+            if dot(mid, outward) < 0.0 {
+                span = span - 2.0 * LIGHT_LTC_PI;
+            }
+            let sweep = abs(span);
+            let push = sqrt(0.5 * sweep / (2.0 * sin(0.25 * sweep)));
+            for (var k = 1u; k < 4u; k++) {
+                let t = span * f32(k) / 4.0;
+                poly.v[n] = s + rho * push * (cos(t) * u + sin(t) * vv) - p;
+                n += 1u;
+            }
+            if e == 0u {
+                poly.v[n] = a + down - p;
+                n += 1u;
+            }
+        }
+        // The last arc ends at the first vertex (`b + up`).
+        poly.n = n;
+        return poly;
+    }
+    return light_ltc_sphere(c, light.shape.y, p);
+}
+
+// What surface `s` at frame point `p` sends toward unit `wo` of shaped
+// light `light`, unshadowed (diffuse, specular and, for a thin two-sided
+// surface, what passes through).
+fn light_ltc(light: GpuLight, p: vec3<f32>, s: SurfaceData, wo: vec3<f32>) -> vec3<f32> {
+    var le = light_shape_radiance(light, p);
+    let kind = light_shape(light);
+    if (kind == LIGHT_SHAPE_RECT || kind == LIGHT_SHAPE_DISK) && !light_flat_faces(light, p) { return vec3<f32>(0.0); }
+    let from_light = p - light.position_range.xyz;
+    le *= light_profile(light, from_light / max(length(from_light), 1e-9), p);
+    if all(le <= vec3<f32>(0.0)) { return vec3<f32>(0.0); }
+    let n = s.normal;
+    let cos_o = clamp(dot(n, wo), LIGHT_LTC_MIN_COS, 1.0);
+    var roughness = s.roughness;
+    if (s.flags & SURFACE_FLAG_ANISOTROPIC) != 0u {
+        roughness = sqrt(sqrt(s.roughness_aniso_x * s.roughness_aniso_y));
+    }
+    let table = light_ltc_fetch(1u, roughness, cos_o);
+    let f0 = s.specular_f0;
+    let f90 = clamp(50.0 * max(f0.r, max(f0.g, f0.b)), 0.0, 1.0);
+    let specular_albedo = f0 * (table.x - table.y) + f90 * table.y;
+    let diffuse = bsdf_diffuse_reflectance(s, cos_o);
+    let two_sided = (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u;
+    let poly = light_ltc_polygon(light, p);
+    if poly.inside {
+        return le * (diffuse + specular_albedo + select(vec3<f32>(0.0), s.subsurface_color, two_sided));
+    }
+    // The surface's frame with the view in its x-z plane, as the table was
+    // fitted.
+    var t1 = wo - n * dot(wo, n);
+    if dot(t1, t1) < 1e-10 {
+        t1 = light_shape_basis(n)[0];
+    }
+    t1 = normalize(t1);
+    let t2 = cross(n, t1);
+    let to_local = transpose(mat3x3<f32>(t1, t2, n));
+    let form = light_ltc_integrate(poly, to_local);
+    let lobe = light_ltc_integrate(poly, light_ltc_matrix(light_ltc_fetch(0u, roughness, cos_o)) * to_local);
+    var out = diffuse * form + specular_albedo * lobe;
+    if two_sided {
+        out += s.subsurface_color * light_ltc_integrate(poly, transpose(mat3x3<f32>(t1, t2, -n)));
+    }
+    return le * out;
+}

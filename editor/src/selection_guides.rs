@@ -4,7 +4,7 @@ use engine_backend::scene::{SceneWorldExt as _, attachments, hierarchy_transform
 use engine_backend::subsystems::render::EditorLines;
 use glam::{DVec3, Vec3};
 use helio::{DebugBatch, WorldVertex};
-use lights_component::{LOCAL_LIGHT_DIRECTION, LightComponent, LightType};
+use lights_component::{AreaShape, LOCAL_LIGHT_DIRECTION, LightComponent, LightType};
 use pulsar_scenedb::World;
 
 const RANGE_COLOR: [f32; 4] = [0.35, 0.73, 1.0, 0.75];
@@ -22,7 +22,12 @@ pub struct SelectionGuides {
 struct LightGuide {
     center: DVec3,
     axis: Vec3,
+    /// The light's tangent: a tube's axis, a rect's width.
+    tangent: Vec3,
     kind: LightType,
+    area_shape: AreaShape,
+    source_width: f32,
+    source_height: f32,
     range: f32,
     inner_angle: f32,
     outer_angle: f32,
@@ -44,9 +49,11 @@ impl EditorLines for SelectionGuides {
             // The GPU join rotates the emission axis. Scale never changes
             // the light's authored radius, angles, or source dimensions.
             pose.scale = [1.0; 3];
-            let axis = hierarchy_transform::to_matrix(&pose)
+            let matrix = hierarchy_transform::to_matrix(&pose);
+            let axis = matrix
                 .transform_vector3(Vec3::from_array(LOCAL_LIGHT_DIRECTION).as_dvec3())
                 .as_vec3();
+            let tangent = matrix.transform_vector3(DVec3::X).as_vec3();
             for instance in attachments::instances(world, object) {
                 let Some(light) = world.get::<LightComponent>(instance) else {
                     continue;
@@ -56,7 +63,11 @@ impl EditorLines for SelectionGuides {
                 lights.push(LightGuide {
                     center,
                     axis,
+                    tangent,
                     kind: light.general.light_type,
+                    area_shape: attenuation.area_shape,
+                    source_width: positive(attenuation.source_width),
+                    source_height: positive(attenuation.source_height),
                     range: positive(attenuation.range),
                     inner_angle: positive(attenuation.inner_cone_angle).min(outer_angle),
                     outer_angle,
@@ -87,7 +98,6 @@ fn positive(value: f32) -> f32 {
 
 impl LightGuide {
     fn draw(&self, draw: &mut DebugBatch<'_>) {
-        let axis = self.axis.to_array();
         if self.kind == LightType::Directional {
             // A fixed-size direction marker for an unbounded light.
             let tip = self.center + self.axis.as_dvec3();
@@ -104,13 +114,22 @@ impl LightGuide {
                 }
             }
         }
-        if self.source_length > 0.0 {
-            let half = self.axis.as_dvec3() * (0.5 * f64::from(self.source_length));
+        let tube = if self.kind == LightType::Area {
+            self.area_shape == AreaShape::Tube
+        } else {
+            self.source_length > 0.0
+        };
+        if self.kind == LightType::Area && self.area_shape == AreaShape::Rect {
+            self.draw_rect(draw);
+        } else if self.kind == LightType::Area && self.area_shape == AreaShape::Disk {
+            self.draw_disk(draw);
+        } else if tube {
+            let half = self.tangent.as_dvec3() * (0.5 * f64::from(self.source_length));
             let base = self.center - half;
             if self.source_radius > 0.0 {
                 draw.cylinder(
                     base,
-                    axis,
+                    self.tangent.to_array(),
                     self.source_length,
                     self.source_radius,
                     SOURCE_COLOR,
@@ -122,6 +141,46 @@ impl LightGuide {
         } else if self.source_radius > 0.0 {
             draw.sphere(self.center, self.source_radius, SOURCE_COLOR, 16);
         }
+    }
+
+    /// A rect light: its outline, and a short stroke along its axis.
+    fn draw_rect(&self, draw: &mut DebugBatch<'_>) {
+        let u = self.tangent.as_dvec3() * (0.5 * f64::from(self.source_width));
+        let v = self.axis.cross(self.tangent).as_dvec3() * (0.5 * f64::from(self.source_height));
+        let corners = [
+            self.center - u - v,
+            self.center + u - v,
+            self.center + u + v,
+            self.center - u + v,
+        ];
+        for k in 0..4 {
+            draw.line(corners[k], corners[(k + 1) % 4], SOURCE_COLOR);
+        }
+        let reach = 0.25 * f64::from(self.source_width.max(self.source_height));
+        draw.line(
+            self.center,
+            self.center + self.axis.as_dvec3() * reach,
+            SOURCE_COLOR,
+        );
+    }
+
+    /// A disk light: its rim, and a short stroke along its axis.
+    fn draw_disk(&self, draw: &mut DebugBatch<'_>) {
+        let r = f64::from(self.source_radius);
+        let u = self.tangent.as_dvec3() * r;
+        let v = self.axis.cross(self.tangent).as_dvec3() * r;
+        let rim = |k: u32| {
+            let t = f64::from(k) / f64::from(SEGMENTS) * std::f64::consts::TAU;
+            self.center + u * t.cos() + v * t.sin()
+        };
+        for k in 0..SEGMENTS {
+            draw.line(rim(k), rim(k + 1), SOURCE_COLOR);
+        }
+        draw.line(
+            self.center,
+            self.center + self.axis.as_dvec3() * (0.5 * r),
+            SOURCE_COLOR,
+        );
     }
 
     fn draw_cone(&self, draw: &mut DebugBatch<'_>, degrees: f32, color: [f32; 4]) {

@@ -3,11 +3,13 @@
 //! consumer's light batch (GI's probe hits, the reference path tracer's
 //! bounces, a reflection's hits) it offers one of the lights that can reach
 //! the point, chosen in proportion to the light's unshadowed contribution
-//! there, evaluated as the deferred lighting evaluates it (`light_incidence`:
-//! the one falloff, cone, IES profile, light function and the air a sun
-//! crosses) over the chance it was chosen. Every light here is a delta light
-//! (point, spot, directional): the sample's density is 0, and a consumer's
-//! BSDF sample never meets one.
+//! there, and a point on it drawn by the lights' one evaluation of a sampled
+//! light (`light_sample_evaluate`, `//!use light_shapes`: a delta light's
+//! `light_incidence`, the one falloff, cone, IES profile, light function and
+//! the air a sun crosses; a rect, disk, sphere or tube light, or a sun's
+//! disc, over its shape) over the chance it was chosen. A delta light's
+//! sample has density 0; a shaped light's, the solid-angle density of its
+//! direction times the chance of the choice.
 //!
 //! **The choice** (`light_sampler.wgsl`). A world-space light grid, built
 //! before the first batch is sampled ([`LightGridPass`]) and again only when
@@ -62,10 +64,11 @@ const GRID_GLOBALS: &str = "light_sample_grid_globals";
 const GRID_PARAMS: &str = "light_sample_grid_params";
 
 /// The snippets `light_sampler.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
     helio_frame_api::sampling::HASH_SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
     helio_light_api::LIGHT_INCIDENCE_SNIPPET,
+    helio_light_api::LIGHT_SHAPES_SNIPPET,
     SKY_SNIPPET,
     stream::SNIPPET,
     light_samples::SNIPPET,

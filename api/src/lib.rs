@@ -11,9 +11,14 @@
 //!   ([`sun_occlusion`]), which such a terrain publishes and media read;
 //! - the IES profiles and light functions ([`IesProfiles`], the stand-in
 //!   [`ies_stand_in`]);
+//! - the closed form's table ([`ltc_table`]: linearly transformed cosines
+//!   fitted to the frame's specular lobe);
 //! - in WGSL: [`LIGHT_LIST_SNIPPET`] (`//!use light_list`, with the one
 //!   falloff `light_arrival`), [`LIGHT_INCIDENCE_SNIPPET`]
 //!   (`//!use light_incidence`, a light's full incidence at a point),
+//!   [`LIGHT_SHAPES_SNIPPET`] (`//!use light_shapes`, a shaped light
+//!   sampled: `light_sample_evaluate`, `light_shape_pdf`),
+//!   [`LIGHT_LTC_SNIPPET`] (`//!use light_ltc`, its closed form),
 //!   [`LIGHT_FORWARD_SNIPPET`] (`//!use light_forward`, the forward light
 //!   function), [`SHADOW_ATLAS_SNIPPET`] (`//!use shadow_atlas`),
 //!   [`SHADOW_LOOKUP_SNIPPET`] (`//!use shadow_lookup`) and
@@ -32,6 +37,7 @@
 pub mod binning;
 mod ies;
 mod light;
+mod ltc;
 mod models;
 mod settings;
 pub mod shadows;
@@ -40,6 +46,7 @@ pub mod sun_occlusion;
 pub use binning::*;
 pub use ies::{ies_sampler, ies_stand_in, IesProfiles};
 pub use light::*;
+pub use ltc::{ltc_table, ltc_table_layout_entry, LTC_SIZE, LTC_TABLE};
 pub use models::LIGHT_FIELD_MODEL;
 pub use settings::SHADOWS;
 pub use shadows::*;
@@ -63,6 +70,23 @@ pub const LIGHT_LIST_SNIPPET: helio_core::shader::ShaderSnippet =
 /// `ies_sampler` and `sky_frame`.
 pub const LIGHT_INCIDENCE_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use light_incidence", "shaders/light_incidence.wgsl");
+
+/// A light sampled over its shape (`//!use light_shapes`, with `light_list`
+/// and `light_incidence`): `light_sample_evaluate(light, p, u, eye)` (a point
+/// on a rect, disk, sphere, tube or a directional light's disc, its radiance
+/// over its solid-angle density; a delta light's incidence) and
+/// `light_shape_pdf(light, p, dir)`. The sampler of the frame's light
+/// samples calls it for the light it chose.
+pub const LIGHT_SHAPES_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use light_shapes", "shaders/light_shapes.wgsl");
+
+/// A shaped light's closed form (`//!use light_ltc`, with `light_list`,
+/// `light_incidence`, `light_shapes` and the frame's `frame_surface` and
+/// `frame_bsdf`): `light_ltc(light, p, surface, wo)`, linearly transformed
+/// cosines over the light's outline. The reader binds `ltc_table`
+/// ([`ltc_table`]).
+pub const LIGHT_LTC_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use light_ltc", "shaders/light_ltc.wgsl");
 
 /// The forward light function (`//!use light_forward`, with `light_list`
 /// and the frame's `frame_surface` and `frame_bsdf`): `light_forward(frag_xy, num_tiles_x, ...)` sums the

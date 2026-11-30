@@ -6,9 +6,9 @@
 use helio_components::same_layout;
 use pulsar_scenedb_derive::SceneStore;
 
-/// A placed light, authored as a SceneDB component. Field-for-field
-/// identical to `GpuLight` (enforced by the size/align test
-/// below) so conversion is a zero-cost `bytemuck::cast`.
+/// A placed light, authored as a SceneDB component. Field for field
+/// `GpuLight` (`same_layout!` asserts every offset), so conversion is a
+/// zero-cost `bytemuck::cast`.
 #[derive(SceneStore, bytemuck::Pod, bytemuck::Zeroable, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 #[gpu(layout = packed, buffer = "scene_lights")]
@@ -59,17 +59,9 @@ pub struct LightComponent {
     pub ies_angle_scale: f32,
     #[gpu]
     pub ies_angle_offset: f32,
+    #[gpu]
+    pub shape: [f32; 4],
+    #[gpu]
+    pub tangent: [f32; 4],
 }
-same_layout!(LightComponent, crate::LightRow, crate::SCENE_LIGHTS, "scene_lights"; position_range, direction_outer, color_intensity, shadow_index, light_type, inner_angle, _pad, god_rays_enabled, god_rays_density, god_rays_weight, god_rays_decay, god_rays_exposure, flare_enabled, flare_type, flare_intensity, flare_scale, flare_tint_r, flare_tint_g, flare_tint_b, ies_profile_index, light_function_index, ies_angle_scale, ies_angle_offset);
-
-impl From<crate::GpuLight> for LightComponent {
-    fn from(value: crate::GpuLight) -> Self {
-        crate::LightRow::from(value).into()
-    }
-}
-
-impl From<LightComponent> for crate::GpuLight {
-    fn from(value: LightComponent) -> Self {
-        crate::LightRow::from(value).into()
-    }
-}
+same_layout!(LightComponent, crate::LightRow, crate::SCENE_LIGHTS, "scene_lights"; position_range, direction_outer, color_intensity, shadow_index, light_type, inner_angle, _pad, god_rays_enabled, god_rays_density, god_rays_weight, god_rays_decay, god_rays_exposure, flare_enabled, flare_type, flare_intensity, flare_scale, flare_tint_r, flare_tint_g, flare_tint_b, ies_profile_index, light_function_index, ies_angle_scale, ies_angle_offset, shape, tangent);

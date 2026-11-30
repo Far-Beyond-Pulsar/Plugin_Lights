@@ -78,6 +78,20 @@ test = "crates/core/engine_class_derive/tests/gpu_mirror_derive.rs (without_gpu_
 status = "verified"
 
 [[schema]]
+type = "EmitterDiskPropsGpuMirror"
+path = "lights_component::light::sub_props::emitter_disk::EmitterDiskPropsGpuMirror"
+buffers = []
+clears_on_remove = true
+releases_var_len = false
+registered = false
+writer = "none: the generated companion uploads a GPU row only for an #[engine_class(gpu_rows)] class (Phase 4); no engine class opts in"
+owner = "lights_component::light::sub_props::emitter_disk"
+disposition = "keep as a CPU mapping type (LightComponent's derived LightSourceRow is built from its mirror); nothing is uploaded"
+target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
+test = "crates/core/engine_class_derive/tests/gpu_mirror_derive.rs (without_gpu_rows_the_companion_uploads_nothing)"
+status = "verified"
+
+[[schema]]
 type = "GeneralLightPropsGpuMirror"
 path = "lights_component::light::sub_props::general::GeneralLightPropsGpuMirror"
 buffers = []
