@@ -2,6 +2,7 @@
 //!use light_incidence
 //!use frame_sky
 //!use frame_ray_stream
+//!use frame_hash
 //!use frame_light_samples
 //!use sun_transmittance
 // The lights' sampler (`helio_pass_light_sampler`, README "Light samples"):

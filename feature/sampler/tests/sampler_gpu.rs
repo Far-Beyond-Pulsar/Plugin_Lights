@@ -16,6 +16,7 @@
 //!   matches them.
 //! - **Sides**: a light behind a one-sided point is never chosen.
 
+use helio_frame_api::sampling::hash;
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
@@ -68,12 +69,6 @@ fn read<T: bytemuck::Pod>(gpu: &Gpu, buffer: &wgpu::Buffer) -> Vec<T> {
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
     bytemuck::cast_slice(&staging.slice(..).get_mapped_range().unwrap()).to_vec()
-}
-
-fn hash(mut x: u32) -> u32 {
-    x = x.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
-    x = ((x >> ((x >> 28) + 4)) ^ x).wrapping_mul(277_803_737);
-    (x >> 22) ^ x
 }
 
 /// A point of the test: where, its normal, its space (the ray encoding),
@@ -162,6 +157,7 @@ const BRUTE: &str = r#"
 //!use light_incidence
 //!use frame_sky
 //!use frame_ray_stream
+//!use frame_hash
 //!use frame_light_samples
 @group(0) @binding(0) var<storage, read> lights: array<GpuLight>;
 @group(0) @binding(1) var<storage, read> points: array<LightQuery>;
