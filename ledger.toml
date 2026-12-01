@@ -162,7 +162,7 @@ status = "verified"
 [[buffer]]
 key = "scene_lights"
 producers = ["LightComponent"]
-consumers = ["helio-pass-deferred-light", "helio-pass-flare", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-hlfs", "helio-pass-light-cull", "helio-pass-light-sampler", "helio-pass-shadow-matrix", "helio-pass-transparent", "helio-pass-vg-shade", "helio-pass-volumetric-fog", "helio-pass-voxel-planet", "helio-pass-water-sim"]
+consumers = ["helio-pass-deferred-light", "helio-pass-flare", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-light-cull", "helio-pass-light-sampler", "helio-pass-shadow-matrix", "helio-pass-transparent", "helio-pass-vg-shade", "helio-pass-volumetric-fog", "helio-pass-voxel-planet", "helio-pass-water-sim"]
 owner = "helio-scene-derivations scene join (execution output)"
 disposition = "keep: light rows are joined on the GPU from LightSourceRow and the owner transform/visibility; shadow-matrix assigns atlas slots in them (Phase 2)"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -180,16 +180,6 @@ disposition = "keep: reads scene_lights (joined from LightSourceRow) and water_v
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
 test = "plugins/installed/tests/render_acceptance.rs (meshes_and_lights_reach_the_frame_from_every_producer); plugins/installed/tests/render_acceptance.rs (environment_components_reach_the_frame); plugins/vendor/water/tests/scene_rows.rs; plugins/installed/tests/render_acceptance.rs (every_pass_of_the_editor_graph_runs)"
 status = "verified"
-
-[[pass]]
-crate = "helio-pass-hlfs"
-in_default_graph = false
-reads = ["scene_lights"]
-owner = "helio-presets (mapping and its World reader, SceneDbRayTracing); helio-pass-hlfs (algorithm)"
-disposition = "not in the engine's graph: Helio's separate HLFS graph; the engine never builds it; its World reader moved to helio-presets::ray_tracing (#1066)"
-target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
-test = "plugins/installed/tests/render_acceptance.rs (every_pass_of_the_editor_graph_runs) (absent from the editor graph)"
-status = "out-of-scope"
 
 [[pass]]
 crate = "helio-pass-light-sampler"

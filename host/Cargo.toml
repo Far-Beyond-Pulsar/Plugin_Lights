@@ -10,7 +10,6 @@ helio-feature-api = { workspace = true }
 helio-light-api = { workspace = true, features = ["host-rows"] }
 helio-pass-billboard = { workspace = true, features = ["host-rows"] }
 helio-pass-deferred-light = { workspace = true, features = ["host-rows"] }
-helio-pass-hlfs = { workspace = true }
 helio-pass-light-cull = { workspace = true }
 helio-pass-light-sampler = { workspace = true }
 helio-pass-shadow-matrix = { workspace = true }
@@ -22,7 +21,5 @@ glam = { workspace = true }
 helio = { workspace = true }
 helio-core = { workspace = true }
 helio-presets = { workspace = true }
-helio-frame-api = { workspace = true }
-helio-pass-fxaa = { workspace = true }
 helio-pass-tsr = { workspace = true }
 pollster = "0.4"

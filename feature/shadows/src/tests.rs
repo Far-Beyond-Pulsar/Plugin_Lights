@@ -47,17 +47,6 @@ fn production_shadow_shaders_validate() {
             .replace("__PP_TAIL_VEC4__", "64");
         validate(path, &helio_core::shader::resolve_with(&source, SNIPPETS));
     }
-    let prefix = "const USE_RAY_TRANSMISSION:bool=false; const USE_TILE_PRESAMPLING:bool=false; alias Visibility=f32; alias VisibilityCache=vec4f; fn visibility_nonzero(v:f32)->bool{return v>0.0;} fn visibility_missing(v:f32)->bool{return v<0.0;} fn visibility_from_rgb(v:vec3f)->f32{return v.x;}";
-    let mut source = prefix.to_string();
-    for name in ["common", "lighting", "shadows", "sample"] {
-        source.push_str(
-            &std::fs::read_to_string(root.join(format!("hlfs/shaders/{name}.wgsl"))).unwrap(),
-        );
-    }
-    validate(
-        "HLFS raster fallback",
-        &helio_core::shader::resolve_with(&source, SNIPPETS),
-    );
 }
 
 #[test]

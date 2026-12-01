@@ -2,7 +2,7 @@
 name = "lights_component"
 version = "0.1.0"
 edition = "2024"
-description = "Lights (pulsar.lights): the light and reflection capture components, the light's source row, its join, its editor icon and the plugin's Helio feature set (shadow views, light binning, deferred and light-field lighting, billboards) and settings"
+description = "Lights (pulsar.lights): the light and reflection capture components, the light's source row, its join, its editor icon and the plugin's Helio feature set (shadow views, light binning, the light sampler, deferred lighting, billboards) and settings"
 
 # The plugin's root crate (`lights_plugin`) submits what this crate defines:
 # the component classes, the join, the render features, the settings group,
@@ -46,7 +46,6 @@ helio-light-api = { workspace = true }
 view-icons-api = { workspace = true }
 image = { workspace = true, features = ["png"] }
 helio-pass-deferred-light = { workspace = true }
-helio-pass-hlfs = { workspace = true }
 helio-pass-light-cull = { workspace = true }
 helio-pass-light-sampler = { workspace = true }
 helio-pass-shadow-matrix = { workspace = true }

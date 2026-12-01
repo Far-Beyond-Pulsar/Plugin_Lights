@@ -13,19 +13,15 @@
 pub use helio_light_api::host_rows::LightComponent;
 pub use helio_pass_billboard::host_rows::BillboardComponent;
 pub use helio_pass_deferred_light::host_rows::ReflectionCaptureComponent;
-/// The light-field pipelines (`Preset::Model(HLFS)`), for a host that builds
-/// its own presets.
-pub use helio_pass_hlfs::{HLFS, HLFS_FXAA};
 
 /// The lights' Helio features: the shadow views, the light binning, the
-/// lighting models (deferred, light-field) and the billboards.
+/// light sampler, deferred lighting and the billboards.
 pub fn features() -> helio_feature_api::FeatureSet {
     helio_feature_api::FeatureSet::new()
         .with(helio_pass_shadow_matrix::ShadowViewsFeature)
         .with(helio_pass_light_cull::LightCullFeature)
         .with(helio_pass_light_sampler::LightSamplerFeature)
         .with(helio_pass_deferred_light::DeferredLightingFeature)
-        .with(helio_pass_hlfs::HlfsFeature)
         .with(helio_pass_billboard::BillboardFeature::new(vec![
             helio_pass_billboard::IconImage {
                 rows: helio_pass_billboard::BILLBOARD_INSTANCES.name(),

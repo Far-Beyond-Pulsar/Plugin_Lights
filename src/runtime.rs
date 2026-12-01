@@ -21,8 +21,8 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     // ── Rendering ───────────────────────────────────────────────────────────
 
-    // The shadow views, the light binning, deferred and light-field lighting
-    // and the billboards, configured from the project's shadow settings.
+    // The shadow views, the light binning, the light sampler, deferred
+    // lighting and the billboards, configured from the project's shadow settings.
     p.add(RenderFeatureRegistration {
         origin: p.origin(),
         features: lights_component::render_features,
@@ -33,12 +33,6 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(SettingsGroupRegistration {
         origin: p.origin(),
         group: &helio_light_api::SHADOWS,
-    });
-
-    // The project's `many_lights` settings group (the HLFS pipelines' quality).
-    p.add(SettingsGroupRegistration {
-        origin: p.origin(),
-        group: &lights_component::MANY_LIGHTS,
     });
 
     // The lights' join: the light list, its directional light and the editor's
@@ -93,7 +87,6 @@ mod tests {
             "helio.lights.shadow_views",
             "helio.lights.binning",
             "helio.lights.deferred",
-            "helio.hlfs",
         ] {
             assert!(ids.contains(&id), "{id} missing from {ids:?}");
         }

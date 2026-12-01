@@ -2,7 +2,7 @@
 //!
 //! Shadow matrices are this pass's own per-frame output; shadow quality/CSM
 //! configuration is consumed by every pass that shades against shadows
-//! (gbuffer, deferred-light, hlfs, volumetric-fog) but this pass is the one
+//! (gbuffer, deferred-light, volumetric-fog) but this pass is the one
 //! that actually computes the cascades, so it owns the shape.
 
 use bytemuck::{Pod, Zeroable};
@@ -25,7 +25,7 @@ pub struct GpuShadowMatrix {
 }
 
 /// Cascade far-plane distances (metres) shared by all passes that read or
-/// write CSM data (GBuffer, DeferredLight, HLFS).
+/// write CSM data (GBuffer, DeferredLight).
 ///
 /// **Must stay in sync** with the WGSL constant `CSM_SPLITS` in
 /// `helio-pass-shadow-matrix/shaders/shadow_matrices.wgsl`.

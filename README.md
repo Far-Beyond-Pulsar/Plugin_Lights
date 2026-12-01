@@ -21,13 +21,12 @@ draw phases and api crates.
 |---|---|---|
 | `helio-light-api` | `api/` | The lights' public contract: the light list and its directional light, the screen-tile binning, the shadow views' matrices, budget, settings and dirty flags, the sun's occlusion pages, and their WGSL (the light row, the forward light function, the shadow atlas). The one crate another kind reads a light concept from. |
 | `lights_plugin` | `./` (`src/`) | The plugin's root crate: the one place it registers everything it contributes (`src/runtime.rs`; `src/editor.rs` with the `editor` feature). Its integration tests are in `tests/`. |
-| `lights_component` | `component/` | Lights (pulsar.lights): the light and reflection capture components, the light's source row, its join, its editor icon and the plugin's Helio feature set (shadow views, light binning, deferred and light-field lighting) and settings. Its editor icon image is drawn by the viewport icons plugin |
+| `lights_component` | `component/` | Lights (pulsar.lights): the light and reflection capture components, the light's source row, its join, its editor icon and the plugin's Helio feature set (shadow views, light binning, the light sampler, deferred lighting) and settings. Its editor icon image is drawn by the viewport icons plugin |
 | `lights_editor` | `editor/` | Lights (pulsar.lights): the editor crate -- the level editor's light icon, Create menu lights, environment mixer entries and starter setups |
 | `lights-examples` | `examples/` | Lights (pulsar.lights): the examples whose subject is the lights (IES profiles, many lights, light icons), over Helio's presets with the meshes' and the lights' features |
 | `helio-pass-light-cull` | `feature/cull/` | Helio render pass: tiled light culling (Forward+ style) |
 | `helio-pass-light-sampler` | `feature/sampler/` | Helio pass: the lights' sampler behind the frame's direct-light contract (`rays::light_samples`): the lights' records for the frame's light tree (one a light-list row, written when the list or the frame's origin changes, the changed rows listed for the tree's refit), and the evaluation of the lights the tree chose for each point a consumer asks about (GI's probe hits, the reference path tracer's bounces) by `light_sample_evaluate` |
 | `helio-pass-deferred-light` | `feature/deferred/` | Helio pass: the deferred lighting model, over the frame's lighting inputs |
-| `helio-pass-hlfs` | `feature/hlfs/` | Helio render pass: Hierarchical Light-Field Sampling (HLFS) |
 | `helio-pass-shadow-matrix` | `feature/shadows/` | Helio pass: the shadow views' matrices |
 | `helio-light-host` | `host/` | The lights' Helio features and row components for standalone Helio hosts (pulsar.lights): the plugins' examples, tests and demos. Engines register their own components and install the lights' join. |
 
@@ -46,8 +45,7 @@ draw phases and api crates.
   profile, the light function and the air a sun crosses), which the
   deferred lighting, the forward function and the sampler call; how a
   surface returns it is the frame's BSDF (`helio_frame_api::gbuffer::
-  BSDF_SNIPPET`), not the lights'. HLFS keeps its own light evaluation
-  (open: it does not call these yet).
+  BSDF_SNIPPET`), not the lights'.
 - **Its standalone hosts also compose**: `helio-mats` (materials); `helio-mesh-api, helio-mesh-host, helio-pass-forward-lit, helio-vg-stream` (meshes) (demos and GPU tests
   draw a whole scene; the plugin itself does not depend on these).
 
@@ -58,9 +56,8 @@ Every pass the plugin's feature adds to the default pipeline is a node of `.rend
 | Node kind | Title | Default placement |
 |---|---|---|
 | `helio.pass.shadow_matrix` | Shadows: Light Matrices | Scene Prep, before the shadow-caster phase |
-| `helio.pass.light_cull` | Lighting: Tile Light Binning | Visibility slot, order 100 (builds nothing under light-field shading) |
+| `helio.pass.light_cull` | Lighting: Tile Light Binning | Visibility slot, order 100 |
 | `helio.pass.deferred_light` | Lighting: Deferred | the deferred model's point `lighting.model.deferred` |
-| `helio.pass.hlfs` | Lighting: HLFS | the light-field model's point `lighting.model.light_field` |
 
 ## Building and testing
 
@@ -72,8 +69,8 @@ only inside a Pulsar-Native checkout:
 ```bash
 git clone --recursive https://github.com/Far-Beyond-Pulsar/Pulsar-Native
 cd Pulsar-Native
-cargo check -p helio-light-api -p lights_component -p lights_editor -p lights_plugin --features lights_plugin/editor -p lights-examples -p helio-pass-light-cull -p helio-pass-light-sampler -p helio-pass-deferred-light -p helio-pass-hlfs -p helio-pass-shadow-matrix -p helio-light-host --tests
-cargo test -p helio-light-api -p lights_component -p lights_plugin -p helio-pass-light-cull -p helio-pass-light-sampler -p helio-pass-deferred-light -p helio-pass-hlfs -p helio-pass-shadow-matrix
+cargo check -p helio-light-api -p lights_component -p lights_editor -p lights_plugin --features lights_plugin/editor -p lights-examples -p helio-pass-light-cull -p helio-pass-light-sampler -p helio-pass-deferred-light -p helio-pass-shadow-matrix -p helio-light-host --tests
+cargo test -p helio-light-api -p lights_component -p lights_plugin -p helio-pass-light-cull -p helio-pass-light-sampler -p helio-pass-deferred-light -p helio-pass-shadow-matrix
 ```
 
 Suites that render real frames need a GPU; CI leaves them out by name
