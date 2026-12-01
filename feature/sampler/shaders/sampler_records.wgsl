@@ -29,6 +29,9 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> records: array<LightRecord>;
 // How many changed, whether the set changed, then the changed rows.
 @group(0) @binding(3) var<storage, read_write> changes: array<atomic<u32>>;
+// How many lights a ray can meet (a shaped light or a sun with a disc): the
+// lights' tracer runs only while there is one.
+@group(0) @binding(4) var<storage, read_write> met: array<atomic<u32>, 4>;
 // Declared for the shapes' snippet; this pass samples nothing.
 @group(1) @binding(0) var<uniform> sky_frame: SkyFrame;
 @group(1) @binding(1) var ies_textures: texture_2d_array<f32>;
@@ -86,6 +89,9 @@ fn light_records(@builtin(global_invocation_id) id: vec3<u32>) {
     let row = id.x;
     if row >= params.rows { return; }
     let fresh = record_of(lights[row], row);
+    if fresh.power > 0.0 && (light_record_flags(fresh.info) & LIGHT_RECORD_DELTA) == 0u {
+        atomicAdd(&met[0], 1u);
+    }
     var held = records[row];
     let infinite = (light_record_flags(held.info) & LIGHT_RECORD_INFINITE) != 0u;
     if params.moved != 0u && !infinite {

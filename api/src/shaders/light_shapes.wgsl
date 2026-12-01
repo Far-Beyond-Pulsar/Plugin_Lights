@@ -405,6 +405,95 @@ fn light_ray_sphere(o: vec3<f32>, dir: vec3<f32>, c: vec3<f32>, r: f32) -> f32 {
     return select(-1.0, t1, t1 > 0.0);
 }
 
+// Where a ray from frame point `p` along unit `dir` first meets a local
+// light's shape on a side that emits toward `p` (`t` its distance, -1: it
+// does not; `y` the point, `n` the outward normal there, `cos_l` the
+// cosine between them and the way back to `p`, exact where a dot product
+// would cancel). Geometry only: range and spot cone are the radiance's.
+struct LightShapeHit {
+    t: f32,
+    y: vec3<f32>,
+    n: vec3<f32>,
+    cos_l: f32,
+}
+
+fn light_shape_miss() -> LightShapeHit {
+    return LightShapeHit(-1.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 0.0);
+}
+
+fn light_shape_hit(light: GpuLight, p: vec3<f32>, dir: vec3<f32>) -> LightShapeHit {
+    let c = light.position_range.xyz;
+    let kind = light_shape(light);
+    if kind == LIGHT_SHAPE_RECT || kind == LIGHT_SHAPE_DISK {
+        if !light_flat_faces(light, p) { return light_shape_miss(); }
+        let axis = light_shape_axis(light);
+        let denom = dot(dir, axis);
+        if abs(denom) < 1e-9 { return light_shape_miss(); }
+        let t = dot(c - p, axis) / denom;
+        if !(t > 0.0) { return light_shape_miss(); }
+        let y = p + t * dir;
+        let n = axis * sign(dot(axis, p - c));
+        // A sample on the rim must find itself: a margin of 1e-4 of the size.
+        if kind == LIGHT_SHAPE_DISK {
+            let r = light.shape.y;
+            if dot(y - c, y - c) > r * r * 1.0002 { return light_shape_miss(); }
+            return LightShapeHit(t, y, n, abs(denom));
+        }
+        let f = light_rect_frame(light);
+        let local = vec2<f32>(dot(y - f.corner, f.ex), dot(y - f.corner, f.ey));
+        let margin = 1e-4 * max(f.w, f.h);
+        if any(local < vec2<f32>(-margin)) || local.x > f.w + margin || local.y > f.h + margin { return light_shape_miss(); }
+        return LightShapeHit(t, y, n, abs(denom));
+    }
+    if kind == LIGHT_SHAPE_TUBE {
+        let v = light_tube_view(light, p);
+        // The capsule's nearest point along `dir`: the cylinder or a cap.
+        var hit = light_shape_miss();
+        var t = 1e30;
+        let rel = p - c;
+        let dp = dir - dot(dir, v.axis) * v.axis;
+        let op = rel - dot(rel, v.axis) * v.axis;
+        // The closest approach across the axis, its discriminant without
+        // cancellation (as `light_ray_sphere`); the cylinder's cosine at its
+        // hit from it (the hit's radius has no part along the ray's closest
+        // approach): exact where the normal's dot product would cancel.
+        let qa = dot(dp, dp);
+        let mid = -dot(op, dp) / max(qa, 1e-12);
+        let closest = op + mid * dp;
+        let h = v.radius * v.radius - dot(closest, closest);
+        if qa > 1e-12 && h >= 0.0 {
+            let tc = mid - sqrt(h / qa);
+            let along = dot(rel + tc * dir, v.axis);
+            if tc > 0.0 && abs(along) <= 0.5 * v.length * (1.0 + 1e-5) {
+                t = tc;
+                hit = LightShapeHit(tc, p + tc * dir, normalize(op + tc * dp), sqrt(h * qa) / v.radius);
+            }
+        }
+        for (var e = 0; e < 2; e++) {
+            let end = c + select(-0.5, 0.5, e == 0) * v.length * v.axis;
+            let te = light_ray_sphere(p, dir, end, v.radius);
+            if te > 0.0 && te < t {
+                let ye = p + te * dir;
+                // Only the end's half outside the cylinder is the tube's.
+                if dot(ye - end, v.axis) * select(-1.0, 1.0, e == 0) >= 0.0 {
+                    t = te;
+                    let n = (ye - end) / v.radius;
+                    hit = LightShapeHit(te, ye, n, dot(n, -dir));
+                }
+            }
+        }
+        if !(hit.cos_l > 0.0) { return light_shape_miss(); }
+        return hit;
+    }
+    // A sphere: its near side, or its far side from inside it.
+    let r = light.shape.y;
+    let t = light_ray_sphere(p, dir, c, r);
+    if !(t > 0.0) { return light_shape_miss(); }
+    let y = p + t * dir;
+    let n = (y - c) / r;
+    return LightShapeHit(t, y, n, abs(dot(n, dir)));
+}
+
 // The solid-angle density `light_sample_evaluate` draws unit direction `dir`
 // from frame point `p` with (0 for a delta light, or a direction that does
 // not meet the light where it emits toward `p`).
@@ -419,81 +508,48 @@ fn light_shape_pdf(light: GpuLight, p: vec3<f32>, dir: vec3<f32>) -> f32 {
     if all(light_shape_radiance(light, p) <= vec3<f32>(0.0)) { return 0.0; }
     let c = light.position_range.xyz;
     let kind = light_shape(light);
-    if kind == LIGHT_SHAPE_RECT || kind == LIGHT_SHAPE_DISK {
-        if !light_flat_faces(light, p) { return 0.0; }
-        let axis = light_shape_axis(light);
-        let denom = dot(dir, axis);
-        if abs(denom) < 1e-9 { return 0.0; }
-        let t = dot(c - p, axis) / denom;
-        if !(t > 0.0) { return 0.0; }
-        let y = p + t * dir;
-        let cos_l = abs(denom);
-        // A sample on the rim must find itself: a margin of 1e-4 of the size.
-        if kind == LIGHT_SHAPE_DISK {
-            let r = light.shape.y;
-            if dot(y - c, y - c) > r * r * 1.0002 { return 0.0; }
-            return t * t / (cos_l * LIGHT_SHAPE_PI * r * r);
-        }
+    if kind == LIGHT_SHAPE_SPHERE {
+        let r = light.shape.y;
+        let to_c = c - p;
+        let d2 = dot(to_c, to_c);
+        if d2 <= r * r { return 1.0 / (4.0 * LIGHT_SHAPE_PI); }
+        let one_minus = light_cone_one_minus_cos(r * r / d2);
+        return select(0.0, 1.0 / (2.0 * LIGHT_SHAPE_PI * one_minus), 1.0 - dot(dir, to_c / sqrt(d2)) <= one_minus);
+    }
+    let h = light_shape_hit(light, p, dir);
+    if !(h.t > 0.0) || !(h.cos_l > 0.0) { return 0.0; }
+    if kind == LIGHT_SHAPE_DISK {
+        let r = light.shape.y;
+        return h.t * h.t / (h.cos_l * LIGHT_SHAPE_PI * r * r);
+    }
+    if kind == LIGHT_SHAPE_RECT {
         let f = light_rect_frame(light);
-        let local = vec2<f32>(dot(y - f.corner, f.ex), dot(y - f.corner, f.ey));
-        let margin = 1e-4 * max(f.w, f.h);
-        if any(local < vec2<f32>(-margin)) || local.x > f.w + margin || local.y > f.h + margin { return 0.0; }
         let sr = light_rect_spherical(f, p);
         if sr.solid >= LIGHT_RECT_SOLID_MIN { return 1.0 / sr.solid; }
-        return t * t / (cos_l * f.w * f.h);
+        return h.t * h.t / (h.cos_l * f.w * f.h);
     }
-    if kind == LIGHT_SHAPE_TUBE {
-        let v = light_tube_view(light, p);
-        // The capsule's nearest point along `dir`: the cylinder or a cap.
-        var t = 1e30;
-        var y = vec3<f32>(0.0);
-        var n = vec3<f32>(0.0);
-        // The cylinder's cosine at its hit, from the discriminant (the hit's
-        // radius has no part along the ray's closest approach): exact where
-        // the normal's dot product would cancel; -1 for a cap's hit.
-        var cos_hit = -1.0;
-        let rel = p - c;
-        let dp = dir - dot(dir, v.axis) * v.axis;
-        let op = rel - dot(rel, v.axis) * v.axis;
-        // The closest approach across the axis, its discriminant without
-        // cancellation (as `light_ray_sphere`).
-        let qa = dot(dp, dp);
-        let mid = -dot(op, dp) / max(qa, 1e-12);
-        let closest = op + mid * dp;
-        let h = v.radius * v.radius - dot(closest, closest);
-        if qa > 1e-12 && h >= 0.0 {
-            let tc = mid - sqrt(h / qa);
-            let along = dot(rel + tc * dir, v.axis);
-            if tc > 0.0 && abs(along) <= 0.5 * v.length * (1.0 + 1e-5) {
-                t = tc;
-                y = p + tc * dir;
-                n = normalize(op + tc * dp);
-                cos_hit = sqrt(h * qa) / v.radius;
-            }
-        }
-        for (var e = 0; e < 2; e++) {
-            let end = c + select(-0.5, 0.5, e == 0) * v.length * v.axis;
-            let te = light_ray_sphere(p, dir, end, v.radius);
-            if te > 0.0 && te < t {
-                let ye = p + te * dir;
-                // Only the end's half outside the cylinder is the tube's.
-                if dot(ye - end, v.axis) * select(-1.0, 1.0, e == 0) >= 0.0 {
-                    t = te;
-                    y = ye;
-                    n = (ye - end) / v.radius;
-                    cos_hit = -1.0;
-                }
-            }
-        }
-        if t >= 1e30 { return 0.0; }
-        let cos_l = select(dot(n, -dir), cos_hit, cos_hit >= 0.0);
-        if !(cos_l > 0.0) { return 0.0; }
-        return light_tube_area_density(light, v, p, y) * t * t / cos_l;
+    let v = light_tube_view(light, p);
+    return light_tube_area_density(light, v, p, h.y) * h.t * h.t / h.cos_l;
+}
+
+// Whether a ray along unit `dir` meets a directional light's disc.
+fn light_disc_hit(light: GpuLight, dir: vec3<f32>) -> bool {
+    if light.light_type != LIGHT_DIRECTIONAL || !light_has_extent(light) { return false; }
+    let toward = normalize(-light.direction_outer.xyz);
+    let s = sin(0.5 * light.shape.y);
+    return 1.0 - dot(dir, toward) <= 2.0 * s * s;
+}
+
+// The radiance a ray from `p` (the eye at `eye`) along unit `dir` sees on
+// `light` where it meets it (`light_shape_hit`, `light_disc_hit`): what a
+// light sample of that direction carries times its density (the sampled
+// estimate's integrand), so the two techniques count one light alike.
+fn light_seen(light: GpuLight, p: vec3<f32>, dir: vec3<f32>, eye: vec3<f32>) -> vec3<f32> {
+    if light.light_type == LIGHT_DIRECTIONAL {
+        let toward = normalize(-light.direction_outer.xyz);
+        let s = sin(0.5 * light.shape.y);
+        let solid = 2.0 * LIGHT_SHAPE_PI * 2.0 * s * s;
+        return light.color_intensity.xyz * light.color_intensity.w * light_air(light, p, eye, toward) / solid;
     }
-    let r = light.shape.y;
-    let to_c = c - p;
-    let d2 = dot(to_c, to_c);
-    if d2 <= r * r { return 1.0 / (4.0 * LIGHT_SHAPE_PI); }
-    let one_minus = light_cone_one_minus_cos(r * r / d2);
-    return select(0.0, 1.0 / (2.0 * LIGHT_SHAPE_PI * one_minus), 1.0 - dot(dir, to_c / sqrt(d2)) <= one_minus);
+    return light_shape_radiance(light, p) * light_profile(light, -dir, p);
 }

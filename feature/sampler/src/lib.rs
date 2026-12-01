@@ -25,9 +25,10 @@
 //!   over the tree's probability of the choice. A delta light's sample has
 //!   density 0; a shaped light's, the solid-angle density of its direction
 //!   times the choice's probability.
-//! - **Densities**: none yet. No tracer answers a ray that meets a light
-//!   (the lights' tracer for shapes and the sun's disc is the next step), so
-//!   no hit is a light's to answer for.
+//! - **Densities** ([`tracer`]): the lights' tracer answers the rays of
+//!   streams that meet lights (a rect light's face, a sun's disc), and the
+//!   sampler answers density questions about those hits: the tree's
+//!   probability of the light times its density of the direction.
 //!
 //! **What scales with what.** Records: one dispatch over the light list's
 //! rows on a frame it changed (the light join's own cadence), nothing
@@ -35,9 +36,13 @@
 //! one dispatch a batch, one light a query. Nothing a frame scans every
 //! light for every point.
 
+pub mod tracer;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
+use helio_core::gpu_cache::{PooledBuffer, ReadbackPool};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_feature_api::{Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::lighting::sky::{SKY_FRAME, SKY_FRAME_BYTES, SKY_SNIPPET};
@@ -46,7 +51,7 @@ use helio_frame_api::rays::light_samples::{
     self, LightBatch, LightRecord, LightRecords, LightSampler, RecordsFrame, RegisterLightSampler,
     SamplerId, CHANGES_HEADER_WORDS,
 };
-use helio_frame_api::rays::stream;
+use helio_frame_api::rays::stream::{self, RegisterRayTracer};
 use helio_light_api::{IesProfiles, LIGHT_LIST, SCENE_LIGHTS};
 use pulsar_scenedb::gpu::BufferKey;
 
@@ -82,8 +87,12 @@ struct EvaluateParams {
     info: [u32; 4],
 }
 
+/// The lights' sampler's name (`light_samples::id_of`).
+pub const SAMPLER: &str = "lights";
+
 /// The lights' sampler as a feature: it registers the sampler that
-/// publishes the lights to the frame's light tree and evaluates its choices.
+/// publishes the lights to the frame's light tree and evaluates its choices,
+/// and the tracer of the lights' own surfaces.
 pub struct LightSamplerFeature;
 
 impl Feature for LightSamplerFeature {
@@ -94,6 +103,7 @@ impl Feature for LightSamplerFeature {
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(SCENE_LIGHTS);
         registrar.light_sampler(sampler());
+        registrar.ray_tracer(tracer::tracer());
     }
 }
 
@@ -102,17 +112,18 @@ impl Feature for LightSamplerFeature {
 /// [`light_samples::offer`]).
 pub fn sampler() -> LightSampler {
     LightSampler {
-        name: "lights",
+        name: SAMPLER,
         supported: Arc::new(|_| true),
         records: Arc::new(
             |build: &mut NodeBuild<'_, '_>, records: &LightRecords, id: SamplerId| {
-                let pass = LightRecordsPass::new(build.env.device, records.clone(), id);
+                let met = tracer::hittable(build.env);
+                let pass = LightRecordsPass::new(build.env.device, records.clone(), id, met);
                 build.graph.add_pass(Box::new(pass));
                 Ok(())
             },
         ),
         evaluate: Arc::new(build_evaluate),
-        pdf: None,
+        pdf: Some(Arc::new(tracer::build_pdf)),
     }
 }
 
@@ -230,13 +241,24 @@ pub struct LightRecordsPass {
     origin: Option<glam::DVec3>,
     /// Whether this frame writes.
     write: bool,
+    /// The lights a ray can meet, counted on every write (word 0) and read
+    /// back without waiting into `hittable` (the tracer's membership).
+    met: wgpu::Buffer,
+    hittable: tracer::Hittable,
+    readbacks: ReadbackPool,
+    pending: Option<(PooledBuffer, bool, Arc<AtomicBool>)>,
     cache: helio_core::gpu_cache::GpuCache,
 }
 
 impl LightRecordsPass {
     /// The records of sampler `sampler`, published under `published`'s
     /// names.
-    pub fn new(device: &wgpu::Device, published: LightRecords, sampler: SamplerId) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        published: LightRecords,
+        sampler: SamplerId,
+        hittable: tracer::Hittable,
+    ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Light records"),
             entries: &[
@@ -244,6 +266,7 @@ impl LightRecordsPass {
                 storage(1, true),
                 storage(2, false),
                 storage(3, false),
+                storage(4, false),
             ],
         });
         let pipeline = pipeline(
@@ -280,8 +303,33 @@ impl LightRecordsPass {
             written: None,
             origin: None,
             write: false,
+            met: buffer(device, "Lights a ray meets", 16, usage),
+            hittable,
+            readbacks: ReadbackPool::new("Lights a ray meets read-back"),
+            pending: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
         }
+    }
+
+    /// The count of lights a ray meets, once its read-back is back.
+    fn read_back(&mut self) {
+        let Some((buffer, mapping, ready)) = self.pending.as_mut() else {
+            return;
+        };
+        if !*mapping {
+            buffer.map_read(ready.clone());
+            *mapping = true;
+            return;
+        }
+        if !ready.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mapped) = buffer.slice(..).get_mapped_range() {
+            let count = bytemuck::pod_read_unaligned::<u32>(&mapped[..4]);
+            self.hittable.0.store(count, Ordering::Relaxed);
+        }
+        buffer.unmap();
+        self.pending = None;
     }
 }
 
@@ -308,10 +356,21 @@ impl RenderPass for LightRecordsPass {
         self.generation = previous.generation;
         self.written = previous.written.take();
         self.origin = previous.origin;
+        std::mem::swap(&mut self.met, &mut previous.met);
+        self.pending = previous.pending.take();
+        self.hittable
+            .0
+            .store(previous.hittable.count(), Ordering::Relaxed);
         true
     }
 
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        // No light batch: the tracer's passes leave with it.
+        self.hittable.0.store(0, Ordering::Relaxed);
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        self.read_back();
         let list = ctx.scene_buffers.get(BufferKey::of(LIGHT_LIST));
         self.rows = list.map_or(0, |lights| lights.row_capacity());
         if self.rows > self.capacity {
@@ -389,11 +448,13 @@ impl RenderPass for LightRecordsPass {
                     entry(1, &lights),
                     entry(2, &self.records),
                     entry(3, &self.changes),
+                    entry(4, &self.met),
                 ],
             },
         );
         let mut cmds = ctx.graphics_cmds();
         cmds.clear_buffer(&self.changes, 0, Some(u64::from(CHANGES_HEADER_WORDS) * 4));
+        cmds.clear_buffer(&self.met, 0, None);
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Light records"),
             timestamp_writes: None,
@@ -401,6 +462,14 @@ impl RenderPass for LightRecordsPass {
         pass.set_bind_group(0, Some(&group), &[]);
         pass.set_pipeline(&self.pipeline);
         pass.dispatch_workgroups(self.rows.div_ceil(64), 1, 1);
+        drop(pass);
+        // The count back without waiting (one read-back at a time: a later
+        // write's count is taken when the slot is free again).
+        if self.pending.is_none() {
+            let staging = self.readbacks.get(ctx.device, 16);
+            cmds.copy_buffer_to_buffer(&self.met, 0, &staging, 0, 16);
+            self.pending = Some((staging, false, Arc::new(AtomicBool::new(false))));
+        }
         Ok(())
     }
 
