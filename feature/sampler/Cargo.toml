@@ -2,7 +2,7 @@
 name = "helio-pass-light-sampler"
 version = "0.1.0"
 edition = "2021"
-description = "Helio pass: the lights' sampler behind the frame's direct-light contract (a world-space light grid, one light a point by its contribution)"
+description = "Helio pass: the lights' sampler behind the frame's direct-light contract (the lights' records for the frame's light tree, and their evaluation of its choices)"
 license = "MPL-2.0"
 
 [dependencies]
@@ -13,7 +13,9 @@ helio-core = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 pulsar_scenedb = { workspace = true }
+glam = { workspace = true }
 
 [dev-dependencies]
 pollster = "0.4"
-glam = { workspace = true }
+# The frame's light tree, offered in the tests as Helio's presets offer it.
+helio-pass-light-tree = { workspace = true }
