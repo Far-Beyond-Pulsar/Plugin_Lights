@@ -27,7 +27,7 @@ const READER: &str = "//!use frame_surface
 @group(0) @binding(0) var<uniform> sky_frame: SkyFrame;
 @group(0) @binding(1) var ies_textures: texture_2d_array<f32>;
 @group(0) @binding(2) var ies_sampler: sampler;
-@group(0) @binding(3) var ltc_table: texture_2d_array<f32>;
+@group(0) @binding(3) var ltc_table: texture_2d<f32>;
 @group(0) @binding(4) var<storage, read> lights: array<GpuLight>;
 @group(0) @binding(5) var<storage, read_write> out: array<vec4<f32>>;
 @compute @workgroup_size(1)
