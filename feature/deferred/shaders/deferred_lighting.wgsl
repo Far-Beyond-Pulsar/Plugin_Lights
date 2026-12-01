@@ -196,7 +196,7 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 @group(2) @binding(18) var ies_textures: texture_2d_array<f32>;
 // The closed form's table (`helio_light_api::ltc_table`): a shaped light's
 // linearly transformed cosines (`light_ltc`).
-@group(2) @binding(22) var ltc_table: texture_2d_array<f32>;
+@group(2) @binding(22) var ltc_table: texture_2d<f32>;
 @group(2) @binding(19) var ies_sampler: sampler;
 // Coloured transmittance of translucent shadow casters (stained glass), stored
 // as complements: rgb = 1 - T, a = 1 - light-space depth of the nearest pane.
@@ -1083,8 +1083,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     var lit_surface = surface;
     lit_surface.normal = N;
     lit_surface.specular_f0 = F0;
-    // Its frame once, not a light (`bsdf_prepare`).
-    let lit = bsdf_prepare(lit_surface);
+    // Its frame and view's albedo once, not a light (`bsdf_prepare`).
+    let lit = bsdf_prepare(lit_surface, V);
     if ENABLE_LIGHTING {
         let tile_x = u32(in.clip_pos.x) / TILE_SIZE;
         let tile_y = u32(in.clip_pos.y) / TILE_SIZE;
@@ -1160,7 +1160,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             // Light too faint to see is skipped (the lighting's cut before
             // the BSDF moved to the frame; light_forward's too).
             if !back && all(incidence.radiance < vec3<f32>(0.002)) { continue; }
-            Lo += transmit * bsdf_eval_prepared(lit, V, incidence.L) * incidence.radiance * visible;
+            Lo += transmit * bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * visible;
         }
     }
 
@@ -1349,9 +1349,9 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
     let NdV = max(dot(N, V), 0.0);
     let R = reflect(-V, N);
     // What the specular lobe makes of radiance arriving along it (the split
-    // sum): the probes' and every layer's radiance alike.
-    let env_brdf = bsdf_environment_split_sum(NdV, roughness);
-    let lobe = F0 * env_brdf.x + env_brdf.y;
+    // sum, the frame's fit of its lobe, multiple scattering included): the
+    // probes' and every layer's radiance alike.
+    let lobe = bsdf_specular_reflectance(NdV, roughness * roughness, F0);
 
     var spec_ind = vec3<f32>(0.0);
     if globals.enable_env_reflections != 0u {

@@ -1,10 +1,10 @@
 //! The lights' linearly transformed cosines (Heitz, Dupuy, Hill and Neubelt,
 //! "Real-Time Polygonal-Light Shading with Linearly Transformed Cosines",
 //! SIGGRAPH 2016), fitted here to the frame's own specular lobe
-//! (`helio_frame_api`'s `surface_bsdf.wgsl`, `bsdf_specular`: GGX with
-//! alpha = roughness^2 and its `1e-4` terms, Smith-Schlick masking with
-//! `k = (roughness + 1)^2 / 8`), so the closed form integrates the lobe the
-//! lighting evaluates and not a textbook GGX. Our own fit, written from the
+//! (`helio_frame_api`'s `surface_bsdf.wgsl`, `bsdf_specular`: GGX of width
+//! alpha = roughness^2, never below the contract's `BSDF_MIN_ALPHA`
+//! ([`MIN_ALPHA`]), with Smith's height-correlated masking-shadowing), so
+//! the closed form integrates the lobe the lighting evaluates. Our own fit, written from the
 //! paper's method; no third party's table or code.
 //!
 //! For each roughness `r` (columns) and view `cos_o = 1 - v^2` (rows, `v`
@@ -27,22 +27,21 @@
 //! each fit starting from its neighbour's, so the table varies smoothly and
 //! bilinear filtering between entries is sound.
 //!
-//! The table ([`generate`], `2 * SIZE * SIZE` texels of four `f32`, layer
-//! major, then row (`v`), then column (roughness)):
-//!
-//! - layer 0: `M^-1` divided by its middle entry, as `(m00, m02, m20, m22)`
-//!   (the others are 0 and the middle 1);
-//! - layer 1: `(A, B, L1, 0)`: the lobe's integral `A = int rho`, its
-//!   Fresnel share `B = int rho (1 - wo.h)^5` (so the specular reflectance
-//!   under the lobe is `f0 (A - B) + f90 B`, Schlick's Fresnel inside the
-//!   integral), and the fit's L1 error.
+//! The table ([`generate`], `SIZE * SIZE` texels of four `f32`, row (`v`)
+//! major, then column (roughness)): `M^-1` divided by its middle entry, as
+//! `(m00, m02, m20, m22)` (the others are 0 and the middle 1). The lobe's
+//! shape only: its magnitude, `f0 (A - B) + f90 B` with `A = int rho` and `B
+//! = int rho (1 - wo.h)^5`, is the frame's (`bsdf_albedo`, its fit of the
+//! same lobe's albedo: within 0.0048 of this crate's `A` and `B` relative to
+//! `A` at every entry from n.wo 0.02, the fit's own bound). [`measure`]
+//! gives an entry's `A` and L1 error back.
 
 use std::f64::consts::PI;
 
 /// Entries along each axis.
 pub const SIZE: usize = 64;
 /// Bytes of the table [`generate`] returns, as [`to_bytes`] writes it.
-pub const BYTES: usize = 2 * SIZE * SIZE * 4 * 4;
+pub const BYTES: usize = SIZE * SIZE * 4 * 4;
 /// The roughness of the first column: a smoother lobe is a delta the table
 /// cannot hold (at 0 the frame's lobe is zero).
 pub const MIN_ROUGHNESS: f64 = 0.01;
@@ -110,24 +109,29 @@ fn inverse(m: &M3) -> M3 {
     ]
 }
 
-/// The frame's specular lobe times the cosine, Fresnel 1: `bsdf_specular`
-/// (isotropic) term for term.
+/// The frame's narrowest lobe (`surface_bsdf.wgsl`'s `BSDF_MIN_ALPHA`).
+pub const MIN_ALPHA: f64 = 0.002025;
+
+/// The lobe's width at `roughness` (`bsdf_alphas`, isotropic).
+pub fn alpha_of(roughness: f64) -> f64 {
+    (roughness * roughness).max(MIN_ALPHA)
+}
+
+/// The frame's specular lobe times the cosine, Fresnel 1 (`bsdf_specular`,
+/// isotropic): `D V cos_i`, GGX's `D` and Smith's height-correlated
+/// `V = G2 / (4 n.wo n.wi) = 1 / (2 (n.wi |A wo| + n.wo |A wi|))`.
 pub fn lobe(roughness: f64, wo: V3, wi: V3) -> f64 {
     let cos_i = wi[2];
-    if cos_i <= 0.0 {
+    if cos_i <= 0.0 || wo[2] <= 0.0 {
         return 0.0;
     }
-    let cos_o = wo[2].max(0.0);
+    let a = alpha_of(roughness);
     let h = normalize(add(wo, wi));
-    let cos_h = h[2].max(0.0);
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let e = cos_h * cos_h * (a2 - 1.0) + 1.0;
-    let d = a2 / (PI * e * e + 0.0001);
-    let r = roughness + 1.0;
-    let k = r * r / 8.0;
-    let g = cos_o / (cos_o * (1.0 - k) + k + 0.0001) * (cos_i / (cos_i * (1.0 - k) + k + 0.0001));
-    d * g / (4.0 * cos_o * cos_i + 0.0001) * cos_i
+    let e = (h[0] * h[0] + h[1] * h[1]) / (a * a) + h[2] * h[2];
+    let d = 1.0 / (PI * a * a * e * e);
+    let width = |w: V3| (a * a * (w[0] * w[0] + w[1] * w[1]) + w[2] * w[2]).sqrt();
+    let v = 0.5 / (cos_i * width(wo) + wo[2] * width(wi));
+    d * v * cos_i
 }
 
 /// Schlick's `(1 - wo.h)^5`, the share of `f90` in the Fresnel term.
@@ -239,8 +243,7 @@ const SHIFTS: [[f64; 2]; 3] = [
 ];
 
 /// One entry's lobe: roughness, view, and the width its visible normals are
-/// drawn with (wide enough for the frame's lobe, whose `1e-4` term flattens
-/// the peak of a smooth one to about 0.075 in sine).
+/// drawn with (the lobe's own).
 struct Lobe {
     roughness: f64,
     wo: V3,
@@ -253,7 +256,7 @@ impl Lobe {
         Lobe {
             roughness,
             wo: [sin_o, 0.0, cos_o],
-            alpha: (roughness * roughness).max(0.08),
+            alpha: alpha_of(roughness),
         }
     }
 
@@ -419,7 +422,7 @@ pub fn fit(roughness: f64, cos_o: f64, start: [f64; 4], isotropic: bool) -> Entr
         // width about its mean direction, no shear), each search restarted
         // once from where it stopped (Nelder-Mead stalls on a collapsed
         // simplex): the best.
-        let width = (roughness * roughness).max(0.02);
+        let width = alpha_of(roughness);
         let fresh = [width, width, 0.0, mean_beta];
         let mut best: Option<(Vec<f64>, f64)> = None;
         for from in [start, fresh] {
@@ -458,9 +461,10 @@ fn fit_column(i: usize, normal: Entry) -> Vec<Entry> {
     column
 }
 
-/// The whole table, as `f32` texels (see the crate's doc), fitted on
-/// `threads` threads (the result does not depend on how many).
-pub fn generate(threads: usize) -> Vec<f32> {
+/// The whole table, as `f32` texels (see the crate's doc), and each entry's
+/// L1 error (row major), fitted on `threads` threads (the result does not
+/// depend on how many).
+pub fn generate(threads: usize) -> (Vec<f32>, Vec<f64>) {
     // The normal view of every roughness, from rough to smooth.
     let mut normals = vec![None; SIZE];
     let mut start = [1.0, 1.0, 0.0, 0.0];
@@ -488,7 +492,8 @@ pub fn generate(threads: usize) -> Vec<f32> {
         .into_iter()
         .map(|c| c.into_inner().unwrap().unwrap())
         .collect();
-    let mut out = vec![0.0f32; 2 * SIZE * SIZE * 4];
+    let mut out = vec![0.0f32; SIZE * SIZE * 4];
+    let mut errors = vec![0.0; SIZE * SIZE];
     for j in 0..SIZE {
         for (i, column) in columns.iter().enumerate() {
             let e = column[j];
@@ -496,14 +501,27 @@ pub fn generate(threads: usize) -> Vec<f32> {
             for k in 0..4 {
                 out[at + k] = e.ltc[k] as f32;
             }
-            let at = SIZE * SIZE * 4 + at;
-            out[at] = e.a as f32;
-            out[at + 1] = e.b as f32;
-            out[at + 2] = e.l1 as f32;
-            out[at + 3] = 0.0;
+            errors[j * SIZE + i] = e.l1;
         }
     }
-    out
+    (out, errors)
+}
+
+/// The lobe's integral `A` at `roughness` and `cos_o`, and the L1 error of
+/// table texel `texel` (`M^-1` as the table holds it) against it: what a
+/// reader of the committed table holds its closed form to.
+pub fn measure(roughness: f64, cos_o: f64, texel: [f32; 4]) -> (f64, f64) {
+    let lobe = Lobe::new(roughness, cos_o);
+    let (a, _, _) = lobe.integrals();
+    let t = texel.map(f64::from);
+    // The density is the same for any multiple of `M^-1`.
+    let inv: M3 = [[t[0], 0.0, t[1]], [0.0, 1.0, 0.0], [t[2], 0.0, t[3]]];
+    let ltc = Ltc {
+        m: inverse(&inv),
+        inv,
+        det_inv: det(&inv),
+    };
+    (a, lobe.l1(&ltc, a.max(1e-30), FINAL_SAMPLES))
 }
 
 /// The table as the bytes the lights' api commits (little-endian `f32`).
@@ -536,18 +554,12 @@ mod tests {
             )
         };
         for k in 0..4 {
-            assert_eq!(texel(k), e.ltc[k] as f32, "layer 0, number {k}");
+            assert_eq!(texel(k), e.ltc[k] as f32, "number {k}");
         }
-        let at = SIZE * SIZE * 4 + at;
-        let texel = |k: usize| {
-            f32::from_le_bytes(
-                committed[(at + k) * 4..(at + k) * 4 + 4]
-                    .try_into()
-                    .unwrap(),
-            )
-        };
-        assert_eq!(texel(0), e.a as f32);
-        assert_eq!(texel(1), e.b as f32);
+        // Measured back from the committed texel: the fit's own numbers.
+        let (a, l1) = measure(roughness_at(SIZE - 1), cos_at(0), [0, 1, 2, 3].map(texel));
+        assert_eq!(a, e.a);
+        assert!((l1 - e.l1).abs() <= 1e-9, "{l1} against {}", e.l1);
     }
 
     /// The fit is a distribution: the fitted cosine integrates to 1 and its
@@ -576,6 +588,6 @@ mod tests {
     fn the_committed_table_is_the_generators() {
         let committed = include_bytes!("../../../api/assets/ltc_ggx.bin");
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        assert!(to_bytes(&generate(threads)) == committed.as_slice());
+        assert!(to_bytes(&generate(threads).0) == committed.as_slice());
     }
 }

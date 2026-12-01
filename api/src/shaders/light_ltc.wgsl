@@ -23,36 +23,39 @@
 //   circles) and four chords of each end's outer arc pushed out to the arc's
 //   area (within 2% of the capsule's form factor, 0.5% typical).
 //
-// Each lobe is clipped to its own horizon. The diffuse lobe's reflectance is
-// the frame's under light from every direction (`bsdf_diffuse_reflectance`);
-// the specular lobe's `f0 (A - B) + f90 B` (Schlick's Fresnel inside the
-// lobe's integral, the table's layer 1); a thin two-sided surface passes the
-// light behind it by the back hemisphere's form factor (`subsurface_color`).
-// The light's range, cone and profile are taken from its centre.
+// Each lobe is clipped to its own horizon. The lobes' magnitudes are the
+// frame's: the diffuse lobe's reflectance under light from every direction
+// (`bsdf_diffuse_reflectance`) times its share of light from the light's
+// centre (`bsdf_diffuse_light_share`: the reciprocal lobe takes what the
+// specular one leaves of light from there), the specular lobe's reflectance
+// with multiple scattering (`bsdf_reflected` of `bsdf_albedo`: the table
+// holds the lobe's shape only); a thin two-sided surface passes the light
+// behind it by the back hemisphere's form factor (`subsurface_color`). The
+// light's range, cone and profile are taken from its centre.
 
 const LIGHT_LTC_SIZE: u32 = 64u;
 const LIGHT_LTC_MIN_COS: f32 = 0.001;
 const LIGHT_LTC_MAX_VERTICES: u32 = 12u;
 const LIGHT_LTC_PI: f32 = 3.14159265358979;
 
-// The table at `roughness` and view cosine `cos_o`, `layer` 0 (`M^-1`'s
-// four numbers) or 1 (`A`, `B`, the fit's L1 error), bilinear between
-// entries (the texels are `Rgba32Float`, loaded: no filtering needed).
-fn light_ltc_fetch(layer: u32, roughness: f32, cos_o: f32) -> vec4<f32> {
+// The table at `roughness` and view cosine `cos_o` (`M^-1`'s four numbers),
+// bilinear between entries (the texels are `Rgba32Float`, loaded: no
+// filtering needed).
+fn light_ltc_fetch(roughness: f32, cos_o: f32) -> vec4<f32> {
     let last = f32(LIGHT_LTC_SIZE - 1u);
     let x = clamp(roughness, 0.0, 1.0) * last;
     let y = sqrt(clamp(1.0 - cos_o, 0.0, 1.0)) * last;
     let x0 = min(u32(x), LIGHT_LTC_SIZE - 2u);
     let y0 = min(u32(y), LIGHT_LTC_SIZE - 2u);
     let f = vec2<f32>(x - f32(x0), y - f32(y0));
-    let a = textureLoad(ltc_table, vec2<u32>(x0, y0), layer, 0);
-    let b = textureLoad(ltc_table, vec2<u32>(x0 + 1u, y0), layer, 0);
-    let c = textureLoad(ltc_table, vec2<u32>(x0, y0 + 1u), layer, 0);
-    let d = textureLoad(ltc_table, vec2<u32>(x0 + 1u, y0 + 1u), layer, 0);
+    let a = textureLoad(ltc_table, vec2<u32>(x0, y0), 0);
+    let b = textureLoad(ltc_table, vec2<u32>(x0 + 1u, y0), 0);
+    let c = textureLoad(ltc_table, vec2<u32>(x0, y0 + 1u), 0);
+    let d = textureLoad(ltc_table, vec2<u32>(x0 + 1u, y0 + 1u), 0);
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-// `M^-1` from the table's layer-0 texel `t` (as columns).
+// `M^-1` from the table's texel `t` (as columns).
 fn light_ltc_matrix(t: vec4<f32>) -> mat3x3<f32> {
     return mat3x3<f32>(vec3<f32>(t.x, 0.0, t.z), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(t.y, 0.0, t.w));
 }
@@ -244,10 +247,7 @@ fn light_ltc(light: GpuLight, p: vec3<f32>, s: SurfaceData, wo: vec3<f32>) -> ve
     if (s.flags & SURFACE_FLAG_ANISOTROPIC) != 0u {
         roughness = sqrt(sqrt(s.roughness_aniso_x * s.roughness_aniso_y));
     }
-    let table = light_ltc_fetch(1u, roughness, cos_o);
-    let f0 = s.specular_f0;
-    let f90 = clamp(50.0 * max(f0.r, max(f0.g, f0.b)), 0.0, 1.0);
-    let specular_albedo = f0 * (table.x - table.y) + f90 * table.y;
+    let specular_albedo = bsdf_reflected(bsdf_albedo(cos_o, bsdf_alphas(s)), s.specular_f0);
     let diffuse = bsdf_diffuse_reflectance(s, cos_o);
     let two_sided = (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u;
     let poly = light_ltc_polygon(light, p);
@@ -264,8 +264,12 @@ fn light_ltc(light: GpuLight, p: vec3<f32>, s: SurfaceData, wo: vec3<f32>) -> ve
     let t2 = cross(n, t1);
     let to_local = transpose(mat3x3<f32>(t1, t2, n));
     let form = light_ltc_integrate(poly, to_local);
-    let lobe = light_ltc_integrate(poly, light_ltc_matrix(light_ltc_fetch(0u, roughness, cos_o)) * to_local);
-    var out = diffuse * form + specular_albedo * lobe;
+    let lobe = light_ltc_integrate(poly, light_ltc_matrix(light_ltc_fetch(roughness, cos_o)) * to_local);
+    // The diffuse lobe's share of light from the light's centre (inside a
+    // sphere every direction's: the mean share, 1).
+    let centre = light.position_range.xyz - p;
+    let share = bsdf_diffuse_light_share(s, max(dot(n, centre) / max(length(centre), 1e-9), 0.0));
+    var out = diffuse * share * form + specular_albedo * lobe;
     if two_sided {
         out += s.subsurface_color * light_ltc_integrate(poly, transpose(mat3x3<f32>(t1, t2, -n)));
     }

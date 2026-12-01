@@ -14,8 +14,10 @@
 //!   against the quadrature of `cos / pi` (exact for a rect; the disk's,
 //!   sphere's and tube's outlines as `light_ltc.wgsl` states their error);
 //!   the specular lobe against the quadrature of the frame's lobe
-//!   (`lights_ltc_gen::lobe`) at table entries, within the table's own L1
-//!   error (a bound on any polygon's integral error) plus the outline's.
+//!   (`lights_ltc_gen::lobe`) times the frame's multiple-scattering factor
+//!   at table entries, within the table's own L1 error (a bound on any
+//!   polygon's integral error, `lights_ltc_gen::measure`), the frame's
+//!   albedo fit's distance from the lobe's integral, and the outline's.
 
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -285,7 +287,7 @@ struct Case {
 @group(0) @binding(0) var<uniform> sky_frame: SkyFrame;
 @group(0) @binding(1) var ies_textures: texture_2d_array<f32>;
 @group(0) @binding(2) var ies_sampler: sampler;
-@group(0) @binding(3) var ltc_table: texture_2d_array<f32>;
+@group(0) @binding(3) var ltc_table: texture_2d<f32>;
 @group(0) @binding(4) var<storage, read> lights: array<GpuLight>;
 @group(0) @binding(5) var<storage, read> cases: array<Case>;
 @group(0) @binding(6) var<storage, read> dirs: array<vec4<f32>>;
@@ -331,7 +333,9 @@ fn closed_form(@builtin(global_invocation_id) id: vec3<u32>) {
     let diffuse = SurfaceData(vec4<f32>(1.0), c.n.xyz, 1.0, roughness, 0.0, vec3<f32>(0.0), vec3<f32>(0.0), 1.0, 0u, vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0);
     // All specular: a metal of reflectance 1 (Fresnel is then 1).
     let specular = SurfaceData(vec4<f32>(0.0, 0.0, 0.0, 1.0), c.n.xyz, 1.0, roughness, 1.0, vec3<f32>(1.0), vec3<f32>(0.0), 1.0, 0u, vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0);
-    out[i] = vec4<f32>(light_ltc(light, c.p.xyz, diffuse, c.wo.xyz).x, light_ltc(light, c.p.xyz, specular, c.wo.xyz).x, 0.0, 0.0);
+    // The frame's albedo of the lobe and its multiple-scattering factor.
+    let e = bsdf_albedo(clamp(dot(c.n.xyz, c.wo.xyz), LIGHT_LTC_MIN_COS, 1.0), bsdf_alphas(specular));
+    out[i] = vec4<f32>(light_ltc(light, c.p.xyz, diffuse, c.wo.xyz).x, light_ltc(light, c.p.xyz, specular, c.wo.xyz).x, e.x, bsdf_compensation(e, vec3<f32>(1.0)).x);
 }
 ";
 
@@ -762,7 +766,10 @@ fn sampled_shapes_match_their_integrals_and_their_densities_integrate_to_one() {
                 disagree += 1;
             }
         }
-        println!("{}: {disagree} of {samples} samples' densities disagree with their directions'", point.name);
+        println!(
+            "{}: {disagree} of {samples} samples' densities disagree with their directions'",
+            point.name
+        );
         assert!(
             disagree * 100 <= samples as usize,
             "{}: {disagree} samples' densities are not their directions'",
@@ -803,10 +810,10 @@ fn sampled_shapes_match_their_integrals_and_their_densities_integrate_to_one() {
     }
 }
 
-/// The table's texel `(i, j)` of layer `layer`.
-fn table(layer: usize, i: usize, j: usize) -> [f32; 4] {
+/// The table's texel `(i, j)`.
+fn table(i: usize, j: usize) -> [f32; 4] {
     let size = lights_ltc_gen::SIZE;
-    let at = ((layer * size + j) * size + i) * 16;
+    let at = (j * size + i) * 16;
     let f =
         |k: usize| f32::from_le_bytes(LTC_TABLE[at + 4 * k..at + 4 * k + 4].try_into().unwrap());
     [f(0), f(1), f(2), f(3)]
@@ -889,15 +896,16 @@ fn the_closed_form_matches_the_quadrature_within_the_fit() {
             .map(|(w, dw)| lights_ltc_gen::lobe(roughness, wo_local, to_local(*w)) * dw)
             .sum::<f64>()
             * le;
-        let [diffuse, specular, ..] = got[k];
-        let (diffuse, specular) = (diffuse as f64, specular as f64);
-        let fit = table(1, ri, vj);
-        let (a, l1) = (fit[0] as f64, fit[2] as f64);
+        let [diffuse, specular, albedo, compensation] = got[k].map(f64::from);
+        let (a, l1) = lights_ltc_gen::measure(roughness, lights_ltc_gen::cos_at(vj), table(ri, vj));
+        // The closed form is `c E_fit int_P D` against the BSDF's `c int_P
+        // rho`: `c (|E_fit - A| int_P D + A |int_P D - int_P rho / A|)`.
+        let lobe = compensation * lobe;
+        let bound = compensation * le * ((albedo - a).abs() + a * l1) + outline(point.name) * lobe;
         println!(
-            "{} r {roughness:.3} cos {:.3}: diffuse {diffuse:.6} / {form:.6}, specular {specular:.6} / {lobe:.6} (bound {:.6})",
+            "{} r {roughness:.3} cos {:.3}: diffuse {diffuse:.6} / {form:.6}, specular {specular:.6} / {lobe:.6} (bound {bound:.6})",
             point.name,
             dot(wo, n),
-            le * a * l1 + outline(point.name) * lobe
         );
         // A two-sided light from behind or a back-facing one is the same
         // to the form factor.
@@ -907,8 +915,8 @@ fn the_closed_form_matches_the_quadrature_within_the_fit() {
             point.name
         );
         assert!(
-            (specular - lobe).abs() <= le * a * l1 + outline(point.name) * lobe + 1e-5 * le,
-            "{} at roughness {roughness}, view {vj}: specular {specular} against {lobe} (A {a}, L1 {l1})",
+            (specular - lobe).abs() <= bound + 1e-5 * le * compensation,
+            "{} at roughness {roughness}, view {vj}: specular {specular} against {lobe} (A {a}, fit {albedo}, L1 {l1})",
             point.name
         );
     }

@@ -8,20 +8,21 @@
 /// `LIGHT_LTC_SIZE`.
 pub const LTC_SIZE: u32 = 64;
 
-/// The table: two layers of `LTC_SIZE^2` `Rgba32Float` texels, layer major,
-/// row (`sqrt(1 - cos_o)`) then column (roughness), little-endian.
+/// The table: `LTC_SIZE^2` `Rgba32Float` texels (`M^-1`), row (`sqrt(1 -
+/// cos_o)`) then column (roughness), little-endian. The lobe's magnitude is
+/// the frame's (`bsdf_albedo`), not the table's.
 pub const LTC_TABLE: &[u8] = include_bytes!("../assets/ltc_ggx.bin");
 
-const _: () = assert!(LTC_TABLE.len() == 2 * (LTC_SIZE * LTC_SIZE) as usize * 16);
+const _: () = assert!(LTC_TABLE.len() == (LTC_SIZE * LTC_SIZE) as usize * 16);
 
 /// The table as the texture `light_ltc` binds (`ltc_table`:
-/// `texture_2d_array<f32>`, two layers, loaded without a sampler). Small
-/// (128 KiB): a reader makes it once, when it is created.
+/// `texture_2d<f32>`, loaded without a sampler). Small (64 KiB): a reader
+/// makes it once, when it is created.
 pub fn ltc_table(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
     let size = wgpu::Extent3d {
         width: LTC_SIZE,
         height: LTC_SIZE,
-        depth_or_array_layers: 2,
+        depth_or_array_layers: 1,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Lights LTC table"),
@@ -43,14 +44,11 @@ pub fn ltc_table(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureVie
         },
         size,
     );
-    texture.create_view(&wgpu::TextureViewDescriptor {
-        dimension: Some(wgpu::TextureViewDimension::D2Array),
-        ..Default::default()
-    })
+    texture.create_view(&Default::default())
 }
 
 /// `ltc_table`'s layout entry at `binding` (fragment or compute: a
-/// non-filterable float 2D array).
+/// non-filterable float 2D texture).
 pub fn ltc_table_layout_entry(
     binding: u32,
     visibility: wgpu::ShaderStages,
@@ -60,7 +58,7 @@ pub fn ltc_table_layout_entry(
         visibility,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2Array,
+            view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },
         count: None,
