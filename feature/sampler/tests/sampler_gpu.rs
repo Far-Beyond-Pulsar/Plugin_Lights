@@ -1,14 +1,18 @@
 //! The lights' sampler on a real device: a light batch sampled through the
 //! frame's contract (`light_samples::sample`, the sampler offered as a kind
-//! offers it), its rows read back and checked against a brute-force sum over
-//! every light computed on the GPU with the same `light_incidence` the
-//! sampler and the deferred lighting call.
+//! offers it, the frame's light tree as Helio's presets offer it), its rows
+//! read back and checked against a brute-force sum over every light computed
+//! on the GPU with the same `light_incidence` the sampler and the deferred
+//! lighting call.
 //!
 //! - **Unbiased**: at each point, the mean over N samples of
 //!   `light_sample_radiance * max(n.l, 0)` converges to the sum over all
 //!   lights of `light_incidence * max(n.l, 0)`. Tolerance: five standard
 //!   errors of the mean (the samples' own spread over sqrt(N)), plus 1e-4 of
-//!   the sum for f32 and the samples' packing.
+//!   the sum for f32 and the samples' packing. At 48 lights about the eye,
+//!   and at 10,000 and 100,000 lights over 50 km (cities, the roads between
+//!   them, floodlights), at points in a city, at its edge, between cities and
+//!   tens of kilometres from the eye: the choice has no extent.
 //! - **Delta lights**: every sample's density is 0 (point, spot and
 //!   directional lights are deltas); a point no light reaches gets none.
 //! - **Spaces**: a point of one coordinate space is lit only by its space's
@@ -330,6 +334,7 @@ fn sample(
         true,
     );
     light_samples::offer(&mut env, helio_pass_light_sampler::sampler());
+    light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
     let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
     graph.add_pass(Box::new(Queries {
         batch,
@@ -453,7 +458,7 @@ fn estimate(rows: &[LightSample], point: &Point) -> (Vec3, Vec3) {
     let mut sum = [0.0f64; 3];
     let mut sq = [0.0f64; 3];
     for s in rows {
-        let c = s.contribution();
+        let c = s.radiance;
         let dir = Vec3::from(unpack_unit(s.dir));
         let cosine = if point.any_side {
             1.0
@@ -488,14 +493,13 @@ fn check(rows: &[LightSample], brute: &[Vec3], points: &[Point], samples: usize)
         for s in rows {
             // Every light here is a delta light.
             assert_eq!(s.pdf, 0.0);
-            assert_eq!(s.pdf(), 0.0);
         }
     }
 }
 
-/// Many lights of many ranges (some past the grid's finest levels, some
-/// past all of them, a spot, two suns), points inside and outside the grid:
-/// the mean of the samples converges to the sum.
+/// Many lights of many ranges (from 0.6 m to 900 m, a spot, two suns),
+/// points near the eye and 1.7 km from it: the mean of the samples converges
+/// to the sum.
 #[test]
 fn the_samples_are_unbiased_against_the_sum_of_every_light() {
     let Some(gpu) = gpu() else { return };
@@ -512,7 +516,7 @@ fn the_samples_are_unbiased_against_the_sum_of_every_light() {
         let color = Vec3::new(1.0, 0.5 + 0.5 * (f * 0.9).sin().abs(), 0.3);
         lights.push(point_light(at, color, 5.0 + f, range));
     }
-    // Past every level: a global.
+    // A light of long range, far from the others.
     lights.push(point_light(
         Vec3::new(400.0, 50.0, 0.0),
         Vec3::ONE,
@@ -546,7 +550,7 @@ fn the_samples_are_unbiased_against_the_sum_of_every_light() {
             Vec3::new(18.0, 3.0, -15.0),
             Vec3::new(-1.0, 0.0, 0.2).normalize(),
         ),
-        // Outside the finest levels, and outside every level.
+        // 150 m and 1.7 km from the eye.
         (Vec3::new(150.0, 2.0, 40.0), Vec3::Y),
         (Vec3::new(1500.0, 0.0, -900.0), Vec3::Y),
     ]
@@ -643,4 +647,133 @@ fn a_point_is_lit_by_the_lights_of_its_space() {
     assert!(mean(0).z == 0.0 && mean(0).x > 0.0, "{}", mean(0));
     assert!(mean(1).x == 0.0 && mean(1).z > 0.0, "{}", mean(1));
     assert!(mean(2).x > 0.0 && mean(2).z > 0.0, "{}", mean(2));
+}
+
+/// A uniform number in [0, 1) from the frame's hash of `n`.
+fn uniform01(n: u32) -> f32 {
+    helio_frame_api::sampling::unit(hash(n))
+}
+
+/// `count` lights over 50 km about the eye at the origin: eight cities
+/// (street lights of 20 to 60 m range, a third of them spots pointing down,
+/// within 600 m of each city's centre), lamps along the roads between them,
+/// and 2% floodlights of 2 to 8 km range anywhere. The lights' total power is
+/// fixed: each is fainter as there are more.
+fn spread_lights(count: u32) -> (Vec<GpuLight>, [Vec3; 8]) {
+    let cities: [Vec3; 8] = std::array::from_fn(|k| {
+        let k = k as u32;
+        Vec3::new(
+            (uniform01(k * 7 + 1) - 0.5) * 50_000.0,
+            0.0,
+            (uniform01(k * 7 + 2) - 0.5) * 50_000.0,
+        )
+    });
+    let scale = 1000.0 / count as f32;
+    let mut lights = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let r = |k: u32| uniform01(i.wrapping_mul(0x9e37_79b9) ^ (k * 0x85eb_ca6b));
+        let kind = r(1);
+        let colour = Vec3::new(1.0, 0.7 + 0.3 * r(2), 0.4 + 0.5 * r(3));
+        let light = if kind < 0.02 {
+            let at = Vec3::new(
+                (r(4) - 0.5) * 50_000.0,
+                15.0 + 40.0 * r(5),
+                (r(6) - 0.5) * 50_000.0,
+            );
+            point_light(at, colour, 4.0e7 * scale, 2_000.0 + 6_000.0 * r(7))
+        } else {
+            let city = cities[(r(8) * 8.0) as usize % 8];
+            let at = if kind < 0.85 {
+                // Within a city: a disc of 600 m, denser at its centre.
+                let a = r(9) * std::f32::consts::TAU;
+                let d = 600.0 * r(10) * r(10);
+                city + Vec3::new(a.cos() * d, 5.0 + 3.0 * r(11), a.sin() * d)
+            } else {
+                // Along the road to the next city.
+                let next = cities[((r(8) * 8.0) as usize + 1) % 8];
+                city.lerp(next, r(12)) + Vec3::new(0.0, 6.0, 0.0)
+            };
+            let range = 20.0 + 40.0 * r(13);
+            if r(14) < 0.33 {
+                spot_light(at, Vec3::NEG_Y, 4.0e5 * scale, range, 0.5, 0.8)
+            } else {
+                point_light(at, colour, 3.0e5 * scale, range)
+            }
+        };
+        lights.push(light);
+    }
+    (lights, cities)
+}
+
+/// Points over the 50 km: in a city, at its edge, on the road out of it,
+/// between cities, and far from everything (each tens of kilometres from the
+/// eye at the origin, where an eye-centred structure no longer reaches).
+fn spread_points(lights: &[GpuLight], cities: &[Vec3; 8]) -> Vec<Point> {
+    let up = |at: Vec3| Point {
+        at,
+        normal: Vec3::Y,
+        space: 0,
+        any_side: false,
+    };
+    let mut points = Vec::new();
+    for (k, c) in cities.iter().take(3).enumerate() {
+        points.push(up(*c + Vec3::new(3.0, 0.0, -2.0)));
+        points.push(up(*c + Vec3::new(550.0, 0.0, 0.0)));
+        points.push(up(c.lerp(cities[k + 1], 0.3)));
+        points.push(up(c.lerp(cities[k + 1], 0.5) + Vec3::new(900.0, 0.0, 700.0)));
+    }
+    // Under the brightest floodlight (by its own value), and a wall facing
+    // a city from 1.5 km.
+    let flood = lights
+        .iter()
+        .filter(|l| l.position_range[3] > 1_000.0)
+        .max_by(|a, b| a.color_intensity[3].total_cmp(&b.color_intensity[3]))
+        .expect("the spread has floodlights");
+    let at = Vec3::new(flood.position_range[0], 0.0, flood.position_range[2]);
+    points.push(up(at + Vec3::new(40.0, 0.0, 30.0)));
+    points.push(Point {
+        at: cities[4] + Vec3::new(1_500.0, 10.0, 0.0),
+        normal: Vec3::NEG_X,
+        space: 0,
+        any_side: false,
+    });
+    // A point in a medium, inside a city.
+    points.push(Point {
+        at: cities[5] + Vec3::new(0.0, 20.0, 0.0),
+        normal: Vec3::Y,
+        space: 0,
+        any_side: true,
+    });
+    points
+}
+
+fn spread_case(count: u32) {
+    let Some(gpu) = gpu() else { return };
+    let (lights, cities) = spread_lights(count);
+    let points = spread_points(&lights, &cities);
+    let samples = 8192;
+    let (rows, brute) = sample(gpu, &lights, &points, samples as u32, Vec3::ZERO);
+    check(&rows, &brute, &points, samples);
+    // Every point gets light (a test of the far field, not of black).
+    for (k, b) in brute.iter().enumerate() {
+        assert!(
+            b.max_element() > 0.0,
+            "point {k} at {} gets no light",
+            points[k].at
+        );
+    }
+    // At least half the points are a kilometre from the eye or farther.
+    assert!(points.iter().filter(|p| p.at.length() > 1_000.0).count() * 2 >= points.len());
+}
+
+/// 10,000 lights over 50 km: the mean converges to the sum at every point.
+#[test]
+fn the_samples_are_unbiased_among_ten_thousand_lights_over_fifty_kilometres() {
+    spread_case(10_000);
+}
+
+/// 100,000 lights over 50 km.
+#[test]
+fn the_samples_are_unbiased_among_a_hundred_thousand_lights_over_fifty_kilometres() {
+    spread_case(100_000);
 }
