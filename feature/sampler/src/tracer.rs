@@ -421,7 +421,13 @@ impl RenderPass for LightRayPass {
                 else {
                     return Ok(());
                 };
-                (header, unused_write, queries, densities, &self.pipelines.density)
+                (
+                    header,
+                    unused_write,
+                    queries,
+                    densities,
+                    &self.pipelines.density,
+                )
             }
         };
         let sky = ctx
@@ -501,8 +507,15 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
-        for entry in ["light_rays_nearest", "light_rays_surface", "light_rays_density"] {
-            assert!(module.entry_points.iter().any(|e| e.name == entry), "{entry}");
+        for entry in [
+            "light_rays_nearest",
+            "light_rays_surface",
+            "light_rays_density",
+        ] {
+            assert!(
+                module.entry_points.iter().any(|e| e.name == entry),
+                "{entry}"
+            );
         }
         assert_eq!(std::mem::size_of::<Params>(), 32);
     }

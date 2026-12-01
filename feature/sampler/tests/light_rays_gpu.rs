@@ -114,15 +114,27 @@ impl RenderPass for Probe {
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let rows = self.rows.lock().unwrap();
         let header = |n: usize| StreamHeader::of(n as u32);
-        ctx.write_buffer(&self.lights.header, 0, bytemuck::bytes_of(&header(rows.queries.len())));
+        ctx.write_buffer(
+            &self.lights.header,
+            0,
+            bytemuck::bytes_of(&header(rows.queries.len())),
+        );
         if !rows.queries.is_empty() {
             ctx.write_buffer(&self.lights.queries, 0, bytemuck::cast_slice(&rows.queries));
         }
-        ctx.write_buffer(&self.rays.header, 0, bytemuck::bytes_of(&header(rows.rays.len())));
+        ctx.write_buffer(
+            &self.rays.header,
+            0,
+            bytemuck::bytes_of(&header(rows.rays.len())),
+        );
         if !rows.rays.is_empty() {
             ctx.write_buffer(&self.rays.rays, 0, bytemuck::cast_slice(&rows.rays));
         }
-        ctx.write_buffer(&self.pdfs.header, 0, bytemuck::bytes_of(&header(rows.asked.len())));
+        ctx.write_buffer(
+            &self.pdfs.header,
+            0,
+            bytemuck::bytes_of(&header(rows.asked.len())),
+        );
         if !rows.asked.is_empty() {
             ctx.write_buffer(&self.pdfs.queries, 0, bytemuck::cast_slice(&rows.asked));
         }
@@ -238,7 +250,7 @@ fn harness(gpu: &'static Gpu, lights: &[GpuLight], capacity: u32, meets_lights: 
     );
     light_samples::offer(&mut env, helio_pass_light_sampler::sampler());
     light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
-    stream::offer(&mut env, helio_pass_light_sampler::tracer::tracer());
+    stream::offer_light_tracer(&mut env, helio_pass_light_sampler::tracer::tracer());
     let rows = Arc::new(Mutex::new(Rows::default()));
     let mut writes = vec![batch.header, batch.queries, batch.samples];
     writes.extend([stream.header, stream.rays, stream.hits]);
@@ -332,7 +344,9 @@ impl Harness {
         self.graph
             .execute_with_registry(&self.scene, &self.target.0, &self.target.1, &mut registry)
             .expect("the frame renders");
-        self.scene.gpu.device
+        self.scene
+            .gpu
+            .device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
         self.scene.frame += 1;
@@ -356,7 +370,14 @@ impl Harness {
     }
 }
 
-fn light(kind: u32, at: Vec3, axis: Vec3, intensity: f32, shape: [f32; 4], tangent: [f32; 4]) -> GpuLight {
+fn light(
+    kind: u32,
+    at: Vec3,
+    axis: Vec3,
+    intensity: f32,
+    shape: [f32; 4],
+    tangent: [f32; 4],
+) -> GpuLight {
     GpuLight {
         position_range: [at.x, at.y, at.z, 100.0],
         direction_outer: [axis.x, axis.y, axis.z, -1.0],
@@ -381,11 +402,46 @@ const AREA: u32 = 3;
 /// of 0.05 rad (row 5).
 fn shaped_lights() -> Vec<GpuLight> {
     vec![
-        light(AREA, Vec3::new(0.0, 3.0, 0.0), -Vec3::Y, 500.0, [1.0, 0.0, 1.0, 0.5], [1.0, 0.0, 0.0, 0.0]),
-        light(AREA, Vec3::new(4.0, 0.0, 0.0), Vec3::X, 300.0, [2.0, 0.4, 0.0, 0.0], [0.0, 1.0, 0.0, 1.0]),
-        light(POINT, Vec3::new(-4.0, 0.0, 0.0), -Vec3::Y, 200.0, [0.0, 0.3, 0.0, 0.0], [0.0; 4]),
-        light(POINT, Vec3::new(0.0, 0.0, -4.0), -Vec3::Y, 200.0, [3.0, 0.1, 1.2, 0.0], [1.0, 0.0, 0.0, 0.0]),
-        light(POINT, Vec3::new(0.0, 0.0, 4.0), -Vec3::Y, 200.0, [0.0; 4], [0.0; 4]),
+        light(
+            AREA,
+            Vec3::new(0.0, 3.0, 0.0),
+            -Vec3::Y,
+            500.0,
+            [1.0, 0.0, 1.0, 0.5],
+            [1.0, 0.0, 0.0, 0.0],
+        ),
+        light(
+            AREA,
+            Vec3::new(4.0, 0.0, 0.0),
+            Vec3::X,
+            300.0,
+            [2.0, 0.4, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0],
+        ),
+        light(
+            POINT,
+            Vec3::new(-4.0, 0.0, 0.0),
+            -Vec3::Y,
+            200.0,
+            [0.0, 0.3, 0.0, 0.0],
+            [0.0; 4],
+        ),
+        light(
+            POINT,
+            Vec3::new(0.0, 0.0, -4.0),
+            -Vec3::Y,
+            200.0,
+            [3.0, 0.1, 1.2, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+        ),
+        light(
+            POINT,
+            Vec3::new(0.0, 0.0, 4.0),
+            -Vec3::Y,
+            200.0,
+            [0.0; 4],
+            [0.0; 4],
+        ),
         GpuLight {
             direction_outer: [0.0, -1.0, 0.0, 0.0],
             color_intensity: [1.0, 0.95, 0.9, 3.0],
@@ -400,7 +456,12 @@ fn shaped_lights() -> Vec<GpuLight> {
 }
 
 fn ray(dir: Vec3, t_max: f32) -> SceneRay {
-    SceneRay::new([0.0; 3], t_max, dir.normalize().to_array(), SceneRay::cone(0.0, 0.0, MASK_ALL))
+    SceneRay::new(
+        [0.0; 3],
+        t_max,
+        dir.normalize().to_array(),
+        SceneRay::cone(0.0, 0.0, MASK_ALL),
+    )
 }
 
 #[test]
@@ -408,7 +469,12 @@ fn rays_meet_the_lights_shapes_and_their_densities_agree() {
     let Some(gpu) = gpu() else { return };
     let lights = shaped_lights();
     let mut h = harness(gpu, &lights, 4096, true);
-    assert_ne!(h.met & 2, 0, "the lights answer the stream's densities: {}", h.met);
+    assert_ne!(
+        h.met & 2,
+        0,
+        "the lights answer the stream's densities: {}",
+        h.met
+    );
     // Frames until the tracer joins (the count of lights a ray meets comes
     // back without waiting).
     for _ in 0..6 {
@@ -417,7 +483,11 @@ fn rays_meet_the_lights_shapes_and_their_densities_agree() {
             break;
         }
     }
-    assert_eq!(h.tracer_scheduled(), Some(true), "the tracer joins with shaped lights");
+    assert_eq!(
+        h.tracer_scheduled(),
+        Some(true),
+        "the tracer joins with shaped lights"
+    );
     // What the rays meet: (direction, expected distance, expected row).
     let far = 1000.0;
     let tilted = Vec3::new(0.1, 1.0, 0.05).normalize();
@@ -453,11 +523,19 @@ fn rays_meet_the_lights_shapes_and_their_densities_agree() {
         match want {
             Some((t, row)) => {
                 assert!(hit.t > 0.0, "ray {k}: no hit");
-                assert!((hit.t - t).abs() < 1e-3 * t.max(1.0), "ray {k}: t {} want {t}", hit.t);
+                assert!(
+                    (hit.t - t).abs() < 1e-3 * t.max(1.0),
+                    "ray {k}: t {} want {t}",
+                    hit.t
+                );
                 assert_eq!(hit.payload(), *row, "ray {k}");
                 let e = unpack_radiance(surfaces[k].emissive);
                 assert!(e.iter().any(|c| *c > 0.0), "ray {k}: no emission {e:?}");
-                assert_eq!(surfaces[k].base_color()[..3], [0.0; 3], "ray {k}: a light is black");
+                assert_eq!(
+                    surfaces[k].base_color()[..3],
+                    [0.0; 3],
+                    "ray {k}: a light is black"
+                );
             }
             None => assert_eq!(hit.t, 0.0, "ray {k}: met {hit:?}"),
         }
@@ -511,8 +589,18 @@ fn rays_meet_the_lights_shapes_and_their_densities_agree() {
     }
     h.frame();
     let hits: Vec<SceneHit> = read(gpu, &h.hits);
+    let surfaces: Vec<SceneSurface> = read(gpu, &h.surfaces);
     let densities: Vec<f32> = read(gpu, &h.densities);
+    // The ray follows the sample's direction as the row packs it
+    // (`scene_pack_unit`, 16 bits a component: within EPSILON radians), so
+    // it meets the light away from the sampled point: by `t EPSILON / cos`
+    // along the surface, the ray meeting it at a cosine `cos`. Where the
+    // density depends on where (a tube's `t^2 / cos` over its curved side,
+    // its normal turning by that distance over the radius, the cosine with
+    // it) the two agree within `2 EPSILON + t EPSILON / (r cos^2)`.
+    const EPSILON: f32 = 5e-5;
     let mut compared = 0;
+    let mut widest = 0.0f32;
     for (i, s) in samples[..n as usize].iter().enumerate() {
         if !s.found() || s.pdf <= 0.0 {
             continue;
@@ -524,25 +612,48 @@ fn rays_meet_the_lights_shapes_and_their_densities_agree() {
             continue;
         }
         let d = densities[i];
+        let mut tolerance = 2e-3;
+        if row == 3 {
+            let n = Vec3::from(unpack_unit(surfaces[i].normal));
+            let cos = n.dot(-Vec3::from(unpack_unit(s.dir))).abs().max(1e-3);
+            let radius = lights[3].shape[1];
+            tolerance += 2.0 * EPSILON + hit.t * EPSILON / (radius * cos * cos);
+            widest = widest.max(tolerance);
+        }
         assert!(
-            (d - s.pdf).abs() <= 2e-3 * s.pdf,
-            "sample {i} of light {row}: density {d} against the sample's {}",
+            (d - s.pdf).abs() <= tolerance * s.pdf,
+            "sample {i} of light {row}: density {d} against the sample's {} (tolerance {tolerance})",
             s.pdf
         );
         compared += 1;
     }
     assert!(compared > n / 2, "{compared} samples compared");
+    eprintln!("densities: {compared} samples compared; the tube's widest tolerance {widest}");
 }
 
 #[test]
 fn point_and_spot_lights_run_no_pass_of_the_tracer() {
     let Some(gpu) = gpu() else { return };
     let lights = vec![
-        light(POINT, Vec3::new(0.0, 3.0, 0.0), -Vec3::Y, 100.0, [0.0; 4], [0.0; 4]),
+        light(
+            POINT,
+            Vec3::new(0.0, 3.0, 0.0),
+            -Vec3::Y,
+            100.0,
+            [0.0; 4],
+            [0.0; 4],
+        ),
         GpuLight {
             direction_outer: [0.0, -1.0, 0.0, 0.8],
             inner_angle: 0.9,
-            ..light(SPOT, Vec3::new(2.0, 3.0, 0.0), -Vec3::Y, 100.0, [0.0; 4], [0.0; 4])
+            ..light(
+                SPOT,
+                Vec3::new(2.0, 3.0, 0.0),
+                -Vec3::Y,
+                100.0,
+                [0.0; 4],
+                [0.0; 4],
+            )
         },
         // A sun without a disc: a delta.
         GpuLight {
@@ -556,11 +667,19 @@ fn point_and_spot_lights_run_no_pass_of_the_tracer() {
         },
     ];
     let mut h = harness(gpu, &lights, 64, true);
-    assert_eq!(h.tracer_scheduled(), Some(false), "dormant before any frame");
+    assert_eq!(
+        h.tracer_scheduled(),
+        Some(false),
+        "dormant before any frame"
+    );
     for _ in 0..6 {
         h.frame();
     }
-    assert_eq!(h.tracer_scheduled(), Some(false), "point and spot lights: dormant");
+    assert_eq!(
+        h.tracer_scheduled(),
+        Some(false),
+        "point and spot lights: dormant"
+    );
     // A stream that does not meet lights has no pass of the tracer at all.
     let h = harness(gpu, &shaped_lights(), 64, false);
     assert_eq!(h.tracer_scheduled(), None);
@@ -580,9 +699,22 @@ fn the_tracer_s_cost_a_ray_batch() {
         let u = (f32::from(i as u16) + 0.5) / 1000.0;
         let z = 1.0 - 2.0 * u;
         let phi = i as f32 * 2.399_963;
-        let d = Vec3::new((1.0 - z * z).sqrt() * phi.cos(), z, (1.0 - z * z).sqrt() * phi.sin());
-        let t = d.cross(if d.y.abs() < 0.9 { Vec3::Y } else { Vec3::X }).normalize();
-        lights.push(light(AREA, d * 50.0, -d, 100.0, [1.0, 0.0, 1.0, 1.0], [t.x, t.y, t.z, 0.0]));
+        let d = Vec3::new(
+            (1.0 - z * z).sqrt() * phi.cos(),
+            z,
+            (1.0 - z * z).sqrt() * phi.sin(),
+        );
+        let t = d
+            .cross(if d.y.abs() < 0.9 { Vec3::Y } else { Vec3::X })
+            .normalize();
+        lights.push(light(
+            AREA,
+            d * 50.0,
+            -d,
+            100.0,
+            [1.0, 0.0, 1.0, 1.0],
+            [t.x, t.y, t.z, 0.0],
+        ));
     }
     let rays: Vec<SceneRay> = (0..1u32 << 20)
         .map(|i| {

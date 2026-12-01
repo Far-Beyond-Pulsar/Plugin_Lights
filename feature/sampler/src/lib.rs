@@ -103,7 +103,7 @@ impl Feature for LightSamplerFeature {
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(SCENE_LIGHTS);
         registrar.light_sampler(sampler());
-        registrar.ray_tracer(tracer::tracer());
+        registrar.light_tracer(tracer::tracer());
     }
 }
 
