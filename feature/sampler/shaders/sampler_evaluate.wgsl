@@ -35,13 +35,14 @@ struct Params {
 
 @compute @workgroup_size(64)
 fn light_evaluate(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= batch_header.count { return; }
-    let chosen = samples[id.x];
+    let i = ray_stream_row(id);
+    if i >= batch_header.count { return; }
+    let chosen = samples[i];
     if light_id_sampler(chosen.light) != params.info.x { return; }
-    let q = queries[id.x];
+    let q = queries[i];
     let row = light_id_local(chosen.light);
     if row >= arrayLength(&lights) {
-        samples[id.x] = LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u);
+        samples[i] = LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u);
         return;
     }
     let light = lights[row];
@@ -56,10 +57,10 @@ fn light_evaluate(@builtin(global_invocation_id) id: vec3<u32>) {
     if light_query_is_at(q) {
         let at = light_shape_at(light, p, light_query_at_point(q), params.eye.xyz);
         let distance = select(at.distance, LIGHT_SAMPLE_FAR, light.light_type == LIGHT_DIRECTIONAL);
-        samples[id.x] = light_sample_at(q, chosen.pdf, at.seen * at.measure * air, at.L, distance, at.pdf);
+        samples[i] = light_sample_at(q, chosen.pdf, at.seen * at.measure * air, at.L, distance, at.pdf);
         return;
     }
     let drawn = light_sample_evaluate(light, p, q.random, params.eye.xyz);
     let distance = select(drawn.distance, LIGHT_SAMPLE_FAR, light.light_type == LIGHT_DIRECTIONAL);
-    samples[id.x] = light_sample_of(chosen.light, chosen.pdf, drawn.radiance * air, drawn.L, distance, drawn.pdf, drawn.point);
+    samples[i] = light_sample_of(chosen.light, chosen.pdf, drawn.radiance * air, drawn.L, distance, drawn.pdf, drawn.point);
 }

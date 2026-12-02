@@ -144,7 +144,7 @@ fn disc_light(ray: SceneRay) -> u32 {
 
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn light_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
+    let i = ray_stream_row(id);
     if i >= header.count || i >= arrayLength(&rays) { return; }
     let ray = rays[i];
     let held = hits[i];
@@ -183,7 +183,7 @@ fn seen(row: u32, o: vec3<f32>, dir: vec3<f32>) -> SurfaceData {
 
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn light_rays_surface(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
+    let i = ray_stream_row(id);
     if i >= header.count || i >= arrayLength(&rays) { return; }
     let hit = hits[i];
     if hit.t <= 0.0 || scene_hit_tracer(hit) != params.info.x { return; }
@@ -196,7 +196,7 @@ fn light_rays_surface(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn light_rays_density(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
+    let i = ray_stream_row(id);
     if i >= header.count { return; }
     let question = pdf_queries[i];
     let hit = hits[question.row];

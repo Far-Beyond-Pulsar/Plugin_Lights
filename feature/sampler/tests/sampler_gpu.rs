@@ -39,7 +39,7 @@ use helio_feature_api::{BuildEnv, FrameDesc, NodeBuild};
 use helio_frame_api::rays::light_samples::{
     self, LightBatch, LightBatchBuffers, LightQuery, LightSample, QUERY_ANY_SIDE, QUERY_AT,
 };
-use helio_frame_api::rays::stream::{pack_unit, unpack_unit, StreamHeader};
+use helio_frame_api::rays::stream::{self, pack_unit, unpack_unit, StreamHeader};
 use helio_light_api::GpuLight;
 
 struct Gpu {
@@ -52,8 +52,17 @@ fn gpu() -> Option<&'static Gpu> {
     GPU.get_or_init(|| {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        // The adapter's limits, as the engine's device asks for them (a batch
+        // past 4 M rows binds more than WebGPU's baseline 128 MiB).
+        let limits = adapter.limits();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_buffer_size: limits.max_buffer_size.min(u32::MAX as u64),
+                ..limits
+            },
+            ..Default::default()
+        }))
+        .ok()?;
         Some(Gpu {
             device: Arc::new(device),
             queue: Arc::new(queue),
@@ -995,4 +1004,42 @@ fn the_samples_are_unbiased_among_ten_thousand_lights_over_fifty_kilometres() {
 #[test]
 fn the_samples_are_unbiased_among_a_hundred_thousand_lights_over_fifty_kilometres() {
     spread_case(100_000);
+}
+
+/// A batch past the widest dispatch along x (65,535 workgroups: 4,194,240
+/// rows) is answered whole: its header wraps into y and the tree's choice and
+/// the sampler's evaluation read each row by `ray_stream_row`. Three rows of
+/// y, the last partly filled; every query sees the light.
+#[test]
+fn a_batch_past_the_widest_dispatch_is_answered_whole() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let count = 2 * stream::ROW_GROUPS * stream::GROUP + 1000;
+    assert!(count > 65_535 * stream::GROUP);
+    assert_eq!(StreamHeader::of(count).groups, [stream::ROW_GROUPS, 3, 1]);
+    let light = point_light(Vec3::new(0.0, 4.0, 0.0), Vec3::ONE, 100.0, 50.0);
+    let rows: Vec<LightQuery> = (0..count)
+        .map(|n| LightQuery {
+            position: [
+                (n % 1024) as f32 * 0.01 - 5.0,
+                0.0,
+                (n / 1024 % 1024) as f32 * 0.01 - 5.0,
+            ],
+            width: 0.0,
+            normal: pack_unit([0.0, 1.0, 0.0]),
+            random: hash(n ^ 0x51ed_270b),
+            pick: hash(n ^ 0x2c1b_3c6d),
+            space: 0,
+        })
+        .collect();
+    let (out, _) = answer(gpu, &[light], &rows, Vec3::ZERO);
+    assert_eq!(out.len(), count as usize);
+    let missing: Vec<usize> = (0..out.len()).filter(|&i| !out[i].found()).collect();
+    assert!(
+        missing.is_empty(),
+        "{} of {count} rows unanswered, the first {:?}",
+        missing.len(),
+        &missing[..missing.len().min(8)]
+    );
 }
