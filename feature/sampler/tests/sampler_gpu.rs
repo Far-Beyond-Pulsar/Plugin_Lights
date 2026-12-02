@@ -750,6 +750,9 @@ fn an_at_query_answers_the_drawn_point() {
     let (same, other) = answers.split_at(kept.len());
     let mut by_light = [0usize; 5];
     let mut seen_there = 0;
+    // The largest relative miss of an answer's radiance, per light, and the
+    // largest share of its derived bound it takes (below).
+    let mut worst = [(0.0f32, 0.0f32); 5];
     for ((s, a), b) in kept.iter().zip(same).zip(other) {
         let row = (s.light & 0x0fff_ffff) as usize;
         by_light[row] += 1;
@@ -768,11 +771,19 @@ fn an_at_query_answers_the_drawn_point() {
         );
         let infinite = s.distance >= 1e29;
         // What a unit of solid angle holds of the light's measure there.
-        // The CPU's measure is read at the place the packed direction names:
-        // `pack_unit` is within 5e-5 radians, so the place is within
-        // `d 5e-5`, and a curved shape's normal there (radius r) within
-        // `d 5e-5 / r` radians of the true one: the cosine's relative error
-        // is at most that over the cosine. A flat shape's normal is exact.
+        // The GPU answers at the point the word names exactly (the draw
+        // evaluated at the decoded word, the "at" row decodes the same word),
+        // so the two GPU sides differ by f32 rounding only. The CPU's measure
+        // is read at the place the *packed* direction names: `pack_unit`
+        // (octahedral, 16 bits an axis) is within e = 5e-5 radians of the
+        // direction (its largest error, 4.8e-5, is at the octahedron's
+        // folds), so the place is within `d e` of the true one, and on a
+        // curved shape of radius r the normal there is within `d e / r`
+        // radians of the true normal; the cosine `n . -dir` also takes the
+        // direction's own error e. Its change is at most `(d / r + 1) e`
+        // times the sine, so its relative error at most `(d / r + 1) e /
+        // cos_l`. A flat shape's normal is exact: only `e tan` remains, under
+        // 2e-5 for this rect. 2e-3 is the slack for f32 rounding.
         let mut packing = 0.0;
         let measure = if infinite || s.pdf == 0.0 {
             1.0
@@ -793,7 +804,7 @@ fn an_at_query_answers_the_drawn_point() {
             };
             let cos_l = normal.dot(-dir);
             let radius = [f32::INFINITY, 0.3, 0.08][row.min(2)];
-            packing = s.distance * 5e-5 / (radius * cos_l);
+            packing = (s.distance / radius + 1.0) * 5e-5 / cos_l;
             cos_l / (s.distance * s.distance)
         };
         // The draw's radiance over the whole choice times its density is
@@ -802,11 +813,10 @@ fn an_at_query_answers_the_drawn_point() {
         if s.pdf > 0.0 {
             for k in 0..3 {
                 let expected = s.radiance[k] * s.pdf * measure;
-                assert!(
-                    (a.radiance[k] - expected).abs() <= (2e-3 + packing) * expected,
-                    "light {row}: answered {} against {expected}",
-                    a.radiance[k]
-                );
+                let miss = (a.radiance[k] - expected).abs() / expected;
+                let bound = 2e-3 + packing;
+                worst[row].0 = worst[row].0.max(miss);
+                worst[row].1 = worst[row].1.max(miss / bound);
             }
         } else {
             assert!(a.radiance[0] > 0.0 && a.radiance[0] <= s.radiance[0] * 1.0001);
@@ -830,8 +840,13 @@ fn an_at_query_answers_the_drawn_point() {
         }
     }
     println!(
-        "drawn by light {by_light:?}, {seen_there} of {} seen from the other receiver",
+        "drawn by light {by_light:?}, {seen_there} of {} seen from the other receiver; \
+         largest relative miss and share of its bound by light {worst:?}",
         kept.len()
+    );
+    assert!(
+        worst.iter().all(|&(_, share)| share <= 1.0),
+        "an answer's radiance past its bound: {worst:?}"
     );
     assert!(
         by_light.iter().all(|&n| n > 50),
