@@ -256,6 +256,7 @@ impl Run {
         fill(&mut scene.world);
         let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
             DirectSettings {
+                enabled: true,
                 reuse,
                 ..Default::default()
             },

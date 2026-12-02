@@ -44,8 +44,8 @@ pub static DIRECT: Group = Group {
             "enabled",
             "Direct Light Pass",
             "Direct Light",
-            true,
-            "Estimate the local lights' and emitters' direct light with light samples",
+            false,
+            "Estimate the local lights' and emitters' direct light with light samples (off              until its light batches fit one dispatch at any resolution and the lighting reads it)",
         ),
         pick(
             "candidates",
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn every_choice_maps() {
         let defaults = DirectSettings::default();
-        assert!(defaults.enabled && defaults.reuse);
+        assert!(!defaults.enabled && defaults.reuse);
         assert_eq!(
             (defaults.candidates, defaults.neighbours, defaults.history),
             (8, 2, 8)
