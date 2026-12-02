@@ -1,0 +1,174 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "lights_many_50k"
+build = "Build: w4 450bfc084 +changes; plugins/vendor/meshes f7a7e83 +changes; plugins/vendor/gi bfabf20 +changes; plugins/vendor/lights 19c3c55 +changes; plugins/vendor/voxel 8063677 +changes. Submodules off their pins: crates/renderer/helio, plugins/vendor/voxel"
+runs = 3
+
+[[value]]
+name = "lit_pt.ratio"
+check = "near"
+reference = 0.856124616701844
+noise = 0.000000035610206894354235
+tolerance = 0.002
+runs = [
+    0.8561246327440846,
+    0.8561245929617061,
+    0.8561246243997414,
+]
+
+[[value]]
+name = "lit_pt.mre"
+check = "near"
+reference = 0.5527457831071187
+noise = 0.00000009905537790011465
+tolerance = 0.002
+runs = [
+    0.5527458491440373,
+    0.5527457660124042,
+    0.5527457341649147,
+]
+
+[[value]]
+name = "temporal.speckle_px"
+check = "near"
+reference = 0.0
+noise = 0.0
+tolerance = 1.0
+runs = [
+    0.0,
+    0.0,
+    0.0,
+]
+
+[[value]]
+name = "temporal.temporal_sd"
+check = "report"
+reference = 0.000000008523963991272602
+noise = 0.000000000000032337589396892825
+tolerance = 0.0000000021309909978181505
+runs = [
+    0.00000000852394243287967,
+    0.000000008523974770469067,
+    0.000000008523974770469067,
+]
+
+[[value]]
+name = "temporal.temporal_sd_p99"
+check = "report"
+reference = 0.00000008940696716308594
+noise = 0.0
+tolerance = 0.000000022351741790771484
+runs = [
+    0.00000008940696716308594,
+    0.00000008940696716308594,
+    0.00000008940696716308594,
+]
+
+[[value]]
+name = "temporal.mean_dl"
+check = "report"
+reference = 0.0
+noise = 0.0
+tolerance = 0.0
+runs = [
+    0.0,
+    0.0,
+    0.0,
+]
+
+[[value]]
+name = "temporal.changing_share"
+check = "report"
+reference = 0.0
+noise = 0.0
+tolerance = 0.0
+runs = [
+    0.0,
+    0.0,
+    0.0,
+]
+
+[[value]]
+name = "temporal.events"
+check = "near"
+reference = 0.0
+noise = 0.0
+tolerance = 1.0
+runs = [
+    0.0,
+    0.0,
+    0.0,
+]
+
+[[value]]
+name = "gpu_graphics_ms"
+check = "report"
+reference = 9.9932
+noise = 8.283599999999998
+tolerance = 24.850799999999992
+runs = [
+    15.5156,
+    7.5786,
+    6.8854,
+]
+
+[[value]]
+name = "light_cull_ms"
+check = "report"
+reference = 0.0023666666666666667
+noise = 0.0010999999999999998
+tolerance = 0.0032999999999999995
+runs = [
+    0.0031,
+    0.002,
+    0.002,
+]
+
+[[value]]
+name = "deferred_light_ms"
+check = "report"
+reference = 8.662366666666667
+noise = 7.062049999999999
+tolerance = 21.186149999999998
+runs = [
+    13.3704,
+    6.6365,
+    5.9802,
+]
+
+[[value]]
+name = "lit.mad"
+check = "below"
+reference = 0.000000003776225594826687
+noise = 0.000000004942390929769587
+tolerance = 0.000980392156862745
+runs = [
+    0.000000004942390929769587,
+    0.0000000035540304250187345,
+    0.0000000028322554296917387,
+]
+
+[[value]]
+name = "lit.lum_ratio"
+check = "near"
+reference = 1.0
+noise = 0.00000002769353235620997
+tolerance = 0.002
+runs = [
+    1.0000000223227143,
+    0.9999999723064676,
+    1.000000005376165,
+]
+
+[[value]]
+name = "lit.tile_max"
+check = "below"
+reference = 0.0000002696954955657323
+noise = 0.00000032472113768259686
+tolerance = 0.00392156862745098
+runs = [
+    0.00000032204358528057736,
+    0.00000032472113768259686,
+    0.00000016232176373402277,
+]

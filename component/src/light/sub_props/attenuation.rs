@@ -1,6 +1,8 @@
 use engine_class_derive::engine_class;
 use serde_json::Value;
 
+use super::super::{AreaShape, area_shape_to_gpu_u32};
+
 #[engine_class(no_register, clone, debug, serialize, deserialize)]
 #[category("Attenuation", category_color = "#6EC5FF")]
 // Fields added later load from levels saved before them.
@@ -13,10 +15,35 @@ pub struct AttenuationLightProps {
     pub falloff_start: f32,
     #[property(min = 0.1, max = 16.0, step = 0.1, category = "Attenuation")]
     pub attenuation_exponent: f32,
-    #[property(min = 0.0, max = 100.0, step = 0.1, category = "Attenuation")]
+    /// The radius of what emits (m): a point or spot light's sphere (with
+    /// `source_length`, its tube), an area light's disk, sphere or tube. 0:
+    /// a point.
+    #[property(min = 0.0, max = 100.0, step = 0.01, category = "Attenuation")]
+    #[gpu]
     pub source_radius: f32,
-    #[property(min = 0.0, max = 200.0, step = 0.1, category = "Attenuation")]
+    /// A tube's length (m) along the light's tangent (its object's X): a
+    /// point or spot light of nonzero length is a tube, as is an area light
+    /// of shape `Tube`.
+    #[property(min = 0.0, max = 200.0, step = 0.01, category = "Attenuation")]
+    #[gpu]
     pub source_length: f32,
+    /// An area light's shape.
+    #[property(category = "Attenuation")]
+    #[gpu(as = u32, with = area_shape_to_gpu_u32)]
+    pub area_shape: AreaShape,
+    /// A rect light's width (m) along the light's tangent.
+    #[property(min = 0.0, max = 200.0, step = 0.01, category = "Attenuation")]
+    #[gpu]
+    pub source_width: f32,
+    /// A rect light's height (m).
+    #[property(min = 0.0, max = 200.0, step = 0.01, category = "Attenuation")]
+    #[gpu]
+    pub source_height: f32,
+    /// A rect or disk light emits from both faces (else along its axis
+    /// only).
+    #[property(category = "Attenuation")]
+    #[gpu(as = u32, with = two_sided_to_gpu_u32)]
+    pub two_sided: bool,
     // `as = f32, with = cone_degrees_to_cosine`: the properties panel edits
     // degrees (human-friendly); the GPU mirror holds the COSINE of the
     // angle -- what `GpuLight`'s contract actually specifies for these two
@@ -44,6 +71,10 @@ fn cone_degrees_to_cosine(degrees: f32) -> f32 {
     degrees.to_radians().cos()
 }
 
+fn two_sided_to_gpu_u32(two_sided: bool) -> u32 {
+    u32::from(two_sided)
+}
+
 impl Default for AttenuationLightProps {
     fn default() -> Self {
         Self {
@@ -52,6 +83,10 @@ impl Default for AttenuationLightProps {
             attenuation_exponent: 2.0,
             source_radius: 0.0,
             source_length: 0.0,
+            area_shape: AreaShape::Sphere,
+            source_width: 1.0,
+            source_height: 1.0,
+            two_sided: false,
             inner_cone_angle: 30.0,
             outer_cone_angle: 45.0,
         }
@@ -74,6 +109,21 @@ impl AttenuationLightProps {
         }
         if let Some(v) = obj.get("source_length").and_then(|v| v.as_f64()) {
             self.source_length = v as f32;
+        }
+        if let Some(v) = obj.get("source_width").and_then(|v| v.as_f64()) {
+            self.source_width = v as f32;
+        }
+        if let Some(v) = obj.get("source_height").and_then(|v| v.as_f64()) {
+            self.source_height = v as f32;
+        }
+        if let Some(v) = obj.get("two_sided").and_then(|v| v.as_bool()) {
+            self.two_sided = v;
+        }
+        if let Some(shape) = obj
+            .get("area_shape")
+            .and_then(|v| serde_json::from_value::<AreaShape>(v.clone()).ok())
+        {
+            self.area_shape = shape;
         }
         if let Some(v) = obj.get("inner_cone_angle").and_then(|v| v.as_f64()) {
             self.inner_cone_angle = v as f32;

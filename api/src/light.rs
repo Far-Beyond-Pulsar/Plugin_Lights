@@ -1,5 +1,5 @@
-//! The light list's row: the GPU light ABI ([`GpuLight`]) and the SceneDB
-//! row engines author it as ([`LightRow`], under [`SCENE_LIGHTS`]), and the
+//! The light list's row: the GPU light ABI ([`GpuLight`], which SceneDB
+//! stores as is under [`SCENE_LIGHTS`]), its shapes ([`LightShape`]), and the
 //! directional lights published with it ([`DirectionalLights`]).
 //!
 //! Every pass that shades against lights (the lights' own lighting models
@@ -78,53 +78,25 @@ pub enum LightType {
     Area = 3,
 }
 
-/// Per-light GPU data. 96 bytes.
+/// The light list's row: one light, 160 bytes (WGSL `GpuLight`,
+/// `//!use light_list`, field for field; `tests/layouts.rs` checks every
+/// offset). The one definition: SceneDB stores it as is ([`LightRow`]), a
+/// component that derives it asserts its layout against it, and every shader
+/// reads it through the snippet.
 ///
-/// # WGSL equivalent
-/// ```wgsl
-/// struct GpuLight {
-///     position_range:    vec4<f32>,  // xyz = position, w = range
-///     direction_outer:   vec4<f32>,  // xyz = direction, w = spot outer angle cos
-///     color_intensity:   vec4<f32>,  // xyz = linear RGB, w = intensity
-///     shadow_index:      u32,        // -1 if no shadow
-///     light_type:        u32,        // LightType enum
-///     inner_angle:       f32,        // spot inner angle cos
-///     _pad:              u32,
-///     god_rays_enabled:  u32,
-///     god_rays_density:  f32,
-///     god_rays_weight:   f32,
-///     god_rays_decay:    f32,
-///     god_rays_exposure: f32,
-///     _pad2_0:           u32,
-///     _pad2_1:           u32,
-///     _pad2_2:           u32,
-/// }
-/// ```
-///
-/// The tail padding is three scalars, not a `vec3<u32>`: a WGSL `vec3` has
-/// 16-byte alignment, so it would be pushed from offset 84 to 96 and grow the
-/// struct to 112 — silently mismatching the 96-byte Rust side.
-///
-/// # Layout contract
-///
-/// This struct is mirrored **by hand** in every WGSL shader that binds the scene
-/// light storage buffer. A field added here without updating each mirror silently
-/// misreads the buffer — no validation error, just wrong lighting. Current mirrors:
-///
-/// - `helio-pass-deferred-light/shaders/deferred_lighting.wgsl`
-/// - `helio-pass-light-cull/shaders/light_cull.wgsl`
-/// - `helio-pass-hlfs/shaders/hlfs_shade.wgsl`
-/// - `helio-pass-hlfs/shaders/hlfs_importance.wgsl`
-/// - `helio-pass-shadow-matrix/shaders/shadow_matrices.wgsl`
-
+/// A local light's intensity (`color_intensity.w`) is its intensity along its
+/// axis in candela, whatever its shape: a shaped light's radiance is that
+/// over its area projected along the axis ([`GpuLight::shape`]), so far from
+/// it any shape lights like the point it shrinks to.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuLight {
     /// World-space position (xyz) + effective range (w)
     pub position_range: [f32; 4],
     /// Direction (xyz, normalized) + spot outer cos angle (w)
     pub direction_outer: [f32; 4],
-    /// Linear RGB color (xyz) + intensity (w, in candela for point/spot, lux for directional)
+    /// Linear RGB color (xyz) + intensity (w: candela for a local light,
+    /// along its axis for a shaped one; lux for a directional light)
     pub color_intensity: [f32; 4],
     /// As authored: `u32::MAX` for no shadow map, anything else (0 by
     /// convention) to request one. On the GPU, `ShadowMatrixPass`'s caster
@@ -174,19 +146,50 @@ pub struct GpuLight {
     pub light_function_index: i32, // -1 = no gobo, 0+ = index into light function texture array
     pub ies_angle_scale: f32,   // Angular scale for the IES profile
     pub ies_angle_offset: f32,  // Angular rotation offset for the IES profile (degrees)
+    // ── The emitter's shape ──
+    /// x: the shape ([`LightShape`] as a number); y: the radius (a sphere's,
+    /// a disk's, a tube's; a directional light's: its disc's angular radius,
+    /// radians); z: a tube's length or a rect's width; w: a rect's height.
+    /// A sphere of radius 0 (all zero) is a point: a delta light, as is a
+    /// directional light of angular radius 0. Lengths in metres.
+    pub shape: [f32; 4],
+    /// xyz: a rect's width axis or a tube's axis (unit, perpendicular to the
+    /// light's axis `direction_outer`; a rect's height axis is
+    /// `cross(axis, tangent)`); w: 1 for a rect or disk that emits from both
+    /// faces, 0 for one that emits along its axis only.
+    pub tangent: [f32; 4],
 }
 
-// The WGSL mirrors above assume this exact size. A storage-buffer array of
-// GpuLight strides by size_of::<GpuLight>(), so any drift shifts every light
-// after index 0.
-const _: () = assert!(std::mem::size_of::<GpuLight>() == 128);
+/// The kinds of [`GpuLight::shape`] (WGSL `LIGHT_SHAPE_*`). Which kinds a
+/// light may take: a point or spot light a sphere or a tube, an area light
+/// any; a directional light's shape is its disc (the radius only).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightShape {
+    /// A sphere of radius `shape.y` (0: a point).
+    Sphere = 0,
+    /// A rectangle `shape.z` wide along `tangent` and `shape.w` high.
+    Rect = 1,
+    /// A disk of radius `shape.y` facing the light's axis.
+    Disk = 2,
+    /// A capsule of radius `shape.y` and length `shape.z` along `tangent`.
+    Tube = 3,
+}
+
+/// The bytes of one [`GpuLight`]: the light list's row stride.
+pub const GPU_LIGHT_BYTES: usize = 160;
+
+// A storage-buffer array of GpuLight strides by size_of::<GpuLight>(), so any
+// drift shifts every light after index 0 (`tests/layouts.rs` checks the WGSL
+// side).
+const _: () = assert!(std::mem::size_of::<GpuLight>() == GPU_LIGHT_BYTES);
 // WGSL rounds the array stride up to the struct's alignment, which is 16 here
 // (vec4<f32> members). If the Rust size were not a multiple of 16 the two sides
 // would stride differently even at identical field counts.
 const _: () = assert!(std::mem::size_of::<GpuLight>() % 16 == 0);
 
 impl GpuLight {
-    /// Encode author policy without changing the 128-byte GPU light ABI.
+    /// Encode author policy in the shadow-intent word (`_pad`).
     /// Priority is quantized in sixteenths; zero encoding means the default 1.
     pub fn shadow_policy_bits(
         priority: f32,
@@ -272,6 +275,8 @@ impl Default for GpuLight {
             light_function_index: -1,
             ies_angle_scale: 1.0,
             ies_angle_offset: 0.0,
+            shape: [0.0; 4],
+            tangent: [1.0, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -289,78 +294,22 @@ mod ray_shadow_tests {
         light.set_ray_traced_shadows(false);
         light.shadow_index = 0;
         assert!(!light.ray_traced_shadows());
-        assert_eq!(std::mem::size_of::<GpuLight>(), 128);
     }
 }
 
 // ── The authored row ──────────────────────────────────────────────────────
 
-/// A placed light, authored as a SceneDB component. Field-for-field
-/// identical to [`GpuLight`] (enforced by the size/align test
-/// below) so conversion is a zero-cost `bytemuck::cast`, matching
-/// `CoronaEmitterRow`'s relationship to `GpuCoronaEmitter`.
-#[derive(bytemuck::Pod, bytemuck::Zeroable, Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct LightRow {
-    pub position_range: [f32; 4],
-    pub direction_outer: [f32; 4],
-    pub color_intensity: [f32; 4],
-    pub shadow_index: u32,
-    pub light_type: u32,
-    pub inner_angle: f32,
-    pub _pad: u32,
-    pub god_rays_enabled: u32,
-    pub god_rays_density: f32,
-    pub god_rays_weight: f32,
-    pub god_rays_decay: f32,
-    pub god_rays_exposure: f32,
-    pub flare_enabled: u32,
-    pub flare_type: u32,
-    pub flare_intensity: f32,
-    pub flare_scale: f32,
-    pub flare_tint_r: f32,
-    pub flare_tint_g: f32,
-    pub flare_tint_b: f32,
-    pub ies_profile_index: i32,
-    pub light_function_index: i32,
-    pub ies_angle_scale: f32,
-    pub ies_angle_offset: f32,
-}
+/// The light list's row as SceneDB stores it: [`GpuLight`] itself, so no
+/// second layout exists. A component that derives the row (the lights'
+/// `LightSourceRow`, the standalone hosts' `host_rows::LightComponent`)
+/// asserts its layout against it.
+pub type LightRow = GpuLight;
 
 // SAFETY: a `#[repr(C)]` bytemuck `Pod` row: no padding bytes, any bit
 // pattern valid. Lets an engine's SceneDB component embed it.
-unsafe impl pulsar_scenedb::Pod for LightRow {}
+unsafe impl pulsar_scenedb::Pod for GpuLight {}
 
-/// The buffer the renderer reads [`LightRow`]s from. Engines produce it
+/// The buffer the renderer reads [`GpuLight`]s from. Engines produce it
 /// (a SceneDB component stored under this key, or a scene derivation).
 pub const SCENE_LIGHTS: helio_core::BufferContract<LightRow> =
     helio_core::BufferContract::new(LIGHT_LIST);
-
-impl From<GpuLight> for LightRow {
-    fn from(value: GpuLight) -> Self {
-        bytemuck::cast(value)
-    }
-}
-
-impl From<LightRow> for GpuLight {
-    fn from(value: LightRow) -> Self {
-        bytemuck::cast(value)
-    }
-}
-
-#[cfg(test)]
-mod row_tests {
-    use super::{GpuLight, LightRow};
-
-    #[test]
-    fn scene_record_matches_light_gpu_abi() {
-        assert_eq!(
-            std::mem::size_of::<LightRow>(),
-            std::mem::size_of::<GpuLight>()
-        );
-        assert_eq!(
-            std::mem::align_of::<LightRow>(),
-            std::mem::align_of::<GpuLight>()
-        );
-    }
-}

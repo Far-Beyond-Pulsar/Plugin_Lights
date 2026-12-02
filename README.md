@@ -25,7 +25,7 @@ draw phases and api crates.
 | `lights_editor` | `editor/` | Lights (pulsar.lights): the editor crate -- the level editor's light icon, Create menu lights, environment mixer entries and starter setups |
 | `lights-examples` | `examples/` | Lights (pulsar.lights): the examples whose subject is the lights (IES profiles, many lights, light icons), over Helio's presets with the meshes' and the lights' features |
 | `helio-pass-light-cull` | `feature/cull/` | Helio render pass: tiled light culling (Forward+ style) |
-| `helio-pass-light-sampler` | `feature/sampler/` | Helio pass: the lights' sampler behind the frame's direct-light contract (`rays::light_samples`): a world-space light grid rebuilt when the lights or the eye's cell change, and for each point a consumer asks about (GI's probe hits, the reference path tracer's bounces) one light chosen by its unshadowed contribution, evaluated by `light_incidence` |
+| `helio-pass-light-sampler` | `feature/sampler/` | Helio pass: the lights' sampler behind the frame's direct-light contract (`rays::light_samples`): the lights' records for the frame's light tree (one a light-list row, written when the list or the frame's origin changes, the changed rows listed for the tree's refit), and the evaluation of the lights the tree chose for each point a consumer asks about (GI's probe hits, the reference path tracer's bounces) by `light_sample_evaluate` |
 | `helio-pass-deferred-light` | `feature/deferred/` | Helio pass: the deferred lighting model, over the frame's lighting inputs |
 | `helio-pass-hlfs` | `feature/hlfs/` | Helio render pass: Hierarchical Light-Field Sampling (HLFS) |
 | `helio-pass-shadow-matrix` | `feature/shadows/` | Helio pass: the shadow views' matrices |
