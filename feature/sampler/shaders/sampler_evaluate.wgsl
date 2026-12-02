@@ -12,7 +12,9 @@
 // sampler; its stable id is the light-list row), a point on that light drawn
 // with the query's position numbers by the lights' one evaluation of a light
 // (`light_sample_evaluate`: a delta light's `light_incidence`, a shape's
-// near field), over the tree's probability of the choice.
+// near field), over the tree's probability of the choice; for an "at" query,
+// the light at the point it names, in the light's own measure
+// (`light_shape_at`).
 
 // `eye`: the frame's eye (frame space). `info.x`: this sampler's number.
 struct Params {
@@ -44,14 +46,20 @@ fn light_evaluate(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let light = lights[row];
     let p = q.position;
-    let drawn = light_sample_evaluate(light, p, light_query_position_uniforms(q), params.eye.xyz);
-    var radiance = drawn.radiance;
     // The sun through the media above (the clouds' transmittance), as the
     // deferred lighting takes it through the sun's visibility: the light
     // whose centre is the transmittance's sun.
+    var air = 1.0;
     if light.light_type == LIGHT_DIRECTIONAL && dot(-sun_transmittance_frame.forward.xyz, normalize(-light.direction_outer.xyz)) > 0.99999 {
-        radiance *= sun_transmittance_at(p - params.eye.xyz);
+        air = sun_transmittance_at(p - params.eye.xyz);
     }
+    if light_query_is_at(q) {
+        let at = light_shape_at(light, p, light_query_at_point(q), params.eye.xyz);
+        let distance = select(at.distance, LIGHT_SAMPLE_FAR, light.light_type == LIGHT_DIRECTIONAL);
+        samples[id.x] = light_sample_at(q, chosen.pdf, at.seen * at.measure * air, at.L, distance, at.pdf);
+        return;
+    }
+    let drawn = light_sample_evaluate(light, p, q.random, params.eye.xyz);
     let distance = select(drawn.distance, LIGHT_SAMPLE_FAR, light.light_type == LIGHT_DIRECTIONAL);
-    samples[id.x] = light_sample_of(q, chosen.light, chosen.pdf, radiance, drawn.L, distance, drawn.pdf);
+    samples[id.x] = light_sample_of(chosen.light, chosen.pdf, drawn.radiance * air, drawn.L, distance, drawn.pdf, drawn.point);
 }

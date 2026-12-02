@@ -1,4 +1,5 @@
 //!use helio_prelude
+//!use frame_ray_stream
 //!use frame_surface
 //!use frame_bsdf
 //!use frame_sky

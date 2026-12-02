@@ -69,10 +69,14 @@ pub const LIGHT_LIST_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const LIGHT_INCIDENCE_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use light_incidence", "shaders/light_incidence.wgsl");
 
-/// A light sampled over its shape (`//!use light_shapes`, with `light_list`
-/// and `light_incidence`): `light_sample_evaluate(light, p, u, eye)` (a point
-/// on a rect, disk, sphere, tube or a directional light's disc, its radiance
-/// over its solid-angle density; a delta light's incidence) and
+/// A light sampled over its shape (`//!use light_shapes`, with `light_list`,
+/// `light_incidence` and the frame's `frame_ray_stream`):
+/// `light_sample_evaluate(light, p, random, eye)` (a point on a rect, disk,
+/// sphere, tube or a directional light's disc drawn with a query's position
+/// word, its radiance over its solid-angle density and the point in the
+/// light's own coordinates; a delta light's incidence), `light_shape_at(light,
+/// p, point, eye)` (the light at a point it names, from any receiver: what
+/// an "at" query of the frame's light contract answers with) and
 /// `light_shape_pdf(light, p, dir)`. The sampler of the frame's light
 /// samples calls it for the light it chose.
 pub const LIGHT_SHAPES_SNIPPET: helio_core::shader::ShaderSnippet =

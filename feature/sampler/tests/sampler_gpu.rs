@@ -19,6 +19,12 @@
 //!   lights (and a query of every space by all), as the deferred lighting
 //!   matches them.
 //! - **Sides**: a light behind a one-sided point is never chosen.
+//! - **"At" queries**: a query naming a drawn sample's light and point
+//!   (`QUERY_AT`) is answered at that point: at the draw's receiver with the
+//!   draw's direction, distance and density, its radiance the draw's
+//!   carried into the light's own measure (`L cos_l / d^2` for a surface, `L`
+//!   for a sun's disc); from another receiver at the same place; a light no
+//!   longer in the list, a cleared row.
 
 use helio_frame_api::sampling::hash;
 use std::sync::Arc;
@@ -31,7 +37,7 @@ use helio_core::{
 };
 use helio_feature_api::{BuildEnv, FrameDesc, NodeBuild};
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightBatchBuffers, LightQuery, LightSample, QUERY_ANY_SIDE,
+    self, LightBatch, LightBatchBuffers, LightQuery, LightSample, QUERY_ANY_SIDE, QUERY_AT,
 };
 use helio_frame_api::rays::stream::{pack_unit, unpack_unit, StreamHeader};
 use helio_light_api::GpuLight;
@@ -304,6 +310,21 @@ fn sample(
             rows.push(query(p, hash(n ^ 0x51ed_270b), hash(n ^ 0x2c1b_3c6d)));
         }
     }
+    let out = answer(gpu, lights, &rows, eye);
+    let firsts: Vec<LightQuery> = points.iter().map(|p| query(p, 0, 0)).collect();
+    let brute = brute_force(gpu, &out.1, &firsts, eye);
+    (out.0, brute)
+}
+
+/// Answers the light batch `rows` among `lights`, the eye at `eye`, through
+/// the frame's contract: the rows, and the lights' buffer.
+fn answer(
+    gpu: &'static Gpu,
+    lights: &[GpuLight],
+    rows: &[LightQuery],
+    eye: Vec3,
+) -> (Vec<LightSample>, wgpu::Buffer) {
+    let rows = rows.to_vec();
     let batch = LightBatch::new("test_lights", rows.len() as u32);
     let buffers = LightBatchBuffers::new(&gpu.device, &batch);
     let samples_buffer = buffers.samples.clone();
@@ -409,9 +430,7 @@ fn sample(
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
     let out = read::<LightSample>(gpu, &samples_buffer);
-    let firsts: Vec<LightQuery> = points.iter().map(|p| query(p, 0, 0)).collect();
-    let brute = brute_force(gpu, &light_buffer, &firsts, eye);
-    (out[..rows.len()].to_vec(), brute)
+    (out[..rows.len()].to_vec(), light_buffer)
 }
 
 fn point_light(at: Vec3, color: Vec3, intensity: f32, range: f32) -> GpuLight {
@@ -647,6 +666,191 @@ fn a_point_is_lit_by_the_lights_of_its_space() {
     assert!(mean(0).z == 0.0 && mean(0).x > 0.0, "{}", mean(0));
     assert!(mean(1).x == 0.0 && mean(1).z > 0.0, "{}", mean(1));
     assert!(mean(2).x > 0.0 && mean(2).z > 0.0, "{}", mean(2));
+}
+
+/// A shaped light of the lights' list (`LightShape`'s number `kind`).
+fn shaped(
+    kind: u32,
+    at: Vec3,
+    axis: Vec3,
+    tangent: Vec3,
+    shape: [f32; 3],
+    intensity: f32,
+) -> GpuLight {
+    GpuLight {
+        position_range: [at.x, at.y, at.z, 100.0],
+        direction_outer: [axis.x, axis.y, axis.z, 0.0],
+        color_intensity: [1.0, 1.0, 1.0, intensity],
+        shadow_index: u32::MAX,
+        light_type: 3,
+        shape: [kind as f32, shape[0], shape[1], shape[2]],
+        tangent: [tangent.x, tangent.y, tangent.z, 0.0],
+        ..Default::default()
+    }
+}
+
+/// A drawn sample's point asked again ("at" queries): at the draw's own
+/// receiver the answer is the draw in the light's measure; from another
+/// receiver the same place; for a light gone from the list, nothing.
+#[test]
+fn an_at_query_answers_the_drawn_point() {
+    let Some(gpu) = gpu() else { return };
+    let down = Vec3::NEG_Y;
+    let mut disc_sun = sun(Vec3::new(0.3, -1.0, 0.2).normalize(), 4.0);
+    disc_sun.shape[1] = 3.0f32.to_radians();
+    let lights = vec![
+        // A rect, a sphere, a tube, a sun with a disc, a point light.
+        shaped(
+            1,
+            Vec3::new(0.0, 3.0, 0.0),
+            down,
+            Vec3::X,
+            [0.0, 1.5, 0.8],
+            40.0,
+        ),
+        shaped(
+            0,
+            Vec3::new(2.0, 2.5, 1.0),
+            down,
+            Vec3::ZERO,
+            [0.3, 0.0, 0.0],
+            30.0,
+        ),
+        shaped(
+            3,
+            Vec3::new(-2.0, 2.0, 0.5),
+            down,
+            Vec3::Z,
+            [0.08, 1.2, 0.0],
+            30.0,
+        ),
+        disc_sun,
+        point_light(Vec3::new(0.5, 2.0, -1.5), Vec3::ONE, 20.0, 30.0),
+    ];
+    let here = Vec3::ZERO;
+    let there = Vec3::new(0.4, 0.1, -0.3);
+    let query = |at: Vec3, pick: u32, random: u32, space: u32| LightQuery {
+        position: at.to_array(),
+        width: 0.0,
+        normal: pack_unit([0.0, 1.0, 0.0]),
+        random,
+        pick,
+        space,
+    };
+    let draws: Vec<LightQuery> = (0..4096u32)
+        .map(|n| query(here, hash(n ^ 0x7f4a_7c15), hash(n ^ 0x1b87_3593), 0))
+        .collect();
+    let (drawn, _) = answer(gpu, &lights, &draws, here);
+    let kept: Vec<LightSample> = drawn.into_iter().filter(|s| s.found()).collect();
+    assert!(kept.len() > 3500, "{} of 4096 drawn", kept.len());
+    let at = |from: Vec3, s: &LightSample| query(from, s.light, s.point, QUERY_AT);
+    let mut asks: Vec<LightQuery> = kept.iter().map(|s| at(here, s)).collect();
+    asks.extend(kept.iter().map(|s| at(there, s)));
+    let (answers, _) = answer(gpu, &lights, &asks, here);
+    let (same, other) = answers.split_at(kept.len());
+    let mut by_light = [0usize; 5];
+    let mut seen_there = 0;
+    for ((s, a), b) in kept.iter().zip(same).zip(other) {
+        let row = (s.light & 0x0fff_ffff) as usize;
+        by_light[row] += 1;
+        assert_eq!(
+            (a.light, a.point),
+            (s.light, s.point),
+            "an answer names what it was asked"
+        );
+        let dir = Vec3::from(unpack_unit(s.dir));
+        assert!(Vec3::from(unpack_unit(a.dir)).dot(dir) > 1.0 - 1e-6);
+        assert!(
+            (a.pdf - s.pdf).abs() <= 1e-4 * s.pdf,
+            "light {row}: density {} against {}",
+            a.pdf,
+            s.pdf
+        );
+        let infinite = s.distance >= 1e29;
+        // What a unit of solid angle holds of the light's measure there.
+        // The CPU's measure is read at the place the packed direction names:
+        // `pack_unit` is within 5e-5 radians, so the place is within
+        // `d 5e-5`, and a curved shape's normal there (radius r) within
+        // `d 5e-5 / r` radians of the true one: the cosine's relative error
+        // is at most that over the cosine. A flat shape's normal is exact.
+        let mut packing = 0.0;
+        let measure = if infinite || s.pdf == 0.0 {
+            1.0
+        } else {
+            assert!((a.distance - s.distance).abs() <= 1e-4 * s.distance);
+            let y = here + dir * s.distance;
+            let light = &lights[row];
+            let c = Vec3::from_slice(&light.position_range[..3]);
+            let normal = match row {
+                0 => Vec3::NEG_Y,
+                1 => (y - c).normalize(),
+                _ => {
+                    // The tube along z: its cylinder's normal or a cap's.
+                    let along = (y - c).z;
+                    let end = c + Vec3::Z * along.clamp(-0.6, 0.6);
+                    (y - end).normalize()
+                }
+            };
+            let cos_l = normal.dot(-dir);
+            let radius = [f32::INFINITY, 0.3, 0.08][row.min(2)];
+            packing = s.distance * 5e-5 / (radius * cos_l);
+            cos_l / (s.distance * s.distance)
+        };
+        // The draw's radiance over the whole choice times its density is
+        // the light's radiance along the ray (a delta's: its incidence over
+        // the tree's probability, which the answer does not divide out).
+        if s.pdf > 0.0 {
+            for k in 0..3 {
+                let expected = s.radiance[k] * s.pdf * measure;
+                assert!(
+                    (a.radiance[k] - expected).abs() <= (2e-3 + packing) * expected,
+                    "light {row}: answered {} against {expected}",
+                    a.radiance[k]
+                );
+            }
+        } else {
+            assert!(a.radiance[0] > 0.0 && a.radiance[0] <= s.radiance[0] * 1.0001);
+        }
+        if b.found() {
+            seen_there += 1;
+            let place = |from: Vec3, r: &LightSample| {
+                let d = Vec3::from(unpack_unit(r.dir));
+                if infinite {
+                    d
+                } else {
+                    from + d * r.distance
+                }
+            };
+            let gap = (place(there, b) - place(here, s)).length();
+            let tolerance = if infinite { 1e-4 } else { 3e-4 * s.distance };
+            assert!(
+                gap <= tolerance,
+                "light {row}: from another receiver {gap} m away"
+            );
+        }
+    }
+    println!(
+        "drawn by light {by_light:?}, {seen_there} of {} seen from the other receiver",
+        kept.len()
+    );
+    assert!(
+        by_light.iter().all(|&n| n > 50),
+        "every light is drawn: {by_light:?}"
+    );
+    assert!(seen_there * 10 > kept.len() * 8);
+    // A light gone (its row cleared): its points answer nothing.
+    let mut gone = lights.clone();
+    gone[0] = bytemuck::Zeroable::zeroed();
+    let asks: Vec<LightQuery> = kept
+        .iter()
+        .filter(|s| s.light & 0x0fff_ffff == 0)
+        .map(|s| at(here, s))
+        .collect();
+    let (answers, _) = answer(gpu, &gone, &asks, here);
+    assert!(
+        answers.iter().all(|a| !a.found()),
+        "a gone light answers nothing"
+    );
 }
 
 /// A uniform number in [0, 1) from the frame's hash of `n`.

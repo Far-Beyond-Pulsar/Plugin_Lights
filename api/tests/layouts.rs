@@ -5,7 +5,8 @@
 
 use helio_light_api::{GpuLight, LightShape, GPU_LIGHT_BYTES, LTC_SIZE};
 
-const SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
+const SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
+    helio_frame_api::rays::stream::SNIPPET,
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
     helio_frame_api::lighting::sky::SKY_SNIPPET,
@@ -18,6 +19,7 @@ const SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
 
 /// A module that reads every function of the shape snippets.
 const READER: &str = "//!use frame_surface
+//!use frame_ray_stream
 //!use frame_bsdf
 //!use frame_sky
 //!use light_list
@@ -33,9 +35,10 @@ const READER: &str = "//!use frame_surface
 @compute @workgroup_size(1)
 fn main() {
     let light = lights[0];
-    let s = light_sample_evaluate(light, vec3<f32>(0.0), vec2<f32>(0.5), vec3<f32>(0.0));
+    let s = light_sample_evaluate(light, vec3<f32>(0.0), 0x80008000u, vec3<f32>(0.0));
+    let at = light_shape_at(light, vec3<f32>(1.0), s.point, vec3<f32>(0.0));
     let surface = surface_data(vec3<f32>(0.5), vec3<f32>(0.0, 1.0, 0.0), 0.5, 0.0, vec3<f32>(0.0));
-    out[0] = vec4<f32>(s.radiance + light_ltc(light, vec3<f32>(0.0), surface, vec3<f32>(0.0, 1.0, 0.0)), light_shape_pdf(light, vec3<f32>(0.0), s.L));
+    out[0] = vec4<f32>(s.radiance + light_ltc(light, vec3<f32>(0.0), surface, vec3<f32>(0.0, 1.0, 0.0)), light_shape_pdf(light, vec3<f32>(0.0), s.L) + at.pdf * at.measure);
 }
 ";
 

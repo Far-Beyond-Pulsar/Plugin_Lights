@@ -18,6 +18,12 @@
 //!   at table entries, within the table's own L1 error (a bound on any
 //!   polygon's integral error, `lights_ltc_gen::measure`), the frame's
 //!   albedo fit's distance from the lobe's integral, and the outline's.
+//! - **Points in the light's own coordinates** (`light_shape_at`): a drawn
+//!   sample's point names one place from every receiver and moves with its
+//!   light; and an "at" answer is in the light's own measure: its mean over
+//!   points uniform in that measure (a rect's, disk's or tube's area, a
+//!   sun's disc), times the measure's size, equals the quadrature of the
+//!   light's incidence, within five standard errors.
 
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -270,6 +276,7 @@ fn cone(axis: V3, one_minus: f64, n: usize, out: &mut Vec<(V3, f64)>) {
 // ── The device side ─────────────────────────────────────────────────────────
 
 const SHADER: &str = "//!use frame_surface
+//!use frame_ray_stream
 //!use frame_bsdf
 //!use frame_sky
 //!use frame_hash
@@ -305,11 +312,61 @@ fn samples(@builtin(global_invocation_id) id: vec3<u32>) {
     let jitter = frame_hash2(vec2<u32>(k, i / params.x));
     let u = (vec2<f32>(f32(k % side), f32(k / side)) + vec2<f32>(frame_unit(jitter.x), frame_unit(jitter.y))) / f32(side);
     let light = lights[c.light.x];
-    let s = light_sample_evaluate(light, c.p.xyz, u, vec3<f32>(0.0));
+    let s = light_sample_evaluate(light, c.p.xyz, light_point_word(u.x, u.y), vec3<f32>(0.0));
     let cos_r = max(dot(c.n.xyz, s.L), 0.0);
     let empty = select(0.0, 1.0, all(s.radiance <= vec3<f32>(0.0)));
     let check = select(light_shape_pdf(light, c.p.xyz, s.L), 0.0, empty > 0.0);
     out[i] = vec4<f32>(s.radiance.x * cos_r, s.pdf, check, empty);
+}
+
+// Points uniform in the light's own coordinates (stratified), answered at
+// the case's point: the radiance a unit of the light's measure sends there
+// times the receiver's cosine.
+@compute @workgroup_size(64)
+fn at_points(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if i >= params.x * params.y { return; }
+    let c = cases[i / params.x];
+    let k = i % params.x;
+    let side = u32(round(sqrt(f32(params.x))));
+    let jitter = frame_hash2(vec2<u32>(k, i / params.x));
+    let u = (vec2<f32>(f32(k % side), f32(k / side)) + vec2<f32>(frame_unit(jitter.x), frame_unit(jitter.y))) / f32(side);
+    let a = light_shape_at(lights[c.light.x], c.p.xyz, light_point_word(u.x, u.y), vec3<f32>(0.0));
+    out[i] = vec4<f32>(a.seen.x * a.measure * max(dot(c.n.xyz, a.L), 0.0), 0.0, 0.0, 0.0);
+}
+
+// A sample drawn at the case's point, its point answered from another
+// receiver (`wo.xyz`) and for the light moved (row `light.z`): the place
+// each names (a directional light's: its direction), and whether found (the
+// moved light's: 2, plus 1 where the answer at the draw's receiver is the
+// draw).
+@compute @workgroup_size(64)
+fn same_place(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if i >= params.x * params.y { return; }
+    let c = cases[i / params.x];
+    let k = i % params.x;
+    let side = u32(round(sqrt(f32(params.x))));
+    let jitter = frame_hash2(vec2<u32>(k, i / params.x));
+    let u = (vec2<f32>(f32(k % side), f32(k / side)) + vec2<f32>(frame_unit(jitter.x), frame_unit(jitter.y))) / f32(side);
+    let light = lights[c.light.x];
+    let s = light_sample_evaluate(light, c.p.xyz, light_point_word(u.x, u.y), vec3<f32>(0.0));
+    let far = light.light_type == LIGHT_DIRECTIONAL;
+    let found = any(s.radiance > vec3<f32>(0.0));
+    let here = light_shape_at(light, c.p.xyz, s.point, vec3<f32>(0.0));
+    let there = light_shape_at(light, c.wo.xyz, s.point, vec3<f32>(0.0));
+    let moved = light_shape_at(lights[c.light.z], c.p.xyz, s.point, vec3<f32>(0.0));
+    let place = select(c.p.xyz + s.L * s.distance, s.L, far);
+    let place_there = select(c.wo.xyz + there.L * there.distance, there.L, far);
+    let place_moved = select(c.p.xyz + moved.L * moved.distance, moved.L, far);
+    // The answer at the draw's own receiver is the draw's: its density and
+    // its radiance over that density.
+    let same = select(0.0, 1.0, found && abs(here.pdf - s.pdf) <= 1e-5 * s.pdf && all(abs(here.seen / here.pdf - s.radiance) <= 1e-5 * s.radiance + vec3<f32>(1e-30)));
+    out[3u * i] = vec4<f32>(place, select(0.0, 1.0, found));
+    out[3u * i + 1u] = vec4<f32>(place_there, select(0.0, 1.0, any(there.seen > vec3<f32>(0.0))));
+    // (A sphere's point may face away from `p` once the sphere moved.)
+    let moved_found = select(0.0, 2.0, any(moved.seen > vec3<f32>(0.0)));
+    out[3u * i + 2u] = vec4<f32>(place_moved, same + moved_found);
 }
 
 @compute @workgroup_size(64)
@@ -339,8 +396,9 @@ fn closed_form(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
-const SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
+const SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
+    helio_frame_api::rays::stream::SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
     helio_frame_api::lighting::sky::SKY_SNIPPET,
     helio_frame_api::sampling::HASH_SNIPPET,
@@ -674,15 +732,32 @@ fn points() -> Vec<Point> {
     ]
 }
 
-#[test]
-fn sampled_shapes_match_their_integrals_and_their_densities_integrate_to_one() {
-    let Some(gpu) = gpu() else {
-        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER");
-        return;
+/// The quadrature of what `point`'s light sends it times its cosine.
+fn expected(point: &Point, q: &[(V3, f64)]) -> f64 {
+    let directional = point.shape.row.light_type == LightType::Directional as u32;
+    let le = if directional {
+        // A disc of irradiance E: radiance E over its solid angle.
+        let total: f64 = q.iter().map(|(_, w)| w).sum();
+        point.shape.row.color_intensity[3] as f64 / total
+    } else {
+        point.shape.radiance
     };
-    let points = points();
-    let lights: Vec<GpuLight> = points.iter().map(|p| p.shape.row).collect();
-    let cases: Vec<Case> = points
+    q.iter()
+        .map(|(w, dw)| le * dot(point.n, *w).max(0.0) * dw)
+        .sum()
+}
+
+/// `(mean, standard error)` of the first numbers of `rows`.
+fn mean_se(rows: &[[f32; 4]]) -> (f64, f64) {
+    let values: Vec<f64> = rows.iter().map(|r| r[0] as f64).collect();
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    let var =
+        values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (values.len() - 1) as f64;
+    (mean, (var / values.len() as f64).sqrt())
+}
+
+fn cases_of(points: &[Point]) -> Vec<Case> {
+    points
         .iter()
         .enumerate()
         .map(|(i, p)| Case {
@@ -691,7 +766,18 @@ fn sampled_shapes_match_their_integrals_and_their_densities_integrate_to_one() {
             wo: f32x4(p.n, 0.0),
             light: [i as u32, 0, 0, 0],
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn sampled_shapes_match_their_integrals_and_their_densities_integrate_to_one() {
+    let Some(gpu) = gpu() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER");
+        return;
+    };
+    let points = points();
+    let lights: Vec<GpuLight> = points.iter().map(|p| p.shape.row).collect();
+    let cases = cases_of(&points);
     let side = 256u32;
     let samples = side * side;
     let drawn = run(
@@ -726,23 +812,8 @@ fn sampled_shapes_match_their_integrals_and_their_densities_integrate_to_one() {
         let q = &quads[i];
         let rows = &drawn[i * samples as usize..(i + 1) * samples as usize];
         // Sampled incidence against the quadrature.
-        let directional = point.shape.row.light_type == LightType::Directional as u32;
-        let le = if directional {
-            // A disc of irradiance E: radiance E over its solid angle.
-            let total: f64 = q.iter().map(|(_, w)| w).sum();
-            point.shape.row.color_intensity[3] as f64 / total
-        } else {
-            point.shape.radiance
-        };
-        let expected: f64 = q
-            .iter()
-            .map(|(w, dw)| le * dot(point.n, *w).max(0.0) * dw)
-            .sum();
-        let values: Vec<f64> = rows.iter().map(|r| r[0] as f64).collect();
-        let mean = values.iter().sum::<f64>() / values.len() as f64;
-        let var =
-            values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (values.len() - 1) as f64;
-        let se = (var / values.len() as f64).sqrt();
+        let expected = expected(point, q);
+        let (mean, se) = mean_se(rows);
         println!(
             "{}: sampled {mean:.6} quadrature {expected:.6} (se {se:.2e})",
             point.name
@@ -807,6 +878,187 @@ fn sampled_shapes_match_their_integrals_and_their_densities_integrate_to_one() {
                 );
             }
         }
+    }
+}
+
+/// The size of the measure a light's point words are uniform in (its
+/// area; a sun's disc: its solid angle), `None` where they are not uniform
+/// in it (a sphere's direction from its centre, packed octahedrally) or the
+/// light is a delta.
+fn word_measure(row: &GpuLight) -> Option<f64> {
+    if row.light_type == LightType::Directional as u32 {
+        let s = (0.5 * row.shape[1] as f64).sin();
+        return (row.shape[1] > 0.0).then_some(2.0 * PI * 2.0 * s * s);
+    }
+    let r = row.shape[1] as f64;
+    match row.shape[0] as u32 {
+        1 => Some(row.shape[2] as f64 * row.shape[3] as f64),
+        2 => Some(PI * r * r),
+        3 => Some(2.0 * PI * r * (row.shape[2] as f64 + 2.0 * r)),
+        _ => None,
+    }
+}
+
+/// An "at" answer is the light's radiance in its own measure: over points
+/// uniform in that measure, its mean times the measure's size is the
+/// light's incidence (the quadrature), within five standard errors.
+#[test]
+fn answers_at_a_light_s_own_points_integrate_to_its_light() {
+    let Some(gpu) = gpu() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER");
+        return;
+    };
+    let points: Vec<Point> = points()
+        .into_iter()
+        .filter(|p| word_measure(&p.shape.row).is_some())
+        .collect();
+    assert_eq!(points.len(), 7, "every shape but the sphere");
+    let lights: Vec<GpuLight> = points.iter().map(|p| p.shape.row).collect();
+    let cases = cases_of(&points);
+    let side = 256u32;
+    let samples = side * side;
+    let rows = run(
+        &gpu,
+        "at_points",
+        &lights,
+        &cases,
+        &[],
+        [samples, cases.len() as u32, 0, 0],
+        samples * cases.len() as u32,
+    );
+    for (i, point) in points.iter().enumerate() {
+        let expected = expected(point, &quadrature(&point.shape.row, point.p, 400));
+        let size = word_measure(&point.shape.row).unwrap();
+        let (mean, se) = mean_se(&rows[i * samples as usize..(i + 1) * samples as usize]);
+        let (mean, se) = (mean * size, se * size);
+        println!(
+            "{}: at its points {mean:.6} quadrature {expected:.6} (se {se:.2e})",
+            point.name
+        );
+        assert!(
+            (mean - expected).abs() <= 5.0 * se + 1e-4 * expected,
+            "{}: answers at its points integrate to {mean} against {expected} (se {se})",
+            point.name
+        );
+    }
+}
+
+/// A drawn sample's point names one place: answered from another receiver
+/// it is the same place (where that receiver sees it), answered for the
+/// light moved it moved with the light, and answered at the draw's own
+/// receiver it is the draw (density and radiance).
+#[test]
+fn a_point_on_a_light_names_one_place_from_every_receiver() {
+    let Some(gpu) = gpu() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER");
+        return;
+    };
+    let points = points();
+    let offset = [0.7, -0.2, 0.4];
+    let mut lights: Vec<GpuLight> = points.iter().map(|p| p.shape.row).collect();
+    for p in &points {
+        let mut moved = p.shape.row;
+        for (k, o) in offset.iter().enumerate() {
+            moved.position_range[k] += *o as f32;
+        }
+        lights.push(moved);
+    }
+    let n = points.len() as u32;
+    let cases: Vec<Case> = cases_of(&points)
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut c)| {
+            // Another receiver, beside the first, lit from the same side.
+            let there = add(points[i].p, [0.25, 0.05, -0.15]);
+            c.wo = f32x4(there, 1.0);
+            c.light[2] = i as u32 + n;
+            c
+        })
+        .collect();
+    let side = 64u32;
+    let samples = side * side;
+    let rows = run(
+        &gpu,
+        "same_place",
+        &lights,
+        &cases,
+        &[],
+        [samples, n, 0, 0],
+        3 * samples * n,
+    );
+    for (i, point) in points.iter().enumerate() {
+        let directional = point.shape.row.light_type == LightType::Directional as u32;
+        let size = if directional {
+            1.0
+        } else {
+            let c = point.shape.row.position_range;
+            let d = sub([c[0] as f64, c[1] as f64, c[2] as f64], point.p);
+            dot(d, d).sqrt()
+        };
+        // A point's place is read from its packed direction and distance:
+        // `scene_pack_unit`'s step (about 5e-5 of a radian) over the
+        // distance, from each of two receivers.
+        let tolerance = 2e-4 * size + 1e-5;
+        let (mut found, mut seen_there, mut found_moved) = (0, 0, 0);
+        for k in 0..samples as usize {
+            let at = 3 * (i * samples as usize + k);
+            let [here, there, moved] = [rows[at], rows[at + 1], rows[at + 2]];
+            if here[3] < 0.5 {
+                continue;
+            }
+            found += 1;
+            let place = [here[0] as f64, here[1] as f64, here[2] as f64];
+            let flags = moved[3] as u32;
+            assert!(
+                flags & 1 == 1,
+                "{}: the answer at the draw's receiver is not the draw",
+                point.name
+            );
+            if flags & 2 != 0 {
+                found_moved += 1;
+                let shifted = if directional {
+                    place
+                } else {
+                    add(place, offset)
+                };
+                let m = [moved[0] as f64, moved[1] as f64, moved[2] as f64];
+                let gap = sub(m, shifted);
+                assert!(
+                    dot(gap, gap).sqrt() <= tolerance,
+                    "{}: the moved light's point is {m:?}, not {shifted:?}",
+                    point.name
+                );
+            }
+            if there[3] > 0.5 {
+                seen_there += 1;
+                let t = [there[0] as f64, there[1] as f64, there[2] as f64];
+                let gap = sub(t, place);
+                assert!(
+                    dot(gap, gap).sqrt() <= tolerance,
+                    "{}: from another receiver the point is {t:?}, not {place:?}",
+                    point.name
+                );
+            }
+        }
+        println!(
+            "{}: {found} of {samples} drawn, {seen_there} seen from the other receiver, {found_moved} on the moved light",
+            point.name
+        );
+        assert!(
+            found * 2 > samples as usize,
+            "{}: too few samples",
+            point.name
+        );
+        assert!(
+            found_moved * 2 > found,
+            "{}: the moved light shows too few",
+            point.name
+        );
+        assert!(
+            seen_there * 2 > found,
+            "{}: the other receiver sees too few",
+            point.name
+        );
     }
 }
 
