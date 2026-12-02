@@ -186,9 +186,16 @@ impl ApplicationHandler for App {
         let device = graphics.device.clone();
         let queue = graphics.queue.clone();
         let format = graphics.surface_config.format;
-        let config = RendererConfig::new(size.width, size.height, format).with_feature(
-            helio_capture::reference_settings(helio_pass_reference::ReferenceSettings::default()),
-        );
+        // The direct pass's settings with the run's choices
+        // (`HELIO_DIRECT_<KEY>`, `helio_light_api::DirectSettings::with_choices`).
+        let direct = helio_light_api::DirectSettings::default().with_choices(|key| {
+            std::env::var(format!("HELIO_DIRECT_{}", key.to_ascii_uppercase())).ok()
+        });
+        let config = RendererConfig::new(size.width, size.height, format)
+            .with_feature(helio_capture::reference_settings(
+                helio_pass_reference::ReferenceSettings::default(),
+            ))
+            .with_feature(direct);
         let mut scene_db = new_scene_db_with_gpu_mirror(&device, &queue);
         let mut renderer = RendererBuilder::new(config, scene_db_handle(&scene_db))
             .with_pass_build_context(Box::new(helio_mesh_host::presets::deferred))

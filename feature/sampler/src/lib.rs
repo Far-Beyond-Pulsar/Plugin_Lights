@@ -124,6 +124,7 @@ pub fn sampler() -> LightSampler {
         ),
         evaluate: Arc::new(build_evaluate),
         pdf: Some(Arc::new(tracer::build_pdf)),
+        content: Arc::new(|scene| scene.holds_rows(LIGHT_LIST)),
     }
 }
 

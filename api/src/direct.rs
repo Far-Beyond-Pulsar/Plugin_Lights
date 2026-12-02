@@ -1,0 +1,194 @@
+//! The direct pass's settings ([`DirectSettings`], host group [`DIRECT`], as
+//! `helio_settings` describes the renderer's): direct light at the pixels
+//! from every local light and emitter, by ReSTIR DI over the frame's light
+//! contract (`helio-pass-light-direct`).
+
+use helio_settings::{choice, integer, pick, toggle, Group, Resolved};
+
+/// How the direct pass estimates direct light at a pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectSettings {
+    /// Whether the pass builds.
+    pub enabled: bool,
+    /// Light samples drawn a traced pixel a frame, resampled into one (4, 8
+    /// or 16).
+    pub candidates: u32,
+    /// Whether the kept sample is reused across frames and neighbours (off:
+    /// this frame's resampled candidate alone, the estimate the reuse is
+    /// checked against).
+    pub reuse: bool,
+    /// Neighbours a pixel's spatial reuse combines (0 to 4).
+    pub neighbours: u32,
+    /// The most samples' worth (M, frames) a reservoir keeps.
+    pub history: u32,
+    /// Internal pixels one traced sample stands for (1, 4 or 16).
+    pub block: u32,
+}
+
+impl Default for DirectSettings {
+    /// The host group's defaults ([`DIRECT`]).
+    fn default() -> Self {
+        Self::from_settings(&DIRECT.defaults())
+    }
+}
+
+/// The direct pass's host settings: a host lists it with its other settings
+/// groups.
+pub static DIRECT: Group = Group {
+    key: "direct",
+    title: "Direct Light",
+    description: "Direct light at the pixels from every local light and emitter: light samples \
+                  resampled and reused across frames and neighbours (ReSTIR DI)",
+    settings: &[
+        toggle(
+            "enabled",
+            "Direct Light Pass",
+            "Direct Light",
+            true,
+            "Estimate the local lights' and emitters' direct light with light samples",
+        ),
+        pick(
+            "candidates",
+            "Light Candidates",
+            "Direct Light",
+            &[choice("4", "4"), choice("8", "8"), choice("16", "16")],
+            "8",
+            "Light samples drawn a traced pixel a frame before one is kept",
+        ),
+        toggle(
+            "reuse",
+            "Sample Reuse",
+            "Direct Light",
+            true,
+            "Reuse the kept light samples across frames and neighbouring pixels",
+        ),
+        integer(
+            "neighbours",
+            "Reuse Neighbours",
+            "Direct Light",
+            (0, 4),
+            2,
+            "Neighbouring pixels' samples combined a frame (each costs two visibility rays)",
+        ),
+        integer(
+            "history",
+            "Reuse History",
+            "Direct Light",
+            (1, 64),
+            8,
+            "The most frames' worth of samples a pixel's reservoir keeps",
+        ),
+        pick(
+            "block",
+            "Traced Pixels",
+            "Direct Light",
+            &[
+                choice("1", "Every pixel"),
+                choice("4", "One in 2x2"),
+                choice("16", "One in 4x4"),
+            ],
+            "1",
+            "Internal pixels one traced light sample stands for",
+        ),
+    ],
+};
+
+impl DirectSettings {
+    /// The settings `settings` (of [`DIRECT`]) hold.
+    pub fn from_settings(settings: &Resolved) -> Self {
+        debug_assert!(std::ptr::eq(settings.group(), &DIRECT));
+        let int = |key: &str| settings.number(key) as u32;
+        Self {
+            enabled: settings.bool("enabled"),
+            candidates: settings.text("candidates").parse().unwrap_or(8),
+            reuse: settings.bool("reuse"),
+            neighbours: int("neighbours").min(4),
+            history: int("history").clamp(1, 64),
+            block: settings.text("block").parse().unwrap_or(1),
+        }
+    }
+}
+
+impl DirectSettings {
+    /// These settings with a run's choices over them: `choice(key)` is the
+    /// text an A/B run gives [`DIRECT`]'s setting `key`, or `None` to keep
+    /// this one (`helio_settings::Group::choices`: a text the setting does
+    /// not take panics). An example reads its environment through this.
+    pub fn with_choices(self, choice: impl Fn(&str) -> Option<String>) -> Self {
+        let chosen = DIRECT.choices(choice);
+        if chosen.is_empty() {
+            return self;
+        }
+        let picked = Self::from_settings(&DIRECT.resolve(|key| {
+            chosen
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+        }));
+        let has = |key: &str| chosen.iter().any(|(k, _)| *k == key);
+        Self {
+            enabled: if has("enabled") {
+                picked.enabled
+            } else {
+                self.enabled
+            },
+            candidates: if has("candidates") {
+                picked.candidates
+            } else {
+                self.candidates
+            },
+            reuse: if has("reuse") {
+                picked.reuse
+            } else {
+                self.reuse
+            },
+            neighbours: if has("neighbours") {
+                picked.neighbours
+            } else {
+                self.neighbours
+            },
+            history: if has("history") {
+                picked.history
+            } else {
+                self.history
+            },
+            block: if has("block") {
+                picked.block
+            } else {
+                self.block
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_choice_maps() {
+        let defaults = DirectSettings::default();
+        assert!(defaults.enabled && defaults.reuse);
+        assert_eq!(
+            (defaults.candidates, defaults.neighbours, defaults.history),
+            (8, 2, 8)
+        );
+        for (key, values) in [
+            ("candidates", ["4", "8", "16"]),
+            ("block", ["1", "4", "16"]),
+        ] {
+            let mut seen = Vec::new();
+            for value in values {
+                let settings = DIRECT
+                    .resolve(|k| (k == key).then(|| helio_settings::Value::Text(value.into())));
+                let s = DirectSettings::from_settings(&settings);
+                seen.push(if key == "block" {
+                    s.block
+                } else {
+                    s.candidates
+                });
+            }
+            assert_eq!(seen, values.map(|v| v.parse::<u32>().unwrap()));
+        }
+    }
+}

@@ -35,6 +35,7 @@
 //! hosts ([`host_rows`]).
 
 pub mod binning;
+mod direct;
 mod ies;
 mod light;
 mod ltc;
@@ -43,6 +44,7 @@ pub mod shadows;
 pub mod sun_occlusion;
 
 pub use binning::*;
+pub use direct::{DirectSettings, DIRECT};
 pub use ies::{ies_sampler, ies_stand_in, IesProfiles};
 pub use light::*;
 pub use ltc::{ltc_table, ltc_table_layout_entry, LTC_SIZE, LTC_TABLE};

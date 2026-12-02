@@ -22,6 +22,7 @@ pub fn features() -> helio_feature_api::FeatureSet {
         .with(helio_pass_light_cull::LightCullFeature)
         .with(helio_pass_light_sampler::LightSamplerFeature)
         .with(helio_pass_deferred_light::DeferredLightingFeature)
+        .with(helio_pass_light_direct::DirectLightFeature)
         .with(helio_pass_billboard::BillboardFeature::new(vec![
             helio_pass_billboard::IconImage {
                 rows: helio_pass_billboard::BILLBOARD_INSTANCES.name(),

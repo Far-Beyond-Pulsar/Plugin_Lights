@@ -1,0 +1,622 @@
+//! The direct pass in a mesh scene's deferred graph (the meshes' tracer for
+//! visibility and the meshes' emitter sampler, both on ray queries; the
+//! lights' sampler): a floor, an occluder, a rect light, a sphere light, a
+//! point light and a glowing box.
+//!
+//! - **Unbiased**: the estimate through the candidates, temporal and
+//!   spatial reuse equals the one without reuse (this frame's resampled
+//!   candidate alone, from its draw: an estimator whose expectation the
+//!   samplers' tests check against the sum over every light) within five
+//!   standard errors, by tiles of the image, diffuse and specular. Frames of
+//!   the estimate without reuse are independent; those with reuse are not (a
+//!   kept sample lives up to the M cap's frames and spreads to neighbours),
+//!   so their error is taken from the means of batches of frames much longer
+//!   than that.
+//! - **A light switched off**: the frame it happens every texel it lit
+//!   reads its reservoir's light gone (confidence 0), and after the
+//!   history's length no light of it is left.
+//! - **A moved light**: its reservoirs follow it (the frame after the move,
+//!   most texels it lights keep more than this frame's worth), and the
+//!   estimate after the move matches the one without reuse at the new place.
+//!
+//! Every wait is on a signal (the pipelines built, the signal written), under
+//! a wall-clock guard.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use glam::{Mat4, Vec3};
+use helio::{
+    required_experimental_features, required_wgpu_features, required_wgpu_limits, Camera,
+    RendererBuilder, RendererConfig,
+};
+use helio_light_api::{DirectSettings, GpuLight, LightRow};
+use helio_light_host::LightComponent;
+use helio_mats::host_rows::MaterialComponent;
+use helio_mesh_host::ray_tracing::SceneDbRayTracing;
+use helio_mesh_host::{MeshComponent, StaticObjectComponent};
+use helio_pass_light_direct::DirectPass;
+
+const SIZE: u32 = 64;
+const GUARD: Duration = Duration::from_secs(300);
+/// Tiles a side of the image the estimates are compared by.
+const TILES: usize = 4;
+
+fn adapter() -> Option<wgpu::Adapter> {
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .ok()
+}
+
+fn scene_db(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) -> pulsar_scenedb::SceneDb {
+    let mut scene_db = pulsar_scenedb::SceneDb::new();
+    let ctx = pulsar_scenedb::gpu::EngineGpuContext::new(device.clone(), queue.clone());
+    let store = pulsar_scenedb::gpu::SceneGpuStore::new(
+        &ctx,
+        pulsar_scenedb::gpu::SceneGpuConfig {
+            classes: Vec::new(),
+            tombstone_headroom: 0,
+            max_cells_metadata: 0,
+        },
+    );
+    MeshComponent::register_gpu_columns_growable(&store, 64, device);
+    MaterialComponent::register_gpu_columns_growable(&store, 64, device);
+    StaticObjectComponent::register_gpu_columns_growable(&store, 64, device);
+    LightComponent::register_gpu_columns_growable(&store, helio_light_api::MAX_LIGHTS, device);
+    scene_db
+        .world
+        .attach_gpu_mirror(pulsar_scenedb::gpu::GpuMirrorHandle::new(
+            Arc::new(store),
+            queue.clone(),
+        ));
+    scene_db
+}
+
+/// An axis-aligned box of half extent `half` at `centre`, of `colour` and
+/// roughness `roughness`, glowing with `glow` from every face.
+fn spawn_box(
+    world: &mut pulsar_scenedb::World,
+    centre: Vec3,
+    half: Vec3,
+    colour: f32,
+    roughness: f32,
+    glow: f32,
+) {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for axis in 0..3 {
+        for sign in [-1.0f32, 1.0] {
+            let n = Vec3::from_array(std::array::from_fn(|k| if k == axis { sign } else { 0.0 }));
+            let u = Vec3::from_array(std::array::from_fn(|k| f32::from(k == (axis + 1) % 3)));
+            let v = Vec3::from_array(std::array::from_fn(|k| f32::from(k == (axis + 2) % 3)));
+            let (u, v) = if sign > 0.0 { (u, v) } else { (v, u) };
+            let base = vertices.len() as u32;
+            for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                vertices.push(helio_mesh_api::PackedVertex::from_components(
+                    ((n + u * a + v * b) * half).to_array(),
+                    n.to_array(),
+                    [0.0; 2],
+                    u.to_array(),
+                    1.0,
+                ));
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    let mesh = world.spawn();
+    world.insert(mesh, MeshComponent { vertices, indices });
+    let material = world.spawn();
+    let row = MaterialComponent::from(helio_mats::MaterialRow::new(
+        [colour, colour, colour, 1.0],
+        roughness,
+        0.0,
+        [1.0; 3],
+        glow,
+    ));
+    world.insert(material, row);
+    let store = world.gpu_mirror().cloned().unwrap();
+    let vertex_range = MeshComponent::vertices_gpu_handle(store.store(), mesh.index()).unwrap();
+    let index_range = MeshComponent::indices_gpu_handle(store.store(), mesh.index()).unwrap();
+    let object = StaticObjectComponent::from(helio_mesh_api::StaticObjectRow::new(
+        mesh.index(),
+        mesh.generation().wrapping_add(1),
+        material.index(),
+        material.generation().wrapping_add(1),
+        Mat4::from_translation(centre),
+        [centre.x, centre.y, centre.z, half.length()],
+        index_range.count,
+        index_range.offset,
+        vertex_range.offset as i32,
+        row.material_class,
+        0,
+        0,
+    ));
+    let entity = world.spawn();
+    world.insert(entity, object);
+}
+
+/// A rect light facing down at `at`, 1 m by 0.5 m.
+fn rect_light(at: Vec3, intensity: f32) -> GpuLight {
+    GpuLight {
+        position_range: [at.x, at.y, at.z, 20.0],
+        direction_outer: [0.0, -1.0, 0.0, 0.0],
+        color_intensity: [1.0, 0.9, 0.8, intensity],
+        shadow_index: u32::MAX,
+        light_type: 3,
+        shape: [1.0, 0.0, 1.0, 0.5],
+        tangent: [1.0, 0.0, 0.0, 0.0],
+        ..Default::default()
+    }
+}
+
+/// A sphere light of radius `radius` (0: a point light).
+fn sphere_light(at: Vec3, radius: f32, intensity: f32, colour: [f32; 3]) -> GpuLight {
+    GpuLight {
+        position_range: [at.x, at.y, at.z, 12.0],
+        color_intensity: [colour[0], colour[1], colour[2], intensity],
+        shadow_index: u32::MAX,
+        light_type: 1,
+        shape: [0.0, radius, 0.0, 0.0],
+        ..Default::default()
+    }
+}
+
+/// The floor and the occluder.
+fn room(world: &mut pulsar_scenedb::World) {
+    spawn_box(
+        world,
+        Vec3::new(0.0, -0.25, 0.0),
+        Vec3::new(5.0, 0.25, 5.0),
+        0.7,
+        0.4,
+        0.0,
+    );
+    spawn_box(
+        world,
+        Vec3::new(0.0, 0.5, 0.0),
+        Vec3::new(0.4, 0.5, 0.4),
+        0.7,
+        0.4,
+        0.0,
+    );
+}
+
+fn light(world: &mut pulsar_scenedb::World, row: GpuLight) -> pulsar_scenedb::Entity {
+    let entity = world.spawn();
+    world.insert(entity, LightComponent::from(LightRow::from(row)));
+    entity
+}
+
+/// Every kind the test checks: a shaped light, a sphere, a point and an
+/// emitter, about the occluder.
+fn lit_room(world: &mut pulsar_scenedb::World) {
+    room(world);
+    light(world, rect_light(Vec3::new(1.2, 2.0, 0.8), 20.0));
+    light(
+        world,
+        sphere_light(Vec3::new(-1.5, 1.5, -1.0), 0.2, 15.0, [0.9, 1.0, 0.8]),
+    );
+    light(
+        world,
+        sphere_light(Vec3::new(-1.0, 2.0, 1.5), 0.0, 10.0, [1.0, 1.0, 1.0]),
+    );
+    spawn_box(
+        world,
+        Vec3::new(1.0, 0.3, -1.5),
+        Vec3::splat(0.15),
+        0.5,
+        0.5,
+        5.0,
+    );
+}
+
+fn camera() -> Camera {
+    Camera::perspective_look_at(
+        Vec3::new(0.0, 5.0, 4.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        std::f32::consts::FRAC_PI_3,
+        1.0,
+        0.1,
+        100.0,
+    )
+}
+
+struct Run {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    scene: pulsar_scenedb::SceneDb,
+    renderer: helio::Renderer,
+    rays: SceneDbRayTracing,
+    target: wgpu::TextureView,
+}
+
+impl Run {
+    /// A renderer of the scene `fill` builds with the direct pass's
+    /// `reuse`, or none without ray queries.
+    fn new(reuse: bool, fill: impl FnOnce(&mut pulsar_scenedb::World)) -> Option<Self> {
+        let adapter = adapter()?;
+        let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
+        if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+            eprintln!("no ray queries: skipped");
+            return None;
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            required_limits: required_wgpu_limits(adapter.limits()),
+            experimental_features: required_experimental_features(features),
+            ..Default::default()
+        }))
+        .unwrap();
+        let (device, queue) = (Arc::new(device), Arc::new(queue));
+        let mut scene = scene_db(&device, &queue);
+        fill(&mut scene.world);
+        let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
+            DirectSettings {
+                reuse,
+                ..Default::default()
+            },
+        );
+        let renderer =
+            RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
+                .with_graph(helio_mesh_host::presets::with(
+                    helio_presets::Preset::Deferred,
+                    &helio_feature_api::FeatureSet::new(),
+                ))
+                .with_external_device()
+                .build(
+                    device.clone(),
+                    queue.clone(),
+                    SIZE,
+                    SIZE,
+                    config.surface_format,
+                );
+        let target = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: config.surface_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
+        Some(Self {
+            device,
+            queue,
+            scene,
+            renderer,
+            rays,
+            target,
+        })
+    }
+
+    fn frame(&mut self) {
+        self.scene.world.flush_gpu_mirror(&self.queue);
+        self.rays.prepare(&self.scene.world).unwrap();
+        self.rays.publish(&mut self.renderer);
+        self.renderer.render(&camera(), &self.target).unwrap();
+    }
+
+    fn shade(&self) -> Option<&DirectPass> {
+        // Any stage: they share the buffers.
+        self.renderer.find_pass::<DirectPass>()
+    }
+
+    /// The four signal textures (diffuse 0, 1, specular 0, 1), four floats
+    /// a texel.
+    fn signals(&self) -> Option<[Vec<f32>; 4]> {
+        let textures = self.shade()?.signal_textures()?;
+        Some(textures.map(|t| read_texture(&self.device, &self.queue, &t)))
+    }
+
+    /// This frame's reservoirs (9 words each).
+    fn reservoirs(&self) -> Vec<u32> {
+        let buffer = self.shade().unwrap().reservoirs().unwrap();
+        read(&self.device, &self.queue, &buffer)
+    }
+
+    /// Renders until the signal is written and lit somewhere.
+    fn ready(&mut self) {
+        let start = Instant::now();
+        loop {
+            assert!(
+                start.elapsed() < GUARD,
+                "the direct pass never wrote its signal"
+            );
+            self.frame();
+            if let Some(s) = self.signals() {
+                if s[0].chunks(4).any(|t| t[0] > 0.0) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The tiles' mean diffuse and specular luminance (YCoCg's Y, and the
+    /// same weights of the specular rgb) this frame.
+    fn tiles(&mut self) -> Vec<[f64; 2]> {
+        self.frame();
+        let [d0, _, s0, _] = self.signals().unwrap();
+        // The traced image (the internal resolution: square here).
+        let side = ((d0.len() / 4) as f64).sqrt() as usize;
+        let tile = side / TILES;
+        let tiles = TILES;
+        let mut out = vec![[0.0f64; 2]; tiles * tiles];
+        for y in 0..side {
+            for x in 0..side {
+                let t = ((y / tile).min(tiles - 1)) * tiles + (x / tile).min(tiles - 1);
+                let i = (y * side + x) * 4;
+                out[t][0] += f64::from(d0[i]) / (tile * tile) as f64;
+                let s = &s0[i..i + 3];
+                out[t][1] += f64::from(s[0] + 2.0 * s[1] + s[2]) / 4.0 / (tile * tile) as f64;
+            }
+        }
+        out
+    }
+}
+
+/// Means and standard errors a tile: of `frames` independent frames
+/// (`batch` 1), or of the means of batches of `batch` frames.
+fn estimate(run: &mut Run, frames: usize, batch: usize) -> Vec<[(f64, f64); 2]> {
+    let batches = frames / batch;
+    let mut means: Vec<Vec<[f64; 2]>> = Vec::with_capacity(batches);
+    for _ in 0..batches {
+        let mut sum: Vec<[f64; 2]> = Vec::new();
+        for _ in 0..batch {
+            let t = run.tiles();
+            sum.resize(t.len(), [0.0; 2]);
+            for (s, v) in sum.iter_mut().zip(t) {
+                s[0] += v[0] / batch as f64;
+                s[1] += v[1] / batch as f64;
+            }
+        }
+        means.push(sum);
+    }
+    let n = means.len() as f64;
+    (0..means[0].len())
+        .map(|t| {
+            [0, 1].map(|k| {
+                let mean = means.iter().map(|m| m[t][k]).sum::<f64>() / n;
+                let var = means.iter().map(|m| (m[t][k] - mean).powi(2)).sum::<f64>() / (n - 1.0);
+                (mean, (var / n).sqrt())
+            })
+        })
+        .collect()
+}
+
+/// The reuse's estimate against the plain one, a tile and a signal: within
+/// five standard errors of their difference, plus the half floats' rounding
+/// of the signal (2^-11 of the value).
+fn check(what: &str, reused: &[[(f64, f64); 2]], plain: &[[(f64, f64); 2]]) {
+    let mut lit = 0;
+    for (t, (r, p)) in reused.iter().zip(plain).enumerate() {
+        for k in 0..2 {
+            let ((a, sa), (b, sb)) = (r[k], p[k]);
+            let bound = 5.0 * (sa * sa + sb * sb).sqrt() + 4.9e-4 * b.abs();
+            eprintln!(
+                "{what} tile {t} {}: reused {a:.5} +- {sa:.5}, plain {b:.5} +- {sb:.5}",
+                ["diffuse", "specular"][k]
+            );
+            assert!(
+                (a - b).abs() <= bound,
+                "{what} tile {t} signal {k}: {a} against {b} (bound {bound})"
+            );
+            lit += usize::from(b > 0.0);
+        }
+    }
+    assert!(
+        lit > reused.len(),
+        "{what}: too little of the image is lit to test"
+    );
+}
+
+/// Frames of the plain estimate, and of the reused one in batches: a kept
+/// sample lives at most the M cap's 8 frames (a new one replaces it with odds
+/// 1 in M + 1 a frame) and spatial reuse spreads it a few texels a frame, so
+/// batches of 64 frames are many times longer than any frame's correlation.
+const PLAIN_FRAMES: usize = 256;
+const BATCH: usize = 64;
+const REUSED_FRAMES: usize = 16 * BATCH;
+
+#[test]
+fn the_reused_estimate_is_the_plain_one() {
+    let Some(mut plain) = Run::new(false, lit_room) else {
+        return;
+    };
+    plain.ready();
+    let reference = estimate(&mut plain, PLAIN_FRAMES, 1);
+    drop(plain);
+    let mut reused = Run::new(true, lit_room).unwrap();
+    reused.ready();
+    // The history full (M at its cap) before measuring.
+    for _ in 0..BATCH {
+        reused.frame();
+    }
+    let measured = estimate(&mut reused, REUSED_FRAMES, BATCH);
+    check("still scene", &measured, &reference);
+}
+
+/// The texels' confidences and whether each was lit (diffuse Y).
+fn confidences(signals: &[Vec<f32>; 4]) -> Vec<(f32, bool)> {
+    signals[0]
+        .chunks(4)
+        .zip(signals[1].chunks(4))
+        .map(|(d0, d1)| (d1[3], d0[0] > 0.0))
+        .collect()
+}
+
+#[test]
+fn a_light_switched_off_leaves_no_light() {
+    let mut entity = None;
+    let Some(mut run) = Run::new(true, |world| {
+        room(world);
+        entity = Some(light(world, rect_light(Vec3::new(1.2, 2.0, 0.8), 20.0)));
+    }) else {
+        return;
+    };
+    run.ready();
+    for _ in 0..BATCH {
+        run.frame();
+    }
+    // The texels whose reservoir keeps a sample of the light.
+    let before: Vec<bool> = run.reservoirs().chunks(9).map(|r| r[0] != 0).collect();
+    let kept = before.iter().filter(|k| **k).count();
+    assert!(kept > 1000, "{kept} reservoirs name the light");
+    run.scene.world.insert(
+        entity.unwrap(),
+        LightComponent::from(LightRow::from(rect_light(Vec3::new(1.2, 2.0, 0.8), 0.0))),
+    );
+    run.frame();
+    let after = confidences(&run.signals().unwrap());
+    // The frame it happens, each of them reads its light gone.
+    let dropped = before
+        .iter()
+        .zip(&after)
+        .filter(|(was, (c, _))| **was && *c == 0.0)
+        .count();
+    eprintln!("{dropped} of {kept} reservoirs read their light gone");
+    assert_eq!(dropped, kept);
+    // After the history's length (the M cap, 8 frames), no light at all.
+    for _ in 0..8 {
+        run.frame();
+    }
+    let [d0, _, s0, _] = run.signals().unwrap();
+    assert!(d0.chunks(4).all(|t| t[0] == 0.0), "diffuse light left");
+    assert!(
+        s0.chunks(4).all(|t| t[..3].iter().all(|v| *v == 0.0)),
+        "specular light left"
+    );
+}
+
+#[test]
+fn a_moved_light_s_reservoirs_follow_it() {
+    let at = Vec3::new(1.2, 2.0, 0.8);
+    let moved = at + Vec3::new(-0.6, 0.2, 0.5);
+    let fill = |to: Vec3| {
+        move |world: &mut pulsar_scenedb::World| {
+            room(world);
+            light(world, rect_light(to, 20.0));
+        }
+    };
+    let Some(mut plain) = Run::new(false, fill(moved)) else {
+        return;
+    };
+    plain.ready();
+    let reference = estimate(&mut plain, PLAIN_FRAMES, 1);
+    drop(plain);
+    let mut entity = None;
+    let mut run = Run::new(true, |world| {
+        room(world);
+        entity = Some(light(world, rect_light(at, 20.0)));
+    })
+    .unwrap();
+    run.ready();
+    for _ in 0..BATCH {
+        run.frame();
+    }
+    run.scene.world.insert(
+        entity.unwrap(),
+        LightComponent::from(LightRow::from(rect_light(moved, 20.0))),
+    );
+    run.frame();
+    // The frame after the move: the reservoirs that name a light keep more
+    // than this frame's sample's worth (their history followed the light).
+    let words = run.reservoirs();
+    let (mut named, mut kept) = (0, 0);
+    for r in words.chunks(9) {
+        if r[0] != 0 {
+            named += 1;
+            kept += usize::from(f32::from((r[4] & 0xffff) as u16) / 16.0 > 1.0);
+        }
+    }
+    eprintln!("{kept} of {named} reservoirs kept history across the move");
+    assert!(named > 1000 && kept * 2 > named, "{kept} of {named}");
+    for _ in 0..BATCH {
+        run.frame();
+    }
+    let measured = estimate(&mut run, REUSED_FRAMES, BATCH);
+    check("moved light", &measured, &reference);
+}
+
+fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Vec<u32> {
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: buffer.size(),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, buffer.size());
+    queue.submit([encoder.finish()]);
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    bytemuck::cast_slice(&staging.slice(..).get_mapped_range().unwrap()).to_vec()
+}
+
+/// An `Rgba16Float` texture's texels as f32.
+fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<f32> {
+    let (width, height) = (texture.width(), texture.height());
+    let row = (width * 8).div_ceil(256) * 256;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(row * height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(height),
+            },
+        },
+        texture.size(),
+    );
+    queue.submit([encoder.finish()]);
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = staging.slice(..).get_mapped_range().unwrap().to_vec();
+    let mut out = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let line = &bytes[(y * row) as usize..];
+        for x in 0..width * 4 {
+            let at = (x * 2) as usize;
+            out.push(half(u16::from_le_bytes([line[at], line[at + 1]])));
+        }
+    }
+    out
+}
+
+fn half(bits: u16) -> f32 {
+    let exponent = i32::from((bits >> 10) & 0x1f);
+    let mantissa = f32::from(bits & 0x3ff);
+    let value = match exponent {
+        0 => mantissa * (-24.0f32).exp2(),
+        31 => f32::INFINITY,
+        e => (1.0 + mantissa / 1024.0) * ((e - 15) as f32).exp2(),
+    };
+    if bits & 0x8000 != 0 {
+        -value
+    } else {
+        value
+    }
+}

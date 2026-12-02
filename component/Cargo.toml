@@ -48,6 +48,7 @@ image = { workspace = true, features = ["png"] }
 helio-pass-deferred-light = { workspace = true }
 helio-pass-light-cull = { workspace = true }
 helio-pass-light-sampler = { workspace = true }
+helio-pass-light-direct = { workspace = true }
 helio-pass-shadow-matrix = { workspace = true }
 
 [lints]

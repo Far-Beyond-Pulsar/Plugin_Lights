@@ -34,6 +34,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         group: &helio_light_api::SHADOWS,
     });
+    // The project's `direct` settings group (the direct pass).
+    p.add(SettingsGroupRegistration {
+        origin: p.origin(),
+        group: &helio_light_api::DIRECT,
+    });
 
     // The lights' join: the light list, its directional light and the editor's
     // light icons, after the meshes' join (a light reads no mesh row, but the
@@ -87,6 +92,7 @@ mod tests {
             "helio.lights.shadow_views",
             "helio.lights.binning",
             "helio.lights.deferred",
+            "helio.lights.direct",
         ] {
             assert!(ids.contains(&id), "{id} missing from {ids:?}");
         }
