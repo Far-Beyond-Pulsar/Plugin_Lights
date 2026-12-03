@@ -16,12 +16,23 @@
 
 // `rows`: the light list's rows. `sampler`: this sampler's number.
 // `moved`: 1 on an origin move, `delta` its shift of frame positions.
+// `direct_budget`: top infinite lights handled directly (flagged with
+// `LIGHT_RECORD_DIRECT_INFINITE`).
 struct Params {
     rows: u32,
     sampler: u32,
     moved: u32,
-    _pad: u32,
+    direct_budget: u32,
     delta: vec4<f32>,
+}
+
+struct InfiniteCandidate {
+    row: u32,
+    power_bits: u32,
+    // bit 0: live infinite (`is_inf && power > 0`); bit 1: was budgeted;
+    // bit 2: already emitted to `changes`; bit 3: picked for `direct_budget`.
+    state: u32,
+    _pad: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -29,9 +40,9 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> records: array<LightRecord>;
 // How many changed, whether the set changed, then the changed rows.
 @group(0) @binding(3) var<storage, read_write> changes: array<atomic<u32>>;
-// How many lights a ray can meet (a shaped light or a sun with a disc): the
-// lights' tracer runs only while there is one.
+// `met[0]`: lights a ray can meet; `met[1]`: tracked infinite candidates.
 @group(0) @binding(4) var<storage, read_write> met: array<atomic<u32>, 4>;
+@group(0) @binding(5) var<storage, read_write> infinite_candidates: array<InfiniteCandidate>;
 // Declared for the shapes' snippet; this pass samples nothing.
 @group(1) @binding(0) var<uniform> sky_frame: SkyFrame;
 @group(1) @binding(1) var ies_textures: texture_2d_array<f32>;
@@ -88,7 +99,7 @@ fn same_place(a: vec3<f32>, b: vec3<f32>) -> bool {
 fn light_records(@builtin(global_invocation_id) id: vec3<u32>) {
     let row = id.x;
     if row >= params.rows { return; }
-    let fresh = record_of(lights[row], row);
+    var fresh = record_of(lights[row], row);
     if fresh.power > 0.0 && (light_record_flags(fresh.info) & LIGHT_RECORD_DELTA) == 0u {
         atomicAdd(&met[0], 1u);
     }
@@ -98,17 +109,77 @@ fn light_records(@builtin(global_invocation_id) id: vec3<u32>) {
         held.lo += params.delta.xyz;
         held.hi += params.delta.xyz;
     }
+    let is_inf = (light_record_flags(fresh.info) & LIGHT_RECORD_INFINITE) != 0u;
+    let was_budgeted = (light_record_flags(held.info) & LIGHT_RECORD_DIRECT_INFINITE) != 0u;
+    let held_info = held.info & ~LIGHT_RECORD_DIRECT_INFINITE;
     records[row] = fresh;
     let same = same_place(held.lo, fresh.lo) && same_place(held.hi, fresh.hi) && held.power == fresh.power
         && held.range == fresh.range && held.axis == fresh.axis && held.cones == fresh.cones
-        && held.light == fresh.light && held.info == fresh.info;
-    if same { return; }
-    let lived = held.power > 0.0;
-    let lives = fresh.power > 0.0;
-    let turned = (held.info ^ fresh.info) & LIGHT_RECORD_INFINITE;
-    if lived != lives || turned != 0u {
-        atomicStore(&changes[1], 1u);
+        && held.light == fresh.light && held_info == fresh.info;
+    var emitted = false;
+    if !same {
+        emitted = true;
+        let lived = held.power > 0.0;
+        let lives = fresh.power > 0.0;
+        let turned = (held.info ^ fresh.info) & LIGHT_RECORD_INFINITE;
+        if lived != lives || turned != 0u {
+            atomicStore(&changes[1], 1u);
+        }
+        let at = atomicAdd(&changes[0], 1u);
+        atomicStore(&changes[4u + at], row);
     }
-    let at = atomicAdd(&changes[0], 1u);
-    atomicStore(&changes[4u + at], row);
+    if is_inf || was_budgeted {
+        let idx = atomicAdd(&met[1], 1u);
+        if idx < arrayLength(&infinite_candidates) {
+            let live_inf = is_inf && fresh.power > 0.0;
+            let state = u32(live_inf) | (u32(was_budgeted) << 1u) | (u32(emitted) << 2u);
+            infinite_candidates[idx] = InfiniteCandidate(row, bitcast<u32>(fresh.power), state, 0u);
+        }
+    }
+}
+
+@compute @workgroup_size(1)
+fn light_records_budget() {
+    let count = min(atomicLoad(&met[1]), arrayLength(&infinite_candidates));
+    if count == 0u {
+        return;
+    }
+    let budget = params.direct_budget;
+    for (var k = 0u; k < budget; k++) {
+        var best_idx = 0xffffffffu;
+        var best_power = -1.0;
+        var best_row = 0xffffffffu;
+        for (var i = 0u; i < count; i++) {
+            let c = infinite_candidates[i];
+            let live_inf = (c.state & 1u) != 0u;
+            let picked = (c.state & 8u) != 0u;
+            if !live_inf || picked {
+                continue;
+            }
+            let p = bitcast<f32>(c.power_bits);
+            if p > best_power || (p == best_power && c.row < best_row) {
+                best_power = p;
+                best_idx = i;
+                best_row = c.row;
+            }
+        }
+        if best_idx == 0xffffffffu {
+            break;
+        }
+        infinite_candidates[best_idx].state |= 8u;
+    }
+    for (var i = 0u; i < count; i++) {
+        let c = infinite_candidates[i];
+        let live_inf = (c.state & 1u) != 0u;
+        let was_budgeted = (c.state & 2u) != 0u;
+        let already_changed = (c.state & 4u) != 0u;
+        let now_budgeted = live_inf && (c.state & 8u) != 0u;
+        if now_budgeted {
+            records[c.row].info |= LIGHT_RECORD_DIRECT_INFINITE;
+        }
+        if !already_changed && now_budgeted != was_budgeted {
+            let at = atomicAdd(&changes[0], 1u);
+            atomicStore(&changes[4u + at], c.row);
+        }
+    }
 }

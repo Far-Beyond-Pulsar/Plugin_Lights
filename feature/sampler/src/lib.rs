@@ -54,7 +54,7 @@ use helio_frame_api::rays::light_samples::{
     SamplerBinding, SamplerEvaluation, SamplerId, CHANGES_HEADER_WORDS,
 };
 use helio_frame_api::rays::stream::{self, RegisterRayTracer};
-use helio_light_api::{IesProfiles, LIGHT_LIST, SCENE_LIGHTS};
+use helio_light_api::{DirectSettings, IesProfiles, LIGHT_LIST, SCENE_LIGHTS};
 use pulsar_scenedb::gpu::BufferKey;
 
 /// The snippets the sampler's shaders are built with.
@@ -77,7 +77,7 @@ struct RecordsParams {
     rows: u32,
     sampler: u32,
     moved: u32,
-    _pad: u32,
+    direct_budget: u32,
     delta: [f32; 4],
 }
 
@@ -245,7 +245,23 @@ pub fn sampler() -> LightSampler {
         records: Arc::new(
             |build: &mut NodeBuild<'_, '_>, records: &LightRecords, id: SamplerId| {
                 let met = tracer::hittable(build.env);
-                let pass = LightRecordsPass::new(build.env.device, records.clone(), id, met);
+                let direct = build
+                    .env
+                    .setting::<DirectSettings>()
+                    .copied()
+                    .unwrap_or_default();
+                let direct_budget = if direct.enabled {
+                    direct.infinite_budget
+                } else {
+                    0
+                };
+                let pass = LightRecordsPass::new(
+                    build.env.device,
+                    records.clone(),
+                    id,
+                    met,
+                    direct_budget,
+                );
                 build.graph.add_pass(Box::new(pass));
                 Ok(())
             },
@@ -365,26 +381,33 @@ fn pipeline<'a>(
     )
 }
 
+/// Maximum infinite-light candidates tracked for `LIGHT_RECORD_DIRECT_INFINITE`
+/// budget flagging per light-list upload.
+const MAX_INFINITE_CANDIDATES: u64 = 1024;
+
 /// The lights' records (module docs), once a graph, before the frame's
 /// light tree. Its buffers persist over graph rebuilds and grow with the
 /// light list.
 pub struct LightRecordsPass {
     published: LightRecords,
     sampler: SamplerId,
+    direct_budget: u32,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
+    budget_pipeline: helio_core::shader::DeferredCompute,
     params: wgpu::Buffer,
     records: wgpu::Buffer,
     changes: wgpu::Buffer,
+    infinite_candidates: wgpu::Buffer,
     /// Rows the buffers hold.
     capacity: u32,
     /// Bumped whenever the buffers are made anew.
     generation: u64,
     /// The light list's rows this frame (none: no list).
     rows: u32,
-    /// What the records were last written from (the list's epoch, contents
-    /// and rows), and the frame's origin then.
-    written: Option<(u64, u64, u32)>,
+    /// What the records were last written from (the list's epoch, contents,
+    /// rows and direct budget), and the frame's origin then.
+    written: Option<(u64, u64, u32, u32)>,
     origin: Option<glam::DVec3>,
     /// Whether this frame writes.
     write: bool,
@@ -405,6 +428,7 @@ impl LightRecordsPass {
         published: LightRecords,
         sampler: SamplerId,
         hittable: tracer::Hittable,
+        direct_budget: u32,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Light records"),
@@ -414,14 +438,23 @@ impl LightRecordsPass {
                 storage(2, false),
                 storage(3, false),
                 storage(4, false),
+                storage(5, false),
             ],
         });
-        let pipeline = pipeline(
+        let shader_src = helio_core::include_wgsl!("../shaders/sampler_records.wgsl");
+        let records_pipeline = pipeline(
             device,
             "Light records",
-            helio_core::include_wgsl!("../shaders/sampler_records.wgsl"),
+            shader_src,
             &[Some(&layout)],
             "light_records",
+        );
+        let budget_pipeline = pipeline(
+            device,
+            "Light records budget",
+            shader_src,
+            &[Some(&layout)],
+            "light_records_budget",
         );
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
@@ -429,8 +462,10 @@ impl LightRecordsPass {
         Self {
             published,
             sampler,
+            direct_budget,
             layout,
-            pipeline,
+            pipeline: records_pipeline,
+            budget_pipeline,
             params: buffer(
                 device,
                 "Light records params",
@@ -443,6 +478,12 @@ impl LightRecordsPass {
                 "Light record changes",
                 u64::from(CHANGES_HEADER_WORDS + 1) * 4,
                 usage,
+            ),
+            infinite_candidates: buffer(
+                device,
+                "Light infinite candidates",
+                MAX_INFINITE_CANDIDATES * 16,
+                wgpu::BufferUsages::STORAGE,
             ),
             capacity: 0,
             generation: 0,
@@ -544,7 +585,7 @@ impl RenderPass for LightRecordsPass {
         let origin = ctx.world_origin;
         let moved = self.origin.is_some_and(|o| o != origin);
         let delta = self.origin.map_or(glam::DVec3::ZERO, |o| o - origin);
-        let from = list.map(|l| (l.epoch, l.content_generation, self.rows));
+        let from = list.map(|l| (l.epoch, l.content_generation, self.rows, self.direct_budget));
         self.write = from.is_some() && (self.written != from || moved);
         if self.write {
             self.written = from;
@@ -553,7 +594,7 @@ impl RenderPass for LightRecordsPass {
                 rows: self.rows,
                 sampler: self.sampler.0,
                 moved: u32::from(moved),
-                _pad: 0,
+                direct_budget: self.direct_budget,
                 delta: [delta.x as f32, delta.y as f32, delta.z as f32, 0.0],
             };
             helio_core::upload::write_buffer(
@@ -596,20 +637,31 @@ impl RenderPass for LightRecordsPass {
                     entry(2, &self.records),
                     entry(3, &self.changes),
                     entry(4, &self.met),
+                    entry(5, &self.infinite_candidates),
                 ],
             },
         );
         let mut cmds = ctx.graphics_cmds();
         cmds.clear_buffer(&self.changes, 0, Some(u64::from(CHANGES_HEADER_WORDS) * 4));
         cmds.clear_buffer(&self.met, 0, None);
-        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Light records"),
-            timestamp_writes: None,
-        });
-        pass.set_bind_group(0, Some(&group), &[]);
-        pass.set_pipeline(&self.pipeline);
-        pass.dispatch_workgroups(self.rows.div_ceil(64), 1, 1);
-        drop(pass);
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Light records"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, Some(&group), &[]);
+            pass.set_pipeline(&self.pipeline);
+            pass.dispatch_workgroups(self.rows.div_ceil(64), 1, 1);
+        }
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Light records budget"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, Some(&group), &[]);
+            pass.set_pipeline(&self.budget_pipeline);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
         // The count back without waiting (one read-back at a time: a later
         // write's count is taken when the slot is free again).
         if self.pending.is_none() {

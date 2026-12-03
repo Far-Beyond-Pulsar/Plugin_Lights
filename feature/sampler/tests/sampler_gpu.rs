@@ -38,9 +38,10 @@ use helio_core::{
 use helio_feature_api::{BuildEnv, FrameDesc, NodeBuild};
 use helio_frame_api::rays::light_samples::{
     self, LightBatch, LightBatchBuffers, LightQuery, LightSample, QUERY_ANY_SIDE, QUERY_AT,
+    QUERY_NO_DIRECT_INFINITE,
 };
 use helio_frame_api::rays::stream::{self, pack_unit, unpack_unit, StreamHeader};
-use helio_light_api::GpuLight;
+use helio_light_api::{DirectSettings, GpuLight};
 
 struct Gpu {
     device: Arc<wgpu::Device>,
@@ -333,6 +334,16 @@ fn answer(
     rows: &[LightQuery],
     eye: Vec3,
 ) -> (Vec<LightSample>, wgpu::Buffer) {
+    answer_with_direct(gpu, lights, rows, eye, None)
+}
+
+fn answer_with_direct(
+    gpu: &'static Gpu,
+    lights: &[GpuLight],
+    rows: &[LightQuery],
+    eye: Vec3,
+    direct: Option<DirectSettings>,
+) -> (Vec<LightSample>, wgpu::Buffer) {
     let rows = rows.to_vec();
     let batch = LightBatch::new("test_lights", rows.len() as u32);
     let buffers = LightBatchBuffers::new(&gpu.device, &batch);
@@ -365,6 +376,9 @@ fn answer(
     );
     light_samples::offer(&mut env, helio_pass_light_sampler::sampler());
     light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
+    if let Some(direct) = direct {
+        env.insert_setting(direct);
+    }
     let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
     graph.add_pass(Box::new(Queries {
         batch,
@@ -1042,4 +1056,66 @@ fn a_batch_past_the_widest_dispatch_is_answered_whole() {
         missing.len(),
         &missing[..missing.len().min(8)]
     );
+}
+
+/// When `DirectSettings` budgets `B = 1` infinite light, the brightest
+/// infinite light (`row 1`) receives `LIGHT_RECORD_DIRECT_INFINITE` while the
+/// dimmer infinite light (`row 0`) and local light (`row 2`) do not. Queries
+/// carrying `QUERY_NO_DIRECT_INFINITE` skip only `row 1`, whereas normal
+/// queries still draw from all three.
+#[test]
+fn query_no_direct_infinite_skips_budgeted_infinite_lights_only() {
+    let Some(gpu) = gpu() else { return };
+    let lights = vec![
+        sun(Vec3::new(0.2, -1.0, 0.0).normalize(), 4.0), // row 0: dimmer sun
+        sun(Vec3::new(-0.2, -1.0, 0.0).normalize(), 12.0), // row 1: brightest sun -> budgeted
+        point_light(Vec3::new(0.0, 2.0, 0.0), Vec3::ONE, 20.0, 10.0), // row 2: local
+    ];
+    let direct = DirectSettings {
+        enabled: true,
+        infinite_budget: 1,
+        ..Default::default()
+    };
+    let n_queries = 512u32;
+    let make_queries = |extra_space: u32| -> Vec<LightQuery> {
+        (0..n_queries)
+            .map(|i| LightQuery {
+                position: [0.0, 0.0, 0.0],
+                width: 0.0,
+                normal: pack_unit([0.0, 1.0, 0.0]),
+                random: hash(i ^ 0x1357_2468),
+                pick: hash(i ^ 0x2468_1357),
+                space: extra_space,
+            })
+            .collect()
+    };
+    let (filtered, _) = answer_with_direct(
+        gpu,
+        &lights,
+        &make_queries(QUERY_NO_DIRECT_INFINITE),
+        Vec3::ZERO,
+        Some(direct),
+    );
+    let mut seen_filtered = [0usize; 3];
+    for s in &filtered {
+        assert!(s.found());
+        seen_filtered[(s.light & 0x0fff_ffff) as usize] += 1;
+    }
+    assert_eq!(seen_filtered[1], 0, "budgeted sun row 1 was not skipped");
+    assert!(seen_filtered[0] > 0, "unbudgeted sun row 0 should remain");
+    assert!(seen_filtered[2] > 0, "local light row 2 should remain");
+
+    let (unfiltered, _) =
+        answer_with_direct(gpu, &lights, &make_queries(0), Vec3::ZERO, Some(direct));
+    let mut seen_unfiltered = [0usize; 3];
+    for s in &unfiltered {
+        assert!(s.found());
+        seen_unfiltered[(s.light & 0x0fff_ffff) as usize] += 1;
+    }
+    assert!(
+        seen_unfiltered[1] > 0,
+        "normal queries must still sample row 1"
+    );
+    assert!(seen_unfiltered[0] > 0);
+    assert!(seen_unfiltered[2] > 0);
 }

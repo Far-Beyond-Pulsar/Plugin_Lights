@@ -38,6 +38,8 @@
 //! members while any sampler holds a light in the scene
 //! (`light_samples::content`).
 
+pub mod infinite;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -125,6 +127,7 @@ pub struct DirectConfig {
     pub reuse: bool,
     pub neighbours: u32,
     pub history: u32,
+    pub infinite_budget: u32,
 }
 
 impl DirectConfig {
@@ -135,6 +138,9 @@ impl DirectConfig {
             reuse: settings.reuse,
             neighbours: settings.neighbours.min(MAX_NEIGHBOURS),
             history: settings.history.max(1),
+            infinite_budget: settings
+                .infinite_budget
+                .min(helio_light_api::MAX_DIRECTIONAL_LIGHTS as u32),
         }
     }
 
@@ -494,7 +500,12 @@ impl State {
                 2.0 / (p[5].abs().max(1e-12) * size[1] as f32),
             ],
             eye: [eye.x, eye.y, eye.z, 0.0],
-            previous_eye: [previous_eye.x, previous_eye.y, previous_eye.z, 0.0],
+            previous_eye: [
+                previous_eye.x,
+                previous_eye.y,
+                previous_eye.z,
+                f32::from(config.infinite_budget > 0),
+            ],
         };
         helio_core::upload::write_buffer(ctx.queue, &self.frame, 0, bytemuck::bytes_of(&self.gpu));
     }
@@ -872,6 +883,7 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
         build.graph.add_pass(combine);
         light_samples::sample(build, &exact)?;
         build.graph.add_pass(shade);
+        infinite::build(build, &config)?;
         Ok::<(), String>(())
     })();
     build.graph.set_member_gate(outer);

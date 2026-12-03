@@ -37,11 +37,26 @@ pub const MAX_DIRECTIONAL_LIGHTS: usize = 32;
 pub struct DirectionalLight {
     /// Unit direction toward the light (xyz), and 1.
     pub toward: [f32; 4],
-    /// Linear RGB colour times intensity (xyz).
+    /// Linear RGB colour times intensity (xyz), and the light's 1-based
+    /// scene light-list row (`bitcast<u32>(radiance[3])`: `row + 1`, `0` = none).
     pub radiance: [f32; 4],
     /// Its emitter disk (the light's flare words): angular radius, brightness,
     /// texture kind, enabled.
     pub disk: [f32; 4],
+}
+
+impl DirectionalLight {
+    /// Zero-based light-list row of this directional light (`None` when
+    /// unset or synthetic).
+    pub fn light_row(&self) -> Option<u32> {
+        let bits = self.radiance[3].to_bits();
+        (bits != 0).then_some(bits - 1)
+    }
+
+    /// Stores the zero-based light-list row (`None` clears it to `0`).
+    pub fn set_light_row(&mut self, row: Option<u32>) {
+        self.radiance[3] = f32::from_bits(row.map_or(0, |r| r + 1));
+    }
 }
 
 /// [`DIRECTIONAL_LIGHTS`]'s row (WGSL `DirectionalLights`, light list

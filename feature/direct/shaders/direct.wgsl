@@ -56,7 +56,8 @@ struct DirectFrame {
     // The view's forward axis; a pixel's width a metre of view depth.
     forward: vec4<f32>,
     eye: vec4<f32>,
-    // The previous frame's eye in this frame's space.
+    // The previous frame's eye in this frame's space; w > 0.5 when infinite
+    // lights are handled separately (`LIGHT_QUERY_NO_DIRECT_INFINITE`).
     previous_eye: vec4<f32>,
 }
 
@@ -361,7 +362,10 @@ fn direct_candidates(@builtin(global_invocation_id) id: vec3<u32>) {
     var kept = none;
     for (var k = 0u; k < c; k++) {
         let u = vec2<f32>(choice(i, 3u * k + 1u), choice(i, 3u * k + 2u));
-        let q = light_query_point(here.x, here.width, here.n, behind, u, choice_bits(i, 3u * k), direct.info.w);
+        var q = light_query_point(here.x, here.width, here.n, behind, u, choice_bits(i, 3u * k), direct.info.w);
+        if direct.previous_eye.w > 0.5 {
+            q.space |= LIGHT_QUERY_NO_DIRECT_INFINITE;
+        }
         let ch = light_tree_choose(q);
         if ch.light == 0u || !(ch.probability > 0.0) { continue; }
         let d = light_evaluate_draw(q, ch.light);

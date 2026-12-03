@@ -35,6 +35,7 @@ use helio_light_host::LightComponent;
 use helio_mats::host_rows::MaterialComponent;
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_mesh_host::{MeshComponent, StaticObjectComponent};
+use helio_pass_light_direct::infinite::DirectInfinitePass;
 use helio_pass_light_direct::DirectPass;
 
 const SIZE: u32 = 64;
@@ -344,6 +345,20 @@ impl Run {
         }
     }
 
+    fn infinite(&self) -> Option<&DirectInfinitePass> {
+        self.renderer.find_pass::<DirectInfinitePass>()
+    }
+
+    fn directional_visibility(&self) -> Option<(Vec<u32>, Vec<Vec<f32>>)> {
+        let inf = self.infinite()?;
+        let tex = inf.visibility_texture()?;
+        let ids = read(&self.device, &self.queue, &inf.visibility_lights());
+        let layers: Vec<Vec<f32>> = (0..tex.depth_or_array_layers())
+            .map(|layer| read_texture_layer(&self.device, &self.queue, &tex, layer))
+            .collect();
+        Some((ids, layers))
+    }
+
     /// The tiles' mean diffuse and specular luminance (YCoCg's Y, and the
     /// same weights of the specular rgb) this frame.
     fn tiles(&mut self) -> Vec<[f64; 2]> {
@@ -500,6 +515,80 @@ fn a_light_switched_off_leaves_no_light() {
     );
 }
 
+fn directional_sun(dir: Vec3, intensity: f32, angular_radius: f32) -> GpuLight {
+    let d = dir.normalize();
+    GpuLight {
+        direction_outer: [d.x, d.y, d.z, 0.0],
+        color_intensity: [1.0, 0.95, 0.9, intensity],
+        shadow_index: u32::MAX,
+        light_type: 0,
+        shape: [0.0, angular_radius, 0.0, 0.0],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn infinite_lights_order_brightest_first_and_write_disc_visibility_array() {
+    let dim_dir = Vec3::new(0.4, -1.0, 0.1).normalize();
+    let bright_dir = Vec3::new(-0.35, -1.0, 0.15).normalize();
+    let mut ids_ref = [0u32; 2];
+    let Some(mut run) = Run::new(true, |world| {
+        room(world);
+        // `light(...)` writes into SceneDB's `Light` column at `entity.index()`.
+        // Row A (dimmer) vs Row B (brighter) -> layer 0 must be brighter.
+        ids_ref[0] = light(world, directional_sun(dim_dir, 5.0, 0.02)).index();
+        ids_ref[1] = light(world, directional_sun(bright_dir, 25.0, 0.01)).index();
+    }) else {
+        return;
+    };
+    let start = Instant::now();
+    let (ids, layers) = loop {
+        assert!(
+            start.elapsed() < GUARD,
+            "the direct infinite pass never wrote directional visibility"
+        );
+        run.frame();
+        if let Some((ids, layers)) = run.directional_visibility() {
+            if ids[0] == 2 && layers.len() == 2 {
+                break (ids, layers);
+            }
+        }
+    };
+    assert_eq!(ids[0], 2);
+    // Brightest sun (`ids_ref[1]`) is layer 0, dimmer sun (`ids_ref[0]`) is layer 1.
+    assert_eq!(ids[4] & 0x0fff_ffff, ids_ref[1]);
+    assert_eq!(ids[5] & 0x0fff_ffff, ids_ref[0]);
+    // Verify layer 0 carries bright_dir's `toward` (`-bright_dir`), occluded + unoccluded pixels.
+    let expected0 = -bright_dir;
+    let lit0 = layers[0].chunks(4).filter(|t| t[0] > 0.9).count();
+    let shadowed0 = layers[0].chunks(4).filter(|t| t[0] < 0.2).count();
+    assert!(
+        lit0 > 100 && shadowed0 > 10,
+        "layer 0 lit={lit0} shadowed={shadowed0}"
+    );
+    let dir0 = layers[0]
+        .chunks(4)
+        .find(|t| t[0] > 0.9)
+        .expect("lit texel in layer 0");
+    assert!(
+        (Vec3::new(dir0[1], dir0[2], dir0[3]) - expected0).length() < 0.02,
+        "layer 0 dir mismatch: got {:?}, expected {:?}",
+        &dir0[1..4],
+        expected0
+    );
+    let expected1 = -dim_dir;
+    let dir1 = layers[1]
+        .chunks(4)
+        .find(|t| t[0] > 0.9)
+        .expect("lit texel in layer 1");
+    assert!(
+        (Vec3::new(dir1[1], dir1[2], dir1[3]) - expected1).length() < 0.02,
+        "layer 1 dir mismatch: got {:?}, expected {:?}",
+        &dir1[1..4],
+        expected1
+    );
+}
+
 #[test]
 fn a_moved_light_s_reservoirs_follow_it() {
     let at = Vec3::new(1.2, 2.0, 0.8);
@@ -567,8 +656,18 @@ fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Ve
     bytemuck::cast_slice(&staging.slice(..).get_mapped_range().unwrap()).to_vec()
 }
 
-/// An `Rgba16Float` texture's texels as f32.
+/// An `Rgba16Float` texture's texels (layer `0`) as f32.
 fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<f32> {
+    read_texture_layer(device, queue, texture, 0)
+}
+
+/// An `Rgba16Float` texture layer's texels as f32.
+fn read_texture_layer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    layer: u32,
+) -> Vec<f32> {
     let (width, height) = (texture.width(), texture.height());
     let row = (width * 8).div_ceil(256) * 256;
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -578,8 +677,10 @@ fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Text
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
+    let mut copy = texture.as_image_copy();
+    copy.origin.z = layer;
     encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
+        copy,
         wgpu::TexelCopyBufferInfo {
             buffer: &staging,
             layout: wgpu::TexelCopyBufferLayout {
@@ -588,7 +689,11 @@ fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Text
                 rows_per_image: Some(height),
             },
         },
-        texture.size(),
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
     );
     queue.submit([encoder.finish()]);
     staging

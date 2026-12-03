@@ -14,7 +14,7 @@ fn cs_directional_lights() {
         if light_is_sun(light) {
             directional.lights[count] = DirectionalLight(
                 vec4<f32>(-normalize(light.direction_outer.xyz), 1.0),
-                vec4<f32>(light.color_intensity.rgb * light.color_intensity.w, 0.0),
+                vec4<f32>(light.color_intensity.rgb * light.color_intensity.w, bitcast<f32>(i + 1u)),
                 // The disc's angular radius is the light's shape.
                 vec4<f32>(
                     light.shape.y,

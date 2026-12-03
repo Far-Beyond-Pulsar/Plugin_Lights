@@ -109,6 +109,9 @@ struct ShadowCasterCounts {
 // limit.
 @group(0) @binding(11) var<uniform> view_remaps: HelioViewRemaps;
 @group(0) @binding(12) var<uniform> remap_spaces: HelioViewRemapSpaces;
+// Active directional light IDs parallel to `directional_visibility` layers:
+// word 0.x = count, words 1..8 = packed light IDs (4 per vec4).
+@group(0) @binding(13) var<uniform> directional_visibility_lights: array<vec4<u32>, 9>;
 
 fn complexity_color(value: f32) -> vec3<f32> {
     let t = clamp(value, 0.0, 1.0);
@@ -171,6 +174,7 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 // visibility and yzw the sun's direction it holds for; zero where none is
 // published.
 @group(1) @binding(10) var sun_visibility: texture_2d<f32>;
+@group(1) @binding(11) var directional_visibility: texture_2d_array<f32>;
 
 // Group 2 – lights, shadows, environment (same as forward geometry pass)
 @group(2) @binding(0) var <storage, read> lights:          array<GpuLight>;
@@ -1141,10 +1145,38 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             if !remapped && light.light_type != 0u && i < 32u {
                 if tile_lights.source == LIGHT_LIST_BINNED { sf *= terrain_light_visibility(local_words, i); }
             }
-            if !remapped && light.light_type == 0u && i < MAX_LIGHTS_PER_TILE && dot(sun_seen.yzw, sun_seen.yzw) > 0.5 {
-                let light_direction = -normalize(light.direction_outer.xyz);
-                if dot(normalize(sun_seen.yzw), light_direction) > 0.99999 {
+            if !remapped && light.light_type == 0u && i < MAX_LIGHTS_PER_TILE {
+                let sky_sun_row_id = sky_frame.directional_light_count.y;
+                if sky_sun_row_id != 0u
+                    && sky_sun_row_id - 1u == light_idx
+                    && dot(sun_seen.yzw, sun_seen.yzw) > 0.5
+                {
                     sf *= clamp(sun_seen.x, 0.0, 1.0);
+                } else {
+                    let vis_count = min(
+                        directional_visibility_lights[0].x,
+                        min(textureNumLayers(directional_visibility), 32u),
+                    );
+                    for (var layer = 0u; layer < vis_count; layer++) {
+                        let v = directional_visibility_lights[1u + (layer >> 2u)];
+                        let c = layer & 3u;
+                        let light_id = select(
+                            select(v.z, v.w, c == 3u),
+                            select(v.x, v.y, c == 1u),
+                            c < 2u,
+                        );
+                        if light_id != 0u && (light_id & 0x0fffffffu) == light_idx {
+                            let vis_size = vec2<i32>(textureDimensions(directional_visibility));
+                            let dvis = textureLoad(
+                                directional_visibility,
+                                min(pix, vis_size - 1),
+                                i32(layer),
+                                0,
+                            );
+                            sf *= clamp(dvis.x, 0.0, 1.0);
+                            break;
+                        }
+                    }
                 }
             }
             // The light as it reaches the point (`light_incidence`, the

@@ -138,11 +138,16 @@ const MAX_DIRECTIONAL_LIGHTS: u32 = 32u;
 struct DirectionalLight {
     // Toward it, w 1.
     toward:   vec4<f32>,
-    // Colour times intensity (rgb).
+    // Colour times intensity (rgb); w: bitcast<u32> of the light-list row + 1 (0 = none).
     radiance: vec4<f32>,
     // Its emitter disk (the flare words): angular radius, brightness,
     // texture kind, enabled.
     disk:     vec4<f32>,
+}
+
+// One-based light-list row (`row + 1`, `0` = none) carried in `DirectionalLight::radiance.w`.
+fn directional_light_row_id(light: DirectionalLight) -> u32 {
+    return bitcast<u32>(light.radiance.w);
 }
 struct DirectionalLights {
     lights: array<DirectionalLight, 32>,

@@ -217,3 +217,49 @@ type = "log"
 id = "deferred_light_ms"
 prefix = "[timings] DeferredLight "
 report_only = true
+
+[[case]]
+name = "sun_penumbra_path_traced"
+guards = """
+Reference path-traced ground truth for `sun_penumbra`: one directional disc
+sun over a flat matte ground with a near-contact pillar and an elevated far
+blocker (no GI or sky light). Do not bless before Piece 5 merges
+`render/r6-direct-light` into `render/r6-s6`."""
+exe = "sun_penumbra"
+package = "lights-examples"
+reference_only = true
+runs = 1
+timeout_s = 900
+env = { HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "1200" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f.png"
+
+[[case]]
+name = "sun_penumbra"
+guards = """
+Directional disc sun penumbra width (`SignalKind::Visibility`): side-by-side
+crisp contact shadow under the near pillar vs wide soft penumbra under the
+elevated far blocker (`2 * d * tan(alpha)`), composited against
+`sun_penumbra_path_traced`."""
+exe = "sun_penumbra"
+package = "lights-examples"
+timeout_s = 300
+env = { HELIO_DIRECT_ENABLED = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "path_traced"
+id = "lit_pt"
+frames = "f_*.png"
+reference = "sun_penumbra_path_traced"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"

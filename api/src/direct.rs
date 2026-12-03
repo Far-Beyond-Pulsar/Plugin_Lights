@@ -23,6 +23,9 @@ pub struct DirectSettings {
     pub history: u32,
     /// Internal pixels one traced sample stands for (1, 4 or 16).
     pub block: u32,
+    /// Maximum infinite (directional) lights given dedicated visibility
+    /// channels and skipped from ReSTIR candidate traversal (0 to 32).
+    pub infinite_budget: u32,
 }
 
 impl Default for DirectSettings {
@@ -90,6 +93,14 @@ pub static DIRECT: Group = Group {
             "1",
             "Internal pixels one traced light sample stands for",
         ),
+        integer(
+            "infinite_budget",
+            "Infinite Light Budget",
+            "Direct Light",
+            (0, crate::MAX_DIRECTIONAL_LIGHTS as i64),
+            4,
+            "Brightest directional lights given dedicated disc visibility channels instead of ReSTIR candidates",
+        ),
     ],
 };
 
@@ -105,6 +116,7 @@ impl DirectSettings {
             neighbours: int("neighbours").min(4),
             history: int("history").clamp(1, 64),
             block: settings.text("block").parse().unwrap_or(1),
+            infinite_budget: int("infinite_budget").min(crate::MAX_DIRECTIONAL_LIGHTS as u32),
         }
     }
 }
@@ -157,6 +169,11 @@ impl DirectSettings {
             } else {
                 self.block
             },
+            infinite_budget: if has("infinite_budget") {
+                picked.infinite_budget
+            } else {
+                self.infinite_budget
+            },
         }
     }
 }
@@ -170,8 +187,13 @@ mod tests {
         let defaults = DirectSettings::default();
         assert!(!defaults.enabled && defaults.reuse);
         assert_eq!(
-            (defaults.candidates, defaults.neighbours, defaults.history),
-            (8, 2, 8)
+            (
+                defaults.candidates,
+                defaults.neighbours,
+                defaults.history,
+                defaults.infinite_budget,
+            ),
+            (8, 2, 8, 4)
         );
         for (key, values) in [
             ("candidates", ["4", "8", "16"]),
