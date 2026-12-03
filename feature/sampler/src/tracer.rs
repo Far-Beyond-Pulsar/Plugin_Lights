@@ -27,8 +27,8 @@
 //! costs over the lights' boxes) and meets the shaped lights among them; one
 //! dispatch a stream, one for its surfaces, one a density batch.
 
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
@@ -36,7 +36,7 @@ use helio_feature_api::NodeBuild;
 use helio_frame_api::lighting::sky::{SKY_FRAME, SKY_FRAME_BYTES};
 use helio_frame_api::lighting::sun_transmittance::{self, SunTransmittance};
 use helio_frame_api::rays::light_samples::{
-    self, LightPdfBatch, SamplerId, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES, LIGHT_TREE_NODES,
+    self, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES, LIGHT_TREE_NODES, LightPdfBatch, SamplerId,
 };
 use helio_frame_api::rays::stream::{self, RayClass, Stream, Tracer, TracerId};
 use helio_light_api::{IesProfiles, LIGHT_LIST};

@@ -38,8 +38,8 @@
 
 pub mod tracer;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::gpu_cache::{PooledBuffer, ReadbackPool};
@@ -48,8 +48,8 @@ use helio_feature_api::{Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::lighting::sky::{SKY_FRAME, SKY_FRAME_BYTES, SKY_SNIPPET};
 use helio_frame_api::lighting::sun_transmittance::{self, SunTransmittance};
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightRecord, LightRecords, LightSampler, RecordsFrame, RegisterLightSampler,
-    SamplerId, CHANGES_HEADER_WORDS,
+    self, CHANGES_HEADER_WORDS, LightRecord, LightRecords, LightSampler, RecordsFrame,
+    RegisterLightSampler, SamplerBinding, SamplerEvaluation, SamplerId,
 };
 use helio_frame_api::rays::stream::{self, RegisterRayTracer};
 use helio_light_api::{IesProfiles, LIGHT_LIST, SCENE_LIGHTS};
@@ -79,12 +79,138 @@ struct RecordsParams {
     delta: [f32; 4],
 }
 
-/// `Params` (`sampler_evaluate.wgsl`).
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct EvaluateParams {
-    eye: [f32; 4],
-    info: [u32; 4],
+const EVAL_SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
+    helio_light_api::LIGHT_LIST_SNIPPET,
+    helio_light_api::LIGHT_INCIDENCE_SNIPPET,
+    helio_light_api::LIGHT_SHAPES_SNIPPET,
+    SKY_SNIPPET,
+    sun_transmittance::SNIPPET,
+];
+
+const EVAL_BINDINGS: [SamplerBinding; 6] = [
+    SamplerBinding {
+        name: "lights",
+        wgsl: "var<storage, read> lights: array<GpuLight>",
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+    },
+    SamplerBinding {
+        name: "sky_frame",
+        wgsl: "var<uniform> sky_frame: SkyFrame",
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+    },
+    SamplerBinding {
+        name: "ies_textures",
+        wgsl: "var ies_textures: texture_2d_array<f32>",
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+    },
+    SamplerBinding {
+        name: "ies_sampler",
+        wgsl: "var ies_sampler: sampler",
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+    },
+    SamplerBinding {
+        name: "sun_transmittance_map",
+        wgsl: "var sun_transmittance_map: texture_2d<f32>",
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+    },
+    SamplerBinding {
+        name: "sun_transmittance_frame",
+        wgsl: "var<uniform> sun_transmittance_frame: SunTransmittanceFrame",
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+    },
+];
+
+struct LightsBinder {
+    sun: Option<SunTransmittance>,
+    no_sun: (wgpu::TextureView, wgpu::Buffer),
+    no_sky: wgpu::Buffer,
+    no_lights: wgpu::Buffer,
+    ies: wgpu::TextureView,
+    ies_sampler: wgpu::Sampler,
+    optional_reads: &'static [&'static str],
+}
+
+impl light_samples::SamplerBinder for LightsBinder {
+    fn optional_reads(&self) -> &[&'static str] {
+        self.optional_reads
+    }
+
+    fn scene_buffers(&self) -> &[&'static str] {
+        const BUFFERS: &[&str] = &[LIGHT_LIST];
+        BUFFERS
+    }
+
+    fn bind<'a>(
+        &'a mut self,
+        ctx: &'a PassContext<'_>,
+        first_binding: u32,
+    ) -> Vec<wgpu::BindGroupEntry<'a>> {
+        let lights = ctx
+            .scene_buffers
+            .get(BufferKey::of(LIGHT_LIST))
+            .map(|handle| handle.buffer.as_entire_buffer_binding())
+            .unwrap_or_else(|| self.no_lights.as_entire_buffer_binding());
+        let sky = ctx
+            .registry
+            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(SKY_FRAME))
+            .unwrap_or(&self.no_sky)
+            .as_entire_buffer_binding();
+        let (sun_map, sun_frame) = self
+            .sun
+            .and_then(|sun| {
+                ctx.registry
+                    .texture_binding(sun.map)
+                    .zip(ctx.registry.buffer_binding(sun.frame))
+            })
+            .map(|(m, f)| (m, f.as_entire_buffer_binding()))
+            .unwrap_or((&self.no_sun.0, self.no_sun.1.as_entire_buffer_binding()));
+        vec![
+            wgpu::BindGroupEntry {
+                binding: first_binding,
+                resource: wgpu::BindingResource::Buffer(lights),
+            },
+            wgpu::BindGroupEntry {
+                binding: first_binding + 1,
+                resource: wgpu::BindingResource::Buffer(sky),
+            },
+            wgpu::BindGroupEntry {
+                binding: first_binding + 2,
+                resource: wgpu::BindingResource::TextureView(&self.ies),
+            },
+            wgpu::BindGroupEntry {
+                binding: first_binding + 3,
+                resource: wgpu::BindingResource::Sampler(&self.ies_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: first_binding + 4,
+                resource: wgpu::BindingResource::TextureView(sun_map),
+            },
+            wgpu::BindGroupEntry {
+                binding: first_binding + 5,
+                resource: wgpu::BindingResource::Buffer(sun_frame),
+            },
+        ]
+    }
 }
 
 /// The lights' sampler's name (`light_samples::id_of`).
@@ -122,28 +248,46 @@ pub fn sampler() -> LightSampler {
                 Ok(())
             },
         ),
-        evaluate: Arc::new(build_evaluate),
+        evaluation: SamplerEvaluation {
+            prefix: "lights",
+            source: include_str!("../shaders/sampler_eval_snippet.wgsl"),
+            snippets: &EVAL_SNIPPETS,
+            bindings: &EVAL_BINDINGS,
+            make_binder: Arc::new(|env, _| {
+                let sun = sun_transmittance::current(env);
+                let ies = env
+                    .setting::<IesProfiles>()
+                    .map(|profiles| profiles.0.clone())
+                    .unwrap_or_else(|| helio_light_api::ies_stand_in(env.device, env.queue));
+                let mut optional = vec![SKY_FRAME];
+                if let Some(sun) = sun {
+                    optional.extend([sun.map, sun.frame]);
+                }
+                Box::new(LightsBinder {
+                    sun,
+                    no_sun: sun_transmittance::stand_in(env.device),
+                    no_sky: buffer(
+                        env.device,
+                        "Light evaluation no sky",
+                        SKY_FRAME_BYTES,
+                        wgpu::BufferUsages::UNIFORM,
+                    ),
+                    no_lights: buffer(
+                        env.device,
+                        "Light evaluation empty lights",
+                        256,
+                        wgpu::BufferUsages::STORAGE,
+                    ),
+                    ies,
+                    ies_sampler: helio_light_api::ies_sampler(env.device),
+                    optional_reads: helio_frame_api::static_names(&optional),
+                })
+            }),
+        },
+        resolve: None,
         pdf: Some(Arc::new(tracer::build_pdf)),
         content: Arc::new(|scene| scene.holds_rows(LIGHT_LIST)),
     }
-}
-
-fn build_evaluate(
-    build: &mut NodeBuild<'_, '_>,
-    batch: &LightBatch,
-    id: SamplerId,
-) -> Result<(), String> {
-    let sun = sun_transmittance::current(build.env);
-    let ies = build
-        .env
-        .setting::<IesProfiles>()
-        .map(|profiles| profiles.0.clone());
-    let device = build.env.device.clone();
-    let queue = build.env.queue.clone();
-    build.graph.add_pass(Box::new(LightEvaluatePass::new(
-        &device, &queue, *batch, id, sun, ies,
-    )));
-    Ok(())
 }
 
 fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -480,232 +624,52 @@ impl RenderPass for LightRecordsPass {
     }
 }
 
-/// One batch's evaluation of the tree's choices (module docs): an indirect
-/// dispatch over the batch's header, after the tree's choice.
-pub struct LightEvaluatePass {
-    batch: LightBatch,
-    sampler: SamplerId,
-    layout: wgpu::BindGroupLayout,
-    pipeline: helio_core::shader::DeferredCompute,
-    params: wgpu::Buffer,
-    sun: Option<SunTransmittance>,
-    no_sun: (wgpu::TextureView, wgpu::Buffer),
-    no_sky: wgpu::Buffer,
-    ies: wgpu::TextureView,
-    ies_sampler: wgpu::Sampler,
-    cache: helio_core::gpu_cache::GpuCache,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
-}
-
-impl LightEvaluatePass {
-    /// The evaluation of `batch`'s choices of sampler `sampler`'s lights,
-    /// the sun through the media `sun` published (none: no medium), the
-    /// lights' profiles `ies` (none: the stand-in).
-    pub fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        batch: LightBatch,
-        sampler: SamplerId,
-        sun: Option<SunTransmittance>,
-        ies: Option<wgpu::TextureView>,
-    ) -> Self {
-        let texture = |binding, sample_type, view_dimension| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type,
-                view_dimension,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Light evaluation"),
-            entries: &[
-                uniform(0, std::mem::size_of::<EvaluateParams>() as u64),
-                storage(1, true),
-                storage(2, true),
-                storage(3, true),
-                storage(4, false),
-                uniform(5, SKY_FRAME_BYTES),
-                texture(
-                    6,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                    wgpu::TextureViewDimension::D2Array,
-                ),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                texture(
-                    8,
-                    wgpu::TextureSampleType::Float { filterable: false },
-                    wgpu::TextureViewDimension::D2,
-                ),
-                uniform(9, sun_transmittance::FRAME_BYTES),
-            ],
-        });
-        let pipeline = pipeline(
-            device,
-            "Light evaluation",
-            helio_core::include_wgsl!("../shaders/sampler_evaluate.wgsl"),
-            &[Some(&layout)],
-            "light_evaluate",
-        );
-        let mut reads = vec![batch.header, batch.queries, batch.samples, SKY_FRAME];
-        if let Some(sun) = sun {
-            reads.extend([sun.map, sun.frame]);
-        }
-        Self {
-            batch,
-            sampler,
-            layout,
-            pipeline,
-            params: buffer(
-                device,
-                "Light evaluation params",
-                std::mem::size_of::<EvaluateParams>() as u64,
-                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            ),
-            sun,
-            no_sun: sun_transmittance::stand_in(device),
-            no_sky: buffer(
-                device,
-                "Light evaluation no sky",
-                SKY_FRAME_BYTES,
-                wgpu::BufferUsages::UNIFORM,
-            ),
-            ies: ies.unwrap_or_else(|| helio_light_api::ies_stand_in(device, queue)),
-            ies_sampler: helio_light_api::ies_sampler(device),
-            cache: helio_core::gpu_cache::GpuCache::new(),
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&[batch.samples]),
-        }
-    }
-}
-
-impl RenderPass for LightEvaluatePass {
-    fn name(&self) -> &'static str {
-        "LightEvaluate"
-    }
-
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        &[LIGHT_LIST]
-    }
-
-    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let eye = &ctx.camera_data.position_near;
-        let params = EvaluateParams {
-            eye: [eye[0], eye[1], eye[2], 0.0],
-            info: [self.sampler.0, 0, 0, 0],
-        };
-        helio_core::upload::write_buffer(ctx.queue, &self.params, 0, bytemuck::bytes_of(&params));
-        Ok(())
-    }
-
-    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(lights), Some(header), Some(queries), Some(samples)) = (
-            ctx.scene_buffers
-                .get(BufferKey::of(LIGHT_LIST))
-                .map(|handle| handle.buffer.clone()),
-            binding(self.batch.header),
-            binding(self.batch.queries),
-            binding(self.batch.samples),
-        ) else {
-            // No light list: the tree holds none of its lights.
-            return Ok(());
-        };
-        let sky = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(SKY_FRAME))
-            .unwrap_or(&self.no_sky);
-        let (sun_map, sun_frame) = self
-            .sun
-            .and_then(|sun| {
-                ctx.registry
-                    .texture_binding(sun.map)
-                    .zip(binding(sun.frame))
-            })
-            .unwrap_or((&self.no_sun.0, &self.no_sun.1));
-        self.cache.end_frame();
-        let group = self.cache.bind_group(
-            ctx.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("Light evaluation"),
-                layout: &self.layout,
-                entries: &[
-                    entry(0, &self.params),
-                    entry(1, &lights),
-                    entry(2, header),
-                    entry(3, queries),
-                    entry(4, samples),
-                    entry(5, sky),
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(&self.ies),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::Sampler(&self.ies_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::TextureView(sun_map),
-                    },
-                    entry(9, sun_frame),
-                ],
-            },
-        );
-        let header = header.clone();
-        let mut cmds = ctx.graphics_cmds();
-        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Light evaluation"),
-            timestamp_writes: None,
-        });
-        pass.set_bind_group(0, Some(&group), &[]);
-        pass.set_pipeline(&self.pipeline);
-        pass.dispatch_workgroups_indirect(&header, 0);
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The sampler's shaders parse and validate as their passes compose
-    /// them, and copy no per-frame table into invocation memory.
+    /// The sampler's records shader and inline evaluation snippet parse and
+    /// validate as composed, reflect cleanly, and copy no per-frame table into
+    /// invocation memory.
     #[test]
     fn the_shaders_validate() {
-        for source in [
+        let records_text = helio_core::shader::resolve_with(
             include_str!("../shaders/sampler_records.wgsl"),
-            include_str!("../shaders/sampler_evaluate.wgsl"),
-        ] {
-            let text = helio_core::shader::resolve_with(source, &SNIPPETS);
-            let module = wgpu::naga::front::wgsl::parse_str(&text)
-                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
-            wgpu::naga::valid::Validator::new(
-                wgpu::naga::valid::ValidationFlags::all(),
-                wgpu::naga::valid::Capabilities::all(),
-            )
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
-            let copies = helio_core::shader::value_array_copies(&text).unwrap();
-            assert!(copies.is_empty(), "{copies:#?}");
-        }
+            &SNIPPETS,
+        );
+        let module = wgpu::naga::front::wgsl::parse_str(&records_text)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&records_text)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&records_text)));
+        let copies = helio_core::shader::value_array_copies(&records_text).unwrap();
+        assert!(copies.is_empty(), "{copies:#?}");
+
+        let s = sampler();
+        let consumer = "\
+            //!use frame_light_evaluate\n\
+            @group(0) @binding(0) var<storage, read_write> out_buf: array<LightSample>;\n\
+            @compute @workgroup_size(1)\n\
+            fn main() {\n\
+                let q = LightQuery(vec3<f32>(0.0), 0.0, 0u, 0u, 0u, 0u);\n\
+                let d = light_evaluate_draw(q, 1u);\n\
+                let a = light_evaluate_at(q, 1u, 0u);\n\
+                let pdf = light_evaluate_density(q, 1u, 0u);\n\
+                out_buf[0] = LightSample(d.radiance + a.radiance, pdf, 0u, 0.0, d.point, 0u);\n\
+            }\n";
+        let resolved = light_samples::resolve_evaluation_for_test(
+            1,
+            &[(SamplerId(1), s.name, &s.evaluation)],
+            consumer,
+            &[],
+        );
+        helio_core::shader::reflection::reflect_entry(&resolved, "main")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let copies = helio_core::shader::value_array_copies(&resolved).unwrap();
+        assert!(copies.is_empty(), "{copies:#?}");
         assert_eq!(std::mem::size_of::<RecordsParams>(), 32);
-        assert_eq!(std::mem::size_of::<EvaluateParams>(), 32);
     }
 }

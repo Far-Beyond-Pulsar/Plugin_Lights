@@ -20,8 +20,8 @@
 //! Escape releases the cursor or exits.
 
 use lights_examples::{
-    box_mesh, make_material, new_scene_db_with_gpu_mirror, plane_mesh, point_light,
-    scene_db_handle, spawn_light, spawn_material, spawn_mesh, spawn_object, SurfaceCapture,
+    SurfaceCapture, box_mesh, make_material, new_scene_db_with_gpu_mirror, plane_mesh, point_light,
+    scene_db_handle, spawn_light, spawn_material, spawn_mesh, spawn_object,
 };
 use pulsar_scenedb::SceneDb;
 
@@ -160,15 +160,19 @@ impl ApplicationHandler for App {
             return;
         }
         let count = light_count();
-        let window = Arc::new(
-            event_loop
-                .create_window(
-                    Window::default_attributes()
-                        .with_title(format!("Helio: many lights ({count})"))
-                        .with_inner_size(winit::dpi::LogicalSize::new(1280u32, 720u32)),
-                )
-                .expect("window"),
-        );
+        let w = std::env::var("HELIO_WINDOW_WIDTH")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok());
+        let h = std::env::var("HELIO_WINDOW_HEIGHT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok());
+        let attrs =
+            Window::default_attributes().with_title(format!("Helio: many lights ({count})"));
+        let attrs = match (w, h) {
+            (Some(w), Some(h)) => attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)),
+            _ => attrs.with_inner_size(winit::dpi::LogicalSize::new(1280u32, 720u32)),
+        };
+        let window = Arc::new(event_loop.create_window(attrs).expect("window"));
         let capture = SurfaceCapture::from_env();
         let size = window.inner_size();
         let mut graphics = pollster::block_on(helio::HelioGraphicsContext::new(

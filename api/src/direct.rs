@@ -3,7 +3,7 @@
 //! from every local light and emitter, by ReSTIR DI over the frame's light
 //! contract (`helio-pass-light-direct`).
 
-use helio_settings::{choice, integer, pick, toggle, Group, Resolved};
+use helio_settings::{Group, Resolved, choice, integer, pick, toggle};
 
 /// How the direct pass estimates direct light at a pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +45,7 @@ pub static DIRECT: Group = Group {
             "Direct Light Pass",
             "Direct Light",
             false,
-            "Estimate the local lights' and emitters' direct light with light samples (off              until its light batches fit one dispatch at any resolution and the lighting reads it)",
+            "Estimate the local lights' and emitters' direct light with light samples (off until Piece 4 cuts per-pixel candidate traversal and Piece 5 wires DeferredLight to read its output)",
         ),
         pick(
             "candidates",
