@@ -20,8 +20,8 @@
 //! Escape releases the cursor or exits.
 
 use lights_examples::{
-    SurfaceCapture, box_mesh, make_material, new_scene_db_with_gpu_mirror, plane_mesh, point_light,
-    scene_db_handle, spawn_light, spawn_material, spawn_mesh, spawn_object,
+    box_mesh, make_material, new_scene_db_with_gpu_mirror, plane_mesh, point_light,
+    scene_db_handle, spawn_light, spawn_material, spawn_mesh, spawn_object, SurfaceCapture,
 };
 use pulsar_scenedb::SceneDb;
 

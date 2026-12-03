@@ -16,7 +16,8 @@
 //!   refit and a light appearing, leaving or turning between local and
 //!   directional flagged as a change of the set. Frames nothing changed it
 //!   records nothing.
-//! - **Evaluation** ([`LightEvaluatePass`], one a light batch): for every
+//! - **Evaluation** (`LightsBinder` via `//!use frame_light_evaluate`, called
+//!   inline by consumer kernels and by `LightSamplePass`): for every
 //!   query whose chosen record is a light's, a point on that light drawn by
 //!   the lights' one evaluation of a sampled light (`light_sample_evaluate`,
 //!   `//!use light_shapes`: a delta light's `light_incidence`, the one
@@ -33,13 +34,14 @@
 //! **What scales with what.** Records: one dispatch over the light list's
 //! rows on a frame it changed (the light join's own cadence), nothing
 //! otherwise; the tree's refit then costs the rows that changed. Evaluation:
-//! one dispatch a batch, one light a query. Nothing a frame scans every
-//! light for every point.
+//! inline `lights_draw` / `lights_at` / `lights_density` inside consumer
+//! kernels and `LightSamplePass` batches, one light a query. Nothing a
+//! frame scans every light for every point.
 
 pub mod tracer;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::gpu_cache::{PooledBuffer, ReadbackPool};
@@ -48,8 +50,8 @@ use helio_feature_api::{Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::lighting::sky::{SKY_FRAME, SKY_FRAME_BYTES, SKY_SNIPPET};
 use helio_frame_api::lighting::sun_transmittance::{self, SunTransmittance};
 use helio_frame_api::rays::light_samples::{
-    self, CHANGES_HEADER_WORDS, LightRecord, LightRecords, LightSampler, RecordsFrame,
-    RegisterLightSampler, SamplerBinding, SamplerEvaluation, SamplerId,
+    self, LightRecord, LightRecords, LightSampler, RecordsFrame, RegisterLightSampler,
+    SamplerBinding, SamplerEvaluation, SamplerId, CHANGES_HEADER_WORDS,
 };
 use helio_frame_api::rays::stream::{self, RegisterRayTracer};
 use helio_light_api::{IesProfiles, LIGHT_LIST, SCENE_LIGHTS};

@@ -3,7 +3,7 @@
 //! from every local light and emitter, by ReSTIR DI over the frame's light
 //! contract (`helio-pass-light-direct`).
 
-use helio_settings::{Group, Resolved, choice, integer, pick, toggle};
+use helio_settings::{choice, integer, pick, toggle, Group, Resolved};
 
 /// How the direct pass estimates direct light at a pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

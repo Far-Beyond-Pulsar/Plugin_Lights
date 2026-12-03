@@ -358,17 +358,29 @@ impl State {
         );
         let resolved = evaluation.resolve(&source, &SNIPPETS);
         let module = helio_core::shader::module(device, "Direct light", resolved.as_str());
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let eval_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Direct light"),
             bind_group_layouts: &[Some(&layout), Some(evaluation.layout())],
             immediate_size: 0,
         });
-        let pipelines = ENTRIES.map(|entry| {
+        let shade_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Direct shade"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        let pipelines = std::array::from_fn(|i| {
+            let entry = ENTRIES[i];
+            let pipeline_layout = if entry == "direct_shade" {
+                &shade_pipeline_layout
+            } else {
+                &eval_pipeline_layout
+            };
             helio_core::shader::create_compute_pipeline_deferred(
                 device,
                 wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
-                    layout: Some(&pipeline_layout),
+                    layout: Some(pipeline_layout),
                     module: &module,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
@@ -487,9 +499,14 @@ impl State {
         helio_core::upload::write_buffer(ctx.queue, &self.frame, 0, bytemuck::bytes_of(&self.gpu));
     }
 
-    /// The stages' `@group(0)` and `@group(1)` bind groups this frame, or
-    /// `None` before the G-buffer and the history are there.
-    fn bind(&mut self, ctx: &PassContext) -> Option<(wgpu::BindGroup, wgpu::BindGroup)> {
+    /// The stages' `@group(0)` (and `@group(1)` when `with_evaluation` is
+    /// `true`) bind groups this frame, or `None` before the G-buffer and the
+    /// history are there.
+    fn bind(
+        &mut self,
+        ctx: &PassContext,
+        with_evaluation: bool,
+    ) -> Option<(wgpu::BindGroup, Option<wgpu::BindGroup>)> {
         let buffers = self.buffers.as_ref()?;
         let group = ctx
             .registry
@@ -546,7 +563,7 @@ impl State {
                 entries: &entries,
             },
         );
-        let g1 = self.evaluation.bind_group(ctx);
+        let g1 = with_evaluation.then(|| self.evaluation.bind_group(ctx));
         Some((g0, g1))
     }
 }
@@ -674,7 +691,7 @@ impl RenderPass for DirectPass {
         if self.stage == Stage::Candidates {
             state.cache.end_frame();
         }
-        let Some((group0, group1)) = state.bind(ctx) else {
+        let Some((group0, group1)) = state.bind(ctx, self.stage != Stage::Shade) else {
             return Ok(());
         };
         let Some(buffers) = state.buffers.as_ref() else {
@@ -694,7 +711,9 @@ impl RenderPass for DirectPass {
                     timestamp_writes: None,
                 });
                 pass.set_bind_group(0, Some(&group0), &[]);
-                pass.set_bind_group(1, Some(&group1), &[]);
+                if let Some(group1) = group1.as_ref() {
+                    pass.set_bind_group(1, Some(group1), &[]);
+                }
                 pass.set_pipeline(&state.pipelines[pipeline]);
                 pass.dispatch_workgroups(groups[0], groups[1], 1);
             }
