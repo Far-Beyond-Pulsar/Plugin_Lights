@@ -53,12 +53,11 @@ pub enum ShadowQuality {
 pub struct CascadeConfig {
     /// Far plane distance for this cascade (meters)
     pub split_distance: f32,
-    /// Base depth bias for this cascade
-    pub depth_bias: f32,
     /// PCF filter radius (texels in shadow atlas)
     pub filter_radius: f32,
     /// PCSS light size (meters, 0.0 = disable PCSS for this cascade)
     pub pcss_light_size: f32,
+    pub _pad: f32,
 }
 
 /// Global shadow configuration (96 bytes, GPU uniform).
@@ -95,27 +94,27 @@ impl ShadowConfig {
                 cascades: [
                     CascadeConfig {
                         split_distance: 16.0,
-                        depth_bias: 0.00010,
                         filter_radius: 1.0,
                         pcss_light_size: 0.0, // No PCSS
+                        _pad: 0.0,
                     },
                     CascadeConfig {
                         split_distance: 80.0,
-                        depth_bias: 0.00015,
                         filter_radius: 1.5,
                         pcss_light_size: 0.0,
+                        _pad: 0.0,
                     },
                     CascadeConfig {
                         split_distance: 300.0,
-                        depth_bias: 0.00020,
                         filter_radius: 2.0,
                         pcss_light_size: 0.0,
+                        _pad: 0.0,
                     },
                     CascadeConfig {
                         split_distance: 1400.0,
-                        depth_bias: 0.00030,
                         filter_radius: 3.0,
                         pcss_light_size: 0.0,
+                        _pad: 0.0,
                     },
                 ],
                 enable_pcss: 0,
@@ -127,27 +126,27 @@ impl ShadowConfig {
                 cascades: [
                     CascadeConfig {
                         split_distance: 16.0,
-                        depth_bias: 0.00010,
                         filter_radius: 1.5,
                         pcss_light_size: 0.0, // No PCSS
+                        _pad: 0.0,
                     },
                     CascadeConfig {
                         split_distance: 80.0,
-                        depth_bias: 0.00015,
                         filter_radius: 2.0,
                         pcss_light_size: 0.0,
+                        _pad: 0.0,
                     },
                     CascadeConfig {
                         split_distance: 300.0,
-                        depth_bias: 0.00020,
                         filter_radius: 2.5,
                         pcss_light_size: 0.0,
+                        _pad: 0.0,
                     },
                     CascadeConfig {
                         split_distance: 1400.0,
-                        depth_bias: 0.00030,
                         filter_radius: 3.5,
                         pcss_light_size: 0.0,
+                        _pad: 0.0,
                     },
                 ],
                 enable_pcss: 0,
@@ -159,27 +158,27 @@ impl ShadowConfig {
                 cascades: [
                     CascadeConfig {
                         split_distance: 16.0,
-                        depth_bias: 0.00008,
                         filter_radius: 2.0,
                         pcss_light_size: 2.0, // PCSS enabled
+                        _pad: 0.0,
                     },
                     CascadeConfig {
                         split_distance: 80.0,
-                        depth_bias: 0.00012,
                         filter_radius: 2.5,
                         pcss_light_size: 4.0,
+                        _pad: 0.0,
                     },
                     CascadeConfig {
                         split_distance: 300.0,
-                        depth_bias: 0.00018,
                         filter_radius: 3.0,
                         pcss_light_size: 8.0,
+                        _pad: 0.0,
                     },
                     CascadeConfig {
                         split_distance: 1400.0,
-                        depth_bias: 0.00025,
                         filter_radius: 4.0,
                         pcss_light_size: 16.0,
+                        _pad: 0.0,
                     },
                 ],
                 enable_pcss: 1,
@@ -191,27 +190,27 @@ impl ShadowConfig {
                 cascades: [
                     CascadeConfig {
                         split_distance: 16.0,
-                        depth_bias: 0.00008,
                         filter_radius: 2.5,
                         pcss_light_size: 2.0, // PCSS enabled
+                        _pad: 0.0,
                     },
                     CascadeConfig {
                         split_distance: 80.0,
-                        depth_bias: 0.00012,
                         filter_radius: 3.0,
                         pcss_light_size: 4.0,
+                        _pad: 0.0,
                     },
                     CascadeConfig {
                         split_distance: 300.0,
-                        depth_bias: 0.00018,
                         filter_radius: 3.5,
                         pcss_light_size: 8.0,
+                        _pad: 0.0,
                     },
                     CascadeConfig {
                         split_distance: 1400.0,
-                        depth_bias: 0.00025,
                         filter_radius: 4.5,
                         pcss_light_size: 16.0,
+                        _pad: 0.0,
                     },
                 ],
                 enable_pcss: 1,

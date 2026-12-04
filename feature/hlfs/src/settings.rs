@@ -57,7 +57,7 @@ pub static MANY_LIGHTS: Group = Group {
             "Shadows",
             (0.0, 2.0, 0.05),
             0.5,
-            "How far screen-space contact shadows trace (0: none)",
+            "How far screen-space contact shadows trace, in both the deferred and many-light \n             pipelines, for lights with Cast Contact Shadows (0: none)",
         ),
     ],
 };

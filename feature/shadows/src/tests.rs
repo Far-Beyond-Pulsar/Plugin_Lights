@@ -22,6 +22,10 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_light_api::SUN_OCCLUSION_SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
     helio_light_api::SHADOW_ATLAS_SNIPPET,
+    helio_light_api::SHADOW_LOOKUP_SNIPPET,
+    helio_light_api::SHADOW_FILTER_SNIPPET,
+    helio_light_api::CONTACT_SHADOW_SNIPPET,
+    helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
     helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
 ];
 

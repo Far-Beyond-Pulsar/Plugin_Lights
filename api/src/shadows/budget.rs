@@ -42,6 +42,17 @@ impl Default for ShadowBudget {
     }
 }
 impl ShadowBudget {
+    /// The largest tile side, no more than `wanted`, whose face (three
+    /// layers: static depth, dynamic depth, transmission) one frame's update
+    /// budget can redraw.
+    pub fn largest_face(self, mut wanted: u32) -> u32 {
+        while wanted > MIN_TILE_SIZE
+            && u64::from(wanted).pow(2) * 3 > u64::from(self.update_texels_per_frame)
+        {
+            wanted /= 2;
+        }
+        wanted
+    }
     pub fn atlas_size(self, device_limit: u32) -> u32 {
         // Eight depth bytes plus two amortized transmission bytes per texel.
         let mut size = MIN_TILE_SIZE;
@@ -115,6 +126,9 @@ impl Default for ResidencyTable {
 pub struct ShadowSettings {
     pub budget: ShadowBudget,
     pub quality: crate::ShadowQuality,
+    /// How far screen-space contact shadows march toward a light that casts
+    /// them (m; 0: none).
+    pub contact_distance: f32,
 }
 
 impl Default for ShadowSettings {
@@ -122,6 +136,7 @@ impl Default for ShadowSettings {
         Self {
             budget: ShadowBudget::default(),
             quality: crate::ShadowQuality::Medium,
+            contact_distance: 0.5,
         }
     }
 }

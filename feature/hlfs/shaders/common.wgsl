@@ -44,7 +44,6 @@ fn live_light(k: u32) -> u32 { return live_lights[k+1u]; }
 const PI: f32 = 3.14159265359;
 const INVALID_LIGHT: u32 = 0xffffffffu;
 const ENABLE_SHADOWS: bool = true;
-const NORMAL_OFFSET_SCALE: f32 = 0.01;
 const ATLAS_SIZE: f32 = 1024.0;
 const TILE_SIZE: u32 = 8u;
 const COARSE_TILE_SIZE: u32 = 64u;

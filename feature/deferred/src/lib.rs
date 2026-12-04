@@ -48,9 +48,13 @@ const SHADER_SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_light_api::LIGHT_INCIDENCE_SNIPPET,
     SKY_SNIPPET,
     SKY_TABLE_SNIPPET,
+    helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
     helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
     helio_light_api::SHADOW_ATLAS_SNIPPET,
+    helio_light_api::SHADOW_LOOKUP_SNIPPET,
+    helio_light_api::SHADOW_FILTER_SNIPPET,
+    helio_light_api::CONTACT_SHADOW_SNIPPET,
 ];
 
 #[repr(C)]
@@ -83,7 +87,8 @@ struct DeferredGlobals {
     /// Pads the struct to a 16-byte multiple, as WGSL requires of a uniform.
     measured_lighting_ms: f32,
     pixel_count: u32,
-    _pad: u32,
+    /// How far contact shadows march (m; 0: none).
+    contact_reach: f32,
 }
 
 pub struct DeferredLightPass {
@@ -92,6 +97,7 @@ pub struct DeferredLightPass {
     reflection_debug_pipeline: helio_core::shader::DeferredRender,
     globals_buf: wgpu::Buffer,
     shadow_config_buf: wgpu::Buffer,
+    contact_reach: f32,
     bgl_0: wgpu::BindGroupLayout,
     fallback_shadow_caster_counts: wgpu::Buffer,
     /// A zeroed `SkyFrame`: no atmosphere, bound until one publishes.
@@ -706,6 +712,7 @@ impl DeferredLightPass {
             fallback_ies_view,
             ies_profiles: None,
             ies_sampler,
+            contact_reach: helio_light_api::ShadowSettings::default().contact_distance,
             debug_mode: 0,
             measured_lighting_ms: 0.0,
             enable_env_reflections: false,
@@ -732,6 +739,12 @@ impl DeferredLightPass {
     }
 
     /// Set shadow quality at runtime (zero CPU cost per frame, one-time buffer write).
+    /// How far the contact shadows of lights that cast them march (m; 0:
+    /// none).
+    pub fn set_contact_reach(&mut self, metres: f32) {
+        self.contact_reach = metres.max(0.0);
+    }
+
     pub fn set_shadow_quality(
         &mut self,
         quality: helio_light_api::ShadowQuality,
@@ -839,7 +852,7 @@ impl RenderPass for DeferredLightPass {
             enable_env_reflections: self.enable_env_reflections as u32,
             measured_lighting_ms: self.measured_lighting_ms,
             pixel_count: ctx.width.saturating_mul(ctx.height).max(1),
-            _pad: 0,
+            contact_reach: self.contact_reach,
         };
         ctx.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         Ok(())

@@ -94,13 +94,21 @@ fn score_lights(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocati
     score*=select(1.0,1.0+params.tuning.z,incumbent);
     let max_log=(l._pad>>16u)&15u;
     let limit=min(u32(params.tuning.y),select(2048u,1u<<max_log,max_log!=0u));
-    let pixels=sqrt(coverage)*params.tuning.x;
     var res=128u;
-    for(var t=0u;t<4u;t++) { if f32(res)<pixels && res*2u<=limit { res*=2u; } }
-    // Schmitt thresholds around the incumbent tier prevent camera jitter from resizing.
-    if incumbent {
-        let old=committed.slots[l.shadow_index/6u].resolution;
-        if old>=128u && old<=limit && pixels<=f32(old)*(1.0+params.tuning.z) && pixels>=f32(old/2u)*(1.0-params.tuning.z) {res=old;}
+    if l.light_type==LIGHT_DIRECTIONAL {
+        // A directional light's cascades each cover their slice of any view,
+        // however few pixels it has: the configured maximum, as engines size
+        // cascades (a view-height tier left the near cascade coarser than
+        // the casters it must hold).
+        for(var t=0u;t<4u;t++) { if res*2u<=limit { res*=2u; } }
+    } else {
+        let pixels=sqrt(coverage)*params.tuning.x;
+        for(var t=0u;t<4u;t++) { if f32(res)<pixels && res*2u<=limit { res*=2u; } }
+        // Schmitt thresholds around the incumbent tier prevent camera jitter from resizing.
+        if incumbent {
+            let old=committed.slots[l.shadow_index/6u].resolution;
+            if old>=128u && old<=limit && pixels<=f32(old)*(1.0+params.tuning.z) && pixels>=f32(old/2u)*(1.0-params.tuning.z) {res=old;}
+        }
     }
     var mask=1u;
     if l.light_type==0u { mask=15u; }

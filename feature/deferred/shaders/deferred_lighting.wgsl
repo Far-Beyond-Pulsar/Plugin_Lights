@@ -3,10 +3,14 @@
 //!use frame_bsdf
 //!use frame_sky
 //!use sky_table
+//!use surface_ambient
 //!use frame_indirect_specular
 //!use light_list
 //!use light_incidence
 //!use shadow_atlas
+//!use shadow_lookup
+//!use shadow_filter
+//!use contact_shadow
 
 //! Deferred lighting pass.
 //!
@@ -51,24 +55,8 @@ struct Globals {
     enable_env_reflections: u32,
     measured_lighting_ms: f32,
     pixel_count: u32,
-    _pad_0: u32,
-}
-
-/// Per-cascade shadow configuration (16 bytes, matches libhelio::CascadeConfig)
-struct CascadeConfig {
-    split_distance:   f32,  // Far plane distance (meters)
-    depth_bias:       f32,  // Base depth bias
-    filter_radius:    f32,  // PCF filter radius (texels)
-    pcss_light_size:  f32,  // PCSS light size (meters, 0.0 = disable)
-}
-
-/// Global shadow configuration (96 bytes, matches libhelio::ShadowConfig)
-struct ShadowConfig {
-    cascades:             array<CascadeConfig, 4>,  // 64 bytes
-    enable_pcss:          u32,                      // Global PCSS toggle
-    pcss_blocker_samples: u32,                      // Blocker search samples
-    pcss_filter_samples:  u32,                      // PCSS filter samples
-    pcf_sample_count:     u32,                      // Standard PCF sample count (4/8/12/16)
+    // How far contact shadows march (m; 0: none).
+    contact_reach: f32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -311,358 +299,22 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VSOut {
 
 // ── Shadow helpers ────────────────────────────────────────────────────────────
 
-const ATLAS_SIZE: f32 = 1024.0;
-
-// Vogel disk sampling - blue-noise-like spiral pattern for high-quality PCF
-fn vogel_disk_sample(sample_idx: u32, sample_count: u32, theta: f32) -> vec2<f32> {
-    let GOLDEN_ANGLE = 2.39996323;  // 2π / φ² (golden angle in radians)
-    let r = sqrt(f32(sample_idx) + 0.5) / sqrt(f32(sample_count));
-    let angle = f32(sample_idx) * GOLDEN_ANGLE + theta;
-    return vec2<f32>(cos(angle), sin(angle)) * r;
+// The lights' filtering (`//!use shadow_filter`) from this view's eye and cascades.
+fn shadow_light(light_idx: u32) -> ShadowLight {
+    let light = lights[light_idx];
+    return ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type);
 }
-
-// Per-pixel hash for PCF rotation (reduces banding artifacts)
-fn hash22(p: vec2<f32>) -> f32 {
-    let p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
-    let d = dot(p3, vec3<f32>(p3.y + 33.33, p3.z + 33.33, p3.x + 33.33));
-    return fract((p3.x + p3.y) * d);
-}
-
-// Normal-offset bias constant (world-space units).
-// Shifts the shadow query point along the surface normal before projecting into
-// light space, eliminating self-shadowing without any visible surface gap.
-// This is the same technique used by UE4 ("Normal Shadow Bias") and Unity HDRP.
-const NORMAL_OFFSET_SCALE: f32 = 0.01;
-
-// High-quality PCF shadow sampling with Vogel disk pattern.
-// world_pos must already have normal-offset applied (call shadow_factor, not this directly).
-// Adaptive sample count: cascade_idx determines quality (distant cascades use fewer samples).
-fn sample_cascade_shadow(
-    layer: u32,
-    cascade_idx: u32,
-    cascade_scale: f32,
-    world_pos: vec3<f32>,
-    frag_coord: vec2<f32>,
-    frame: u32
-) -> f32 {
-    let light_clip = shadow_matrices[layer].mat * vec4<f32>(world_pos, 1.0);
-    if light_clip.w <= 0.0 { return 1.0; }
-
-    let ndc       = light_clip.xyz / light_clip.w;
-    let shadow_uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
-
-    if any(shadow_uv < vec2<f32>(0.0)) || any(shadow_uv > vec2<f32>(1.0))
-       || ndc.z < 0.0 || ndc.z > 1.0 {
-        return 1.0;
-    }
-
-    let receiver_depth = shadow_receiver_depth(layer, world_pos, ndc.z, shadow_config.cascades[cascade_idx].depth_bias);
-
-    let filter_radius = (2.0 / budget_resolution(layer)) * cascade_scale;
-
-    // Per-pixel rotation to break up banding (stable hash — no frame counter)
-    let theta = hash22(frag_coord) * 6.28318530718;
-
-    // OPTIMIZATION: Adaptive PCF sample count based on cascade distance
-    // Distant cascades are naturally blurrier and need fewer samples for good quality.
-    // This provides 20-40% shadow performance improvement with minimal visual impact.
-    let base_count = shadow_config.pcf_sample_count;
-    var pcf_count: u32;
-    switch cascade_idx {
-        case 0u: { pcf_count = base_count; }                           // Closest: full quality
-        case 1u: { pcf_count = max(base_count * 3u / 4u, 4u); }       // 75% samples
-        case 2u: { pcf_count = max(base_count / 2u, 4u); }            // 50% samples
-        default: { pcf_count = max(base_count / 4u, 4u); }            // Farthest: 25% samples (min 4)
-    }
-
-    var lit_sum = 0.0;
-    for (var i = 0u; i < pcf_count; i++) {
-        let offset = vogel_disk_sample(i, pcf_count, theta) * filter_radius;
-        // Minimum of both atlases — pixel is lit only if neither occludes it.
-        // This is the Unreal-style static/dynamic shadow combine for mixed mobility scenes.
-        lit_sum += compare_shadow_atlases(shadow_uv + offset, layer, receiver_depth);
-    }
-
-    return lit_sum / f32(pcf_count);
-}
-
-// ── PCSS (Contact-Hardening Shadows) ─────────────────────────────────────────
-
-// Step 1: Blocker search - find average occluder depth in light-space
-fn pcss_blocker_search(
-    layer: u32,
-    shadow_uv: vec2<f32>,
-    receiver_depth: f32,
-    search_radius: f32,
-    blocker_samples: u32,
-    theta: f32
-) -> vec2<f32> {  // Returns (avg_blocker_depth, num_blockers)
-    var blocker_sum = 0.0;
-    var blocker_count = 0.0;
-
-    for (var i = 0u; i < blocker_samples; i++) {
-        let offset = vogel_disk_sample(i, blocker_samples, theta) * search_radius;
-        let sample_uv = shadow_uv + offset;
-
-        // Convert UV to pixel coordinates for textureLoad (no filtering needed for blocker search)
-        let pixel_coord = vec2<i32>(sample_uv * budget_resolution(layer));
-
-        // Bounds check to prevent out-of-range access
-        if any(pixel_coord < vec2<i32>(0)) || any(pixel_coord >= vec2<i32>(i32(budget_resolution(layer)))) {
-            continue;
-        }
-
-        // Sample actual depth value (not comparison) for blocker detection.
-        // Use min of dynamic and static atlases — the closer occluder is the true blocker.
-        let occluder_depth = load_shadow_occluder_depth(pixel_coord, layer);
-
-        if occluder_depth < receiver_depth - 0.0001 {  // Is blocker
-            blocker_sum += occluder_depth;
-            blocker_count += 1.0;
-        }
-    }
-
-    if blocker_count < 0.5 {
-        return vec2<f32>(0.0, 0.0);  // Fully lit (no blockers found)
-    }
-
-    return vec2<f32>(blocker_sum / blocker_count, blocker_count);
-}
-
-// Step 2: Compute penumbra size based on blocker-receiver distance
-fn pcss_penumbra_size(
-    receiver_depth: f32,
-    avg_blocker_depth: f32,
-    light_size: f32
-) -> f32 {
-    // Classic PCSS formula: penumbra_width = (d_receiver - d_blocker) / d_blocker * light_width
-    // Contact shadows (blocker_depth ≈ receiver_depth) → small penumbra (sharp)
-    // Distant shadows (receiver_depth >> blocker_depth) → large penumbra (soft)
-    return (receiver_depth - avg_blocker_depth) / max(avg_blocker_depth, 0.001) * light_size;
-}
-
-// Step 3: Full PCSS shadow sampling (blocker search + variable-kernel PCF).
-// world_pos must already have normal-offset applied (call shadow_factor, not this directly).
-fn sample_cascade_shadow_pcss(
-    layer: u32,
-    cascade_idx: u32,
-    world_pos: vec3<f32>,
-    frag_coord: vec2<f32>,
-    frame: u32
-) -> f32 {
-    let config = shadow_config.cascades[cascade_idx];
-    let light_clip = shadow_matrices[layer].mat * vec4<f32>(world_pos, 1.0);
-    if light_clip.w <= 0.0 { return 1.0; }
-
-    let ndc = light_clip.xyz / light_clip.w;
-    let shadow_uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
-
-    if any(shadow_uv < vec2<f32>(0.0)) || any(shadow_uv > vec2<f32>(1.0))
-       || ndc.z < 0.0 || ndc.z > 1.0 {
-        return 1.0;
-    }
-
-    // Keep blocker detection and the penumbra estimate unbiased; apply the
-    // per-cascade depth bias only to the final visibility comparisons.
-    let blocker_receiver_depth = ndc.z;
-    let compare_depth = max(0.0, ndc.z - config.depth_bias);
-    let theta = hash22(frag_coord) * 6.28318530718;
-
-    // Step 1: Blocker search (average occluder depth)
-    // Uses unbiased depth so nearby occluders are correctly identified.
-    let search_radius = config.pcss_light_size / budget_resolution(layer);
-    let blocker = pcss_blocker_search(layer, shadow_uv, blocker_receiver_depth, search_radius,
-                                       shadow_config.pcss_blocker_samples, theta);
-
-    if blocker.y < 0.5 {
-        return 1.0;  // No blockers - fully lit (early exit optimization)
-    }
-
-    // Step 2: Compute penumbra size (distance-based filter width)
-    let penumbra = pcss_penumbra_size(blocker_receiver_depth, blocker.x, config.pcss_light_size);
-    let filter_radius = clamp(penumbra / budget_resolution(layer),
-                                config.filter_radius / budget_resolution(layer),
-                                config.filter_radius * 3.0 / budget_resolution(layer));
-
-    // Step 3: Variable-kernel PCF (filter size scales with penumbra)
-    var lit_sum = 0.0;
-    for (var i = 0u; i < shadow_config.pcss_filter_samples; i++) {
-        let offset = vogel_disk_sample(i, shadow_config.pcss_filter_samples, theta) * filter_radius;
-        // Combine dynamic and static atlases: shadowed by either
-        lit_sum += compare_shadow_atlases(shadow_uv + offset, layer, compare_depth);
-    }
-
-    return lit_sum / f32(shadow_config.pcss_filter_samples);
-}
-
-// Colour a light by the translucent casters between it and the receiver.
-// Uses the same face and normal offset as `shadow_factor`; directional lights
-// take the nearest cascade (the tint is low-frequency, so no cascade blend).
-// Tint of the stained-glass panes a receiver lies behind. Each of the four
-// nearest texels is depth-tested on its own, then the results are weighted
-// bilinearly. Bilinearly filtering the pane depth (alpha) first and testing
-// once failed the test along every pane edge wherever a neighbouring texel
-// held no pane: an untinted rim and stair-stepped edges, most visible in the
-// coarse cascades, where a half-resolution texel covers several centimetres.
-fn glass_tint(uv:vec2f, layer:i32, receiver:f32)->vec3f {
-    return budget_glass_tint(shadow_transmittance,uv,layer,receiver);
-}
-
 fn light_transmittance(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     if !ENABLE_SHADOWS { return vec3<f32>(1.0); }
-    let light = lights[light_idx];
-    if light.shadow_index == 4294967295u { return vec3<f32>(1.0); }
-    if light.shadow_index >= arrayLength(&shadow_matrices) { return vec3<f32>(1.0); }
-
-    var light_dir: vec3<f32>;
-    if light.light_type == 0u {
-        light_dir = normalize(-light.direction_outer.xyz);
-    } else {
-        light_dir = normalize(light.position_range.xyz - world_pos);
-    }
-    let NdotL      = max(dot(N, light_dir), 0.0);
-    let biased_pos = world_pos + N * NORMAL_OFFSET_SCALE * (1.0 - NdotL);
-
-    var layer = light.shadow_index;
-    if light.light_type == 1u {
-        layer = light.shadow_index + point_light_face(biased_pos - light.position_range.xyz);
-    } else if light.light_type == 0u {
-        let dist   = length(world_pos - cameras[0].position_near.xyz);
-        let splits = globals.csm_splits;
-        var cascade = 3u;
-        if dist < splits.x { cascade = 0u; }
-        else if dist < splits.y { cascade = 1u; }
-        else if dist < splits.z { cascade = 2u; }
-        layer = light.shadow_index + cascade;
-    }
-
-    let light_clip = shadow_matrices[layer].mat * vec4<f32>(biased_pos, 1.0);
-    if light_clip.w <= 0.0 { return vec3<f32>(1.0); }
-    let ndc = light_clip.xyz / light_clip.w;
-    let uv  = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
-    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || ndc.z < 0.0 || ndc.z > 1.0 {
-        return vec3<f32>(1.0);
-    }
-    // Only receivers behind the nearest pane are filtered.
-    return glass_tint(uv, i32(layer), 1.0 - ndc.z);
+    return shadow_map_tint(shadow_light(light_idx), world_pos, N, cameras[0].position_near.xyz, globals.csm_splits);
 }
 
-fn raster_shadow_factor(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>, frag_coord: vec2<f32>, frame: u32) -> f32 {
+// MAX_SHADOW_LIGHTS bounds the atlas caster slot (shadow_index / 6), not the
+// light's row. SceneDB rows are entity indices, so a row bound silently
+// dropped shadows for every light spawned after the 42nd entity.
+fn raster_shadow_factor(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>, frag_coord: vec2<f32>) -> f32 {
     if !ENABLE_SHADOWS { return 1.0; }
-    // MAX_SHADOW_LIGHTS bounds the atlas caster slot (shadow_index / 6), not
-    // the light's row. SceneDB rows are entity indices, so a row bound silently
-    // dropped shadows for every light spawned after the 42nd entity.
-
-    let light = lights[light_idx];
-
-    // Check if this light actually casts shadows (shadow_index != u32::MAX)
-    if light.shadow_index == 4294967295u { return 1.0; }
-    if light.shadow_index >= arrayLength(&shadow_matrices) { return 1.0; }
-
-    // Normal-offset: shift the world-space query point along the surface normal
-    // toward the light before projecting.  This eliminates self-shadowing caused
-    // by floating-point depth quantization, without the visible gap from a
-    // constant depth-offset.  Scale by (1 - NdotL) so face-on surfaces (no
-    // self-shadow risk) get near-zero offset while grazing surfaces get the full
-    // amount — exactly matching the UE4 / Unity HDRP normal-bias approach.
-    var light_dir: vec3<f32>;
-    if light.light_type == 0u {
-        light_dir = normalize(-light.direction_outer.xyz);
-    } else {
-        light_dir = normalize(light.position_range.xyz - world_pos);
-    }
-    let NdotL         = max(dot(N, light_dir), 0.0);
-    let normal_offset = N * NORMAL_OFFSET_SCALE * (1.0 - NdotL);
-    let biased_pos    = world_pos + normal_offset;
-
-    var layer: u32;
-    if light.light_type > 0u && light.light_type < 2u {  // Point light (type 1)
-        let to_frag = biased_pos - light.position_range.xyz;
-        layer = light.shadow_index + point_light_face(to_frag);
-        return sample_cascade_shadow(layer, 0u, 1.0, biased_pos, frag_coord, frame);
-    } else if light.light_type == 0u {  // Directional light (type 0)
-        let dist = length(world_pos - cameras[0].position_near.xyz);
-        let splits = globals.csm_splits;
-        
-        // Determine cascades and blend factor
-        var cascade_a = 3u;
-        var cascade_b = 3u;
-        var blend = 0.0;
-        
-        const BLEND_ZONE = 0.1;  // 10% blend zone around boundaries
-        
-        if dist < splits.x * (1.0 - BLEND_ZONE / 2.0) {
-            cascade_a = 0u;
-        } else if dist < splits.x * (1.0 + BLEND_ZONE / 2.0) {
-            // Blend zone between cascade 0 and 1
-            cascade_a = 0u;
-            cascade_b = 1u;
-            blend = smoothstep(
-                splits.x * (1.0 - BLEND_ZONE / 2.0),
-                splits.x * (1.0 + BLEND_ZONE / 2.0),
-                dist
-            );
-        } else if dist < splits.y * (1.0 - BLEND_ZONE / 2.0) {
-            cascade_a = 1u;
-        } else if dist < splits.y * (1.0 + BLEND_ZONE / 2.0) {
-            // Blend zone between cascade 1 and 2
-            cascade_a = 1u;
-            cascade_b = 2u;
-            blend = smoothstep(
-                splits.y * (1.0 - BLEND_ZONE / 2.0),
-                splits.y * (1.0 + BLEND_ZONE / 2.0),
-                dist
-            );
-        } else if dist < splits.z * (1.0 - BLEND_ZONE / 2.0) {
-            cascade_a = 2u;
-        } else if dist < splits.z * (1.0 + BLEND_ZONE / 2.0) {
-            // Blend zone between cascade 2 and 3
-            cascade_a = 2u;
-            cascade_b = 3u;
-            blend = smoothstep(
-                splits.z * (1.0 - BLEND_ZONE / 2.0),
-                splits.z * (1.0 + BLEND_ZONE / 2.0),
-                dist
-            );
-        } else {
-            cascade_a = 3u;
-        }
-        
-        // Use PCSS if enabled and light size is non-zero for this cascade
-        let use_pcss = shadow_config.enable_pcss != 0u && shadow_config.cascades[cascade_a].pcss_light_size > 0.0;
-
-        let layer_a = light.shadow_index + cascade_a;
-        var shadow_a: f32;
-        if use_pcss {
-            shadow_a = sample_cascade_shadow_pcss(layer_a, cascade_a, biased_pos, frag_coord, frame);
-        } else {
-            let cascade_scale_a = 1.0 + f32(cascade_a) * 1.5;
-            shadow_a = sample_cascade_shadow(layer_a, cascade_a, cascade_scale_a, biased_pos, frag_coord, frame);
-        }
-
-        // If no blending needed, return immediately
-        if blend <= 0.001 { return shadow_a; }
-
-        // Blend between cascades if needed
-        if cascade_b != cascade_a && blend > 0.001 {
-            let use_pcss_b = shadow_config.enable_pcss != 0u && shadow_config.cascades[cascade_b].pcss_light_size > 0.0;
-            let layer_b = light.shadow_index + cascade_b;
-            var shadow_b: f32;
-            if use_pcss_b {
-                shadow_b = sample_cascade_shadow_pcss(layer_b, cascade_b, biased_pos, frag_coord, frame);
-            } else {
-                let cascade_scale_b = 1.0 + f32(cascade_b) * 1.5;
-                shadow_b = sample_cascade_shadow(layer_b, cascade_b, cascade_scale_b, biased_pos, frag_coord, frame);
-            }
-            return mix(shadow_a, shadow_b, blend);
-        }
-
-        return shadow_a;
-    } else {
-        // Spot light (type 2)
-        layer = light.shadow_index;
-        return sample_cascade_shadow(layer, 0u, 1.0, biased_pos, frag_coord, frame);
-    }
+    return shadow_map_factor(shadow_light(light_idx), world_pos, N, cameras[0].position_near.xyz, globals.csm_splits, frag_coord);
 }
 
 // ── Surface flags (read from gbuf_extra.a) ──────────────────────────────────
@@ -1121,7 +773,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             if !remapped {
                 sf = shadow_factor(light_idx, world_pos, N_lit, in.clip_pos.xy, globals.frame);
             } else if content_space == 0u && light.light_type != 0u {
-                sf = raster_shadow_factor(light_idx, world_pos, N_lit, in.clip_pos.xy, globals.frame);
+                sf = raster_shadow_factor(light_idx, world_pos, N_lit, in.clip_pos.xy);
             }
             if sf > 0.0 && (!remapped || (content_space == 0u && light.light_type != 0u)) {
                 transmit = light_transmittance(light_idx, world_pos, N_lit);
@@ -1177,17 +829,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     // reflectance (`bsdf_diffuse_reflectance`: what the specular lobe
     // leaves, none for metals), as the BSDF reflects the direct light.
     let diffuse = bsdf_diffuse_reflectance(surface, NdV);
-    var hemi: vec3<f32>;
-    if sky_frame.planet.w > 0.5 && content_space == 0u {
-        // The sky over the surface, by its altitude and sun angle, not the
-        // eye's.
-        hemi = sky_table_eval((world_pos - eye) * 0.001, N) * diffuse;
-    } else {
-        let sky_color    = globals.ambient_color.rgb * globals.ambient_intensity;
-        let ground_color = sky_color * 0.15;
-        let hemi_t       = N.y * 0.5 + 0.5;
-        hemi             = mix(ground_color, sky_color, hemi_t) * diffuse;
-    }
+    var hemi = surface_ambient(world_pos - eye, N,
+        globals.ambient_color.rgb * globals.ambient_intensity, content_space == 0u) * diffuse;
     // Where the frame's indirect diffuse holds the point (GI probes' bounce
     // light, a bake's lightmapped irradiance), it replaces the sky's: no sky
     // where the world hides it. An input contributes only where it has
@@ -1380,36 +1023,34 @@ fn budget_depth_static(pixel:vec2i,layer:u32)->f32 {
     return budget_depth(static_shadow_atlas,pixel,layer,16u);
 }
 
-// Bounded screen-space fallback, shared by resident and nonresident lights so
-// transitions across the atlas budget do not toggle contact visibility.
+// The contact shadows' march (`//!use contact_shadow`) over this view's
+// depth, without a pyramid.
+fn contact_position(pixel: vec2<f32>, depth: f32) -> vec3<f32> {
+    let ndc = pixel / vec2<f32>(textureDimensions(gbuf_depth)) * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let h = cameras[0].view_proj_inv * vec4<f32>(ndc, depth, 1.0);
+    return h.xyz / h.w;
+}
+fn contact_pyramid_levels() -> i32 { return 0; }
+fn contact_pyramid_cell() -> f32 { return 1.0; }
+fn contact_pyramid_nearest(cell: vec2<i32>, level: i32) -> f32 { return 0.0; }
+
+// Traced for resident and nonresident lights alike, so a move across the
+// atlas budget does not toggle contact visibility.
 fn contact_visibility(light:GpuLight,position:vec3f,normal:vec3f)->f32 {
-    if (light._pad&64u)!=0u {return 1.0;}
-    let direction=select(normalize(light.position_range.xyz-position),normalize(-light.direction_outer.xyz),light.light_type==0u);
-    let origin=position+normal*0.02;
-    let reach=select(min(length(light.position_range.xyz-origin),0.5),0.5,light.light_type==0u);
-    let dims=vec2i(textureDimensions(gbuf_depth));
-    for(var i=1u;i<=16u;i++) {
-        let p=origin+direction*(reach*f32(i)/16.0);
-        let clip=cameras[0].view_proj*vec4f(p,1);
-        if clip.w<=0.0 {break;}
-        let ndc=clip.xyz/clip.w;let uv=vec2f(ndc.x*0.5+0.5,0.5-ndc.y*0.5);
-        if any(uv<=vec2f(0)) || any(uv>=vec2f(1)) {break;}
-        let depth=textureLoad(gbuf_depth,vec2i(uv*vec2f(dims)),0);
-        if helio_is_sky(depth) {continue;}
-        let h=cameras[0].view_proj_inv*vec4f(ndc.xy,depth,1);
-        let hit=h.xyz/h.w;
-        let delta=length(p-cameras[0].position_near.xyz)-length(hit-cameras[0].position_near.xyz);
-        if delta>0.015 && delta<0.08 {
-            let edge=min(min(uv.x,1.0-uv.x),min(uv.y,1.0-uv.y));
-            return 1.0-smoothstep(0.0,0.05,edge)*(1.0-f32(i)/17.0);
-        }
+    if (light._pad&64u)!=0u || globals.contact_reach<=0.0 {return 1.0;}
+    var direction=normalize(-light.direction_outer.xyz);
+    var reach=globals.contact_reach;
+    if light.light_type!=0u {
+        let to_light=light.position_range.xyz-position;
+        let distance=length(to_light);
+        direction=to_light/max(distance,1e-6);
+        reach=min(reach,distance);
     }
-    return 1.0;
+    return contact_shadow(position,normal,direction,reach,vec2f(textureDimensions(gbuf_depth)));
 }
 fn shadow_factor(light_idx:u32,position:vec3f,normal:vec3f,pixel:vec2f,frame:u32)->f32 {
     if !ENABLE_SHADOWS {return 1.0;}
     let light=lights[light_idx];
-    let requested=select(light.shadow_index!=0xffffffffu,(light._pad&4u)!=0u,(light._pad&8u)!=0u);
-    if !requested || (light._pad&48u)==48u {return 1.0;}
-    return min(raster_shadow_factor(light_idx,position,normal,pixel,frame),contact_visibility(light,position,normal));
+    if !light_casts_shadows(light) {return 1.0;}
+    return min(raster_shadow_factor(light_idx,position,normal,pixel),contact_visibility(light,position,normal));
 }

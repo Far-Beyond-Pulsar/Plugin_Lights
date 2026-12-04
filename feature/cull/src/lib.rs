@@ -355,6 +355,8 @@ impl RenderPass for LightCullPass {
         builder.write_buffer(helio_light_api::TILE_LIGHT_OFFSETS);
         builder.write_buffer(helio_light_api::BINNED_TILE_LIGHTS);
         builder.write_buffer(helio_light_api::ACTIVE_LIGHT_INDICES);
+        // The same binning as one record, which the forward drawers read.
+        builder.write_buffer(helio_light_api::CLUSTER_LIGHT_GRID);
     }
 
     fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {

@@ -93,7 +93,6 @@ impl Feature for ShadowViewsFeature {
                         usage: wgpu::BufferUsages::STORAGE,
                         mapped_at_creation: false,
                     });
-                    let (_, ih) = build.env.internal_size();
                     build.graph.add_pass(Box::new(
                         ShadowMatrixPass::new(
                             device,
@@ -104,7 +103,7 @@ impl Feature for ShadowViewsFeature {
                             &hashes,
                             atlas_size,
                         )
-                        .with_budget(budget, ih),
+                        .with_budget(budget),
                     ));
                     build.env.shared(|| dirty);
                     Ok(())

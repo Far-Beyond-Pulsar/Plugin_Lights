@@ -127,13 +127,15 @@ pub fn light_icon(world: &World, object: Entity) -> Option<[f32; 2]> {
 /// The shadows' and many-light shading's settings from the project's.
 pub fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
-    config
-        .with_feature(helio_light_api::ShadowSettings::from_settings(
-            &project_settings::resolved(&helio_light_api::SHADOWS),
-        ))
-        .with_feature(helio_pass_hlfs::ManyLightSettings::from_settings(
-            &project_settings::resolved(&helio_pass_hlfs::MANY_LIGHTS),
-        ))
+    let many_lights = helio_pass_hlfs::ManyLightSettings::from_settings(&project_settings::resolved(
+        &helio_pass_hlfs::MANY_LIGHTS,
+    ));
+    let mut shadows = helio_light_api::ShadowSettings::from_settings(&project_settings::resolved(
+        &helio_light_api::SHADOWS,
+    ));
+    // One contact-shadow reach, whichever lighting pipeline traces them.
+    shadows.contact_distance = many_lights.config.screen_trace_distance;
+    config.with_feature(shadows).with_feature(many_lights)
 }
 
 /// Many-light shading's settings group, for the plugin root to register.

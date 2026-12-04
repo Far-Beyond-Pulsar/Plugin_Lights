@@ -95,6 +95,12 @@ fn light_shadow_requested(light: GpuLight) -> bool {
     return select(light.shadow_index != LIGHT_NO_SHADOW, (light._pad & 4u) != 0u, (light._pad & 8u) != 0u);
 }
 
+// Whether `light` casts shadows into maps: it asks for one and has not
+// disabled both caster kinds.
+fn light_casts_shadows(light: GpuLight) -> bool {
+    return light_shadow_requested(light) && (light._pad & 48u) != 48u;
+}
+
 // A light as it reaches a point, before anything between them: toward it
 // (`L`, unit) and the radiance a surface facing it receives per unit solid
 // angle of its (delta) emitter there (`radiance`: colour times intensity,

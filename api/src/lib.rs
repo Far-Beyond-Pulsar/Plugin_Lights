@@ -16,7 +16,8 @@
 //!   (`//!use light_incidence`, a light's full incidence at a point),
 //!   [`LIGHT_FORWARD_SNIPPET`] (`//!use light_forward`, the forward light
 //!   function), [`SHADOW_ATLAS_SNIPPET`] (`//!use shadow_atlas`),
-//!   [`SHADOW_LOOKUP_SNIPPET`] (`//!use shadow_lookup`) and
+//!   [`SHADOW_LOOKUP_SNIPPET`] (`//!use shadow_lookup`),
+//!   [`CONTACT_SHADOW_SNIPPET`] (`//!use contact_shadow`) and
 //!   [`SUN_OCCLUSION_SNIPPET`] (`//!use sun_occlusion`).
 //!
 //! No passes: a kind that reads lights depends on this crate, never on the
@@ -48,6 +49,9 @@ pub use sun_occlusion::*;
 #[cfg(feature = "host-rows")]
 pub mod host_rows;
 
+mod forward_shadows;
+pub use forward_shadows::*;
+
 /// The light list's row in WGSL (`//!use light_list`): `GpuLight`, the
 /// `LIGHT_*` kinds, `LIGHT_NO_SHADOW`, the binning's `LIGHT_TILE_SIZE` /
 /// `LIGHT_MAX_PER_TILE`, `DirectionalLight`, `light_shadow_requested`,
@@ -75,6 +79,18 @@ pub const LIGHT_FORWARD_SNIPPET: helio_core::shader::ShaderSnippet =
 /// sampling (`budget_compare`, `budget_depth`, `budget_glass_tint`).
 pub const SHADOW_ATLAS_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use shadow_atlas", "shaders/shadow_atlas.wgsl");
+
+/// How a surface reads the shadow maps (`//!use shadow_filter`, over
+/// [`SHADOW_ATLAS_SNIPPET`] and
+/// [`SHADOW_LOOKUP_SNIPPET`]): the quality's filtering (`shadow_map_factor`)
+/// and the translucent casters' tint (`shadow_map_tint`).
+pub const SHADOW_FILTER_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use shadow_filter", "shaders/shadow_filter.wgsl");
+
+/// Screen-space contact shadows (`//!use contact_shadow`, over the prelude):
+/// `contact_shadow`, the one march every lighting pass traces them with.
+pub const CONTACT_SHADOW_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use contact_shadow", "shaders/contact_shadow.wgsl");
 
 /// A shadow lookup outside the lights' passes (`//!use shadow_lookup`, over
 /// the prelude and [`SHADOW_ATLAS_SNIPPET`]): cascade selection

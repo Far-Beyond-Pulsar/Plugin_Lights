@@ -82,7 +82,8 @@ pub struct ShadowMatrixPass {
     next_rebuild: u64,
     commit: bool,
     budget: ShadowBudget,
-    viewport_height: f32,
+    /// The render height the standing selection chose tile sizes for.
+    selected_height: u32,
 }
 fn buffer(
     device: &wgpu::Device,
@@ -282,12 +283,19 @@ impl ShadowMatrixPass {
             next_rebuild: 0,
             commit: true,
             budget: ShadowBudget::default(),
-            viewport_height: 1080.0,
+            selected_height: 0,
         }
     }
-    pub fn with_budget(mut self, budget: ShadowBudget, viewport_height: u32) -> Self {
+    pub fn with_budget(mut self, budget: ShadowBudget) -> Self {
+        let wanted = budget.max_resolution.min(self.shadow_atlas_size).clamp(128, 2048);
+        let admitted = budget.largest_face(wanted);
+        if admitted < wanted {
+            log::warn!(
+                "shadow tiles are limited to {admitted} texels, not {wanted}: redrawing a face \n                 (three layers) must fit the update budget of {} texels a frame; raise the \n                 shadows setting `update_megatexels` (and `memory_mb` for room beside it)",
+                budget.update_texels_per_frame
+            );
+        }
         self.budget = budget;
-        self.viewport_height = viewport_height.max(1) as f32;
         self
     }
     pub fn face_capacity(&self) -> u32 {
@@ -543,6 +551,12 @@ impl RenderPass for ShadowMatrixPass {
             self.last_view = camera.view_proj;
             self.last_position = camera.position_near;
         }
+        // Tile sizes follow the render height, which a resize changes under
+        // the same pass.
+        if ctx.height != self.selected_height {
+            self.selected_height = ctx.height;
+            self.rebuild = true;
+        }
         for s in 0..self.caster_capacity() as usize {
             let r = &mut self.residency.residents[s];
             if r.owner == 0 {
@@ -574,14 +588,12 @@ impl RenderPass for ShadowMatrixPass {
         // The allocator always reads the current fade values and stable ownership.
         ctx.queue
             .write_buffer(&self.committed, 0, bytemuck::bytes_of(&self.residency));
-        let mut max_res = self
-            .budget
-            .max_resolution
-            .min(self.shadow_atlas_size)
-            .clamp(128, 2048);
-        while max_res > 128 && max_res * max_res * 3 > self.budget.update_texels_per_frame {
-            max_res /= 2;
-        }
+        let max_res = self.budget.largest_face(
+            self.budget
+                .max_resolution
+                .min(self.shadow_atlas_size)
+                .clamp(128, 2048),
+        );
         self.rebuilding = self.rebuild_due();
         if self.rebuilding {
             self.nonce = self.nonce.wrapping_add(1);
@@ -600,7 +612,7 @@ impl RenderPass for ShadowMatrixPass {
                 self.budget.max_distance,
             ],
             tuning: [
-                self.viewport_height,
+                ctx.height.max(1) as f32,
                 max_res as f32,
                 self.budget.hysteresis,
                 0.0,
