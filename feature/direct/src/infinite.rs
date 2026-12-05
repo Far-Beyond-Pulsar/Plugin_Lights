@@ -122,7 +122,6 @@ struct InfiniteBuffers {
     traced: [u32; 2],
     stream: StreamBuffers,
     meta: wgpu::Buffer,
-    vis_signals: wgpu::Texture,
     vis_signal_layers: Vec<wgpu::TextureView>,
     vis_signal_array: wgpu::TextureView,
 }
@@ -143,7 +142,7 @@ impl InfiniteBuffers {
             "Direct infinite meta",
             u64::from(traced_count * layers) * 16,
         );
-        let (vis_signals, vis_signal_array, vis_signal_layers) = create_d2_array(
+        let (_, vis_signal_array, vis_signal_layers) = create_d2_array(
             device,
             "Direct infinite visibility signals",
             traced,
@@ -156,7 +155,6 @@ impl InfiniteBuffers {
             traced,
             stream,
             meta,
-            vis_signals,
             vis_signal_layers,
             vis_signal_array,
         }
@@ -184,7 +182,6 @@ struct InfiniteState {
     selection: wgpu::Buffer,
     dir_vis_lights: wgpu::Buffer,
     no_dir_lights: wgpu::Buffer,
-    vis_scales_tex: wgpu::Texture,
     vis_scales_layers: Vec<wgpu::TextureView>,
     vis_scales_array: wgpu::TextureView,
     stand_in_d2: wgpu::TextureView,
@@ -402,7 +399,7 @@ impl InfiniteState {
                 cache: None,
             },
         );
-        let (vis_scales_tex, vis_scales_array, vis_scales_layers) = create_d2_array(
+        let (_, vis_scales_array, vis_scales_layers) = create_d2_array(
             device,
             "Direct infinite scales",
             [1, 1],
@@ -427,7 +424,7 @@ impl InfiniteState {
                 })
             })
             .collect();
-        let stat = stream.stat(&env.stats);
+        let stat = stream.stat(env.stats);
         Ok(Self {
             budget,
             block: config.block,
@@ -458,7 +455,6 @@ impl InfiniteState {
                 "No directional lights",
                 std::mem::size_of::<DirectionalLights>() as u64,
             ),
-            vis_scales_tex,
             vis_scales_layers,
             vis_scales_array,
             stand_in_d2,
