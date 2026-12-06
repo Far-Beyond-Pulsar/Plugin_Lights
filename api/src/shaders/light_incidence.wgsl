@@ -16,12 +16,17 @@
 // shape's far field). `light_sample_evaluate` (`//!use light_shapes`) is a
 // shaped light's near field, sampled; `light_ltc` (`//!use light_ltc`) its
 // closed form.
-fn light_incidence(light: GpuLight, p: vec3<f32>, eye: vec3<f32>) -> LightIncidence {
+fn light_directional_incidence(light: GpuLight, p: vec3<f32>, eye: vec3<f32>) -> LightIncidence {
     var r = light_arrival(light, p);
+    r.radiance *= light_air(light, p, eye, r.L);
+    return r;
+}
+
+fn light_incidence(light: GpuLight, p: vec3<f32>, eye: vec3<f32>) -> LightIncidence {
     if light.light_type == LIGHT_DIRECTIONAL {
-        r.radiance *= light_air(light, p, eye, r.L);
-        return r;
+        return light_directional_incidence(light, p, eye);
     }
+    var r = light_arrival(light, p);
     if all(r.radiance <= vec3<f32>(0.0)) { return r; }
     r.radiance *= light_profile(light, -r.L, p);
     return r;

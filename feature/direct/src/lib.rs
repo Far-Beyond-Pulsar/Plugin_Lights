@@ -96,13 +96,12 @@ pub fn diffuse_signal(block: TraceBlock) -> Signal {
     Signal::irradiance("direct_diffuse", block).with_confidence()
 }
 
-/// The direct pass's specular signal: a radiance signal's textures holding
-/// the estimate over the pixel's own lobe (input 0: rgb demodulated by the
-/// lobe's split-sum albedo, the light's distance; input 1: the light's
-/// direction, the confidence). The radiance kind's form for such an
-/// estimate is the denoiser's next step (rendering.md, "As built: step 6").
+/// The direct pass's specular signal: a lobe-estimate radiance signal
+/// (`RadianceSample::Lobe`, with a confidence). Input 0: rgb demodulated by the
+/// lobe's split-sum albedo and the light's distance; input 1: the light's
+/// direction and confidence.
 pub fn specular_signal(block: TraceBlock) -> Signal {
-    Signal::radiance("direct_specular", block).with_confidence()
+    Signal::radiance_lobe("direct_specular", block).with_confidence()
 }
 
 /// `DirectFrame` (`direct.wgsl`).
@@ -788,7 +787,15 @@ fn stream_names(stream: &Stream) -> [&'static str; 3] {
 /// resolve between them (module docs). Builds nothing where no sampler answers or
 /// the frame publishes no history.
 pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result<(), String> {
-    if !settings.enabled {
+    if !settings.enabled
+        || !view_of(build.env).is_primary()
+        || !build
+            .env
+            .device
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        || build.env.device.limits().max_tlas_instance_count == 0
+    {
         return Ok(());
     }
     let Some(evaluation) = light_samples::evaluation(build.env, 1) else {
@@ -883,6 +890,8 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
         build.graph.add_pass(combine);
         light_samples::sample(build, &exact)?;
         build.graph.add_pass(shade);
+        denoise::filter(build, &names.diffuse)?;
+        denoise::filter(build, &names.specular)?;
         infinite::build(build, &config)?;
         Ok::<(), String>(())
     })();

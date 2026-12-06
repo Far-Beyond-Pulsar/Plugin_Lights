@@ -232,6 +232,7 @@ struct Run {
     scene: pulsar_scenedb::SceneDb,
     renderer: helio::Renderer,
     rays: SceneDbRayTracing,
+    target_tex: wgpu::Texture,
     target: wgpu::TextureView,
 }
 
@@ -239,6 +240,24 @@ impl Run {
     /// A renderer of the scene `fill` builds with the direct pass's
     /// `reuse`, or none without ray queries.
     fn new(reuse: bool, fill: impl FnOnce(&mut pulsar_scenedb::World)) -> Option<Self> {
+        Self::with_config(
+            RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
+                DirectSettings {
+                    enabled: true,
+                    reuse,
+                    // Reservoir-invariant tests expect one reservoir per pixel at `SIZE = 64`.
+                    block: 1,
+                    ..Default::default()
+                },
+            ),
+            fill,
+        )
+    }
+
+    fn with_config(
+        config: RendererConfig,
+        fill: impl FnOnce(&mut pulsar_scenedb::World),
+    ) -> Option<Self> {
         let adapter = adapter()?;
         let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
         if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
@@ -255,13 +274,6 @@ impl Run {
         let (device, queue) = (Arc::new(device), Arc::new(queue));
         let mut scene = scene_db(&device, &queue);
         fill(&mut scene.world);
-        let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
-            DirectSettings {
-                enabled: true,
-                reuse,
-                ..Default::default()
-            },
-        );
         let renderer =
             RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
                 .with_graph(helio_mesh_host::presets::with(
@@ -276,22 +288,21 @@ impl Run {
                     SIZE,
                     config.surface_format,
                 );
-        let target = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: SIZE,
-                    height: SIZE,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: config.surface_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: config.surface_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = target_tex.create_view(&Default::default());
         let rays = SceneDbRayTracing::partial(device.clone(), queue.clone());
         Some(Self {
             device,
@@ -299,6 +310,7 @@ impl Run {
             scene,
             renderer,
             rays,
+            target_tex,
             target,
         })
     }
@@ -637,6 +649,114 @@ fn a_moved_light_s_reservoirs_follow_it() {
     }
     let measured = estimate(&mut run, REUSED_FRAMES, BATCH);
     check("moved light", &measured, &reference);
+}
+
+fn read_rgba8(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<[u8; 4]> {
+    let (width, height) = (texture.width(), texture.height());
+    let row = (width * 4).div_ceil(256) * 256;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(row * height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = staging.slice(..).get_mapped_range().unwrap().to_vec();
+    let mut out = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        let line = &bytes[(y * row) as usize..];
+        for x in 0..width {
+            let at = (x * 4) as usize;
+            out.push([line[at], line[at + 1], line[at + 2], line[at + 3]]);
+        }
+    }
+    out
+}
+
+#[test]
+fn deferred_composite_combines_direct_and_respects_view_gating() {
+    let sun_dir = Vec3::new(-0.35, -1.0, 0.15).normalize();
+    let primary_cfg = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+        .with_feature(DirectSettings {
+            enabled: true,
+            ..Default::default()
+        });
+    let Some(mut run) = Run::with_config(primary_cfg, |world| {
+        lit_room(world);
+        light(world, directional_sun(sun_dir, 6.0, 0.01));
+    }) else {
+        return;
+    };
+    assert!(run.shade().is_some(), "primary view must build DirectPass");
+    assert!(
+        run.infinite().is_some(),
+        "primary view must build DirectInfinitePass"
+    );
+    run.ready();
+    for _ in 0..16 {
+        run.frame();
+    }
+    let pixels = read_rgba8(&run.device, &run.queue, &run.target_tex);
+    let bright = pixels
+        .iter()
+        .filter(|p| p[0] > 40 || p[1] > 40 || p[2] > 40)
+        .count();
+    let mean_luma: f64 = pixels
+        .iter()
+        .map(|p| (f64::from(p[0]) + 2.0 * f64::from(p[1]) + f64::from(p[2])) / 4.0)
+        .sum::<f64>()
+        / pixels.len() as f64;
+    assert!(
+        bright > 200 && mean_luma > 10.0,
+        "composite rendered too dark: bright={bright}, mean_luma={mean_luma:.2}"
+    );
+    drop(run);
+
+    // Capture view: DirectLightFeature must build neither DirectPass nor DirectInfinitePass.
+    let capture_cfg = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+        .with_feature(DirectSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .with_feature(helio_frame_api::view::ViewDescription {
+            kind: helio_frame_api::view::ViewKind::Capture,
+            ..helio_frame_api::view::ViewDescription::PRIMARY
+        });
+    let mut capture = Run::with_config(capture_cfg, |world| {
+        lit_room(world);
+        light(world, directional_sun(sun_dir, 6.0, 0.01));
+    })
+    .unwrap();
+    assert!(
+        capture.shade().is_none(),
+        "capture view must not build DirectPass"
+    );
+    assert!(
+        capture.infinite().is_none(),
+        "capture view must not build DirectInfinitePass"
+    );
+    capture.frame();
 }
 
 fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Vec<u32> {

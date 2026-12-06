@@ -47,8 +47,8 @@ pub static DIRECT: Group = Group {
             "enabled",
             "Direct Light Pass",
             "Direct Light",
-            false,
-            "Estimate the local lights' and emitters' direct light with light samples (off until Piece 4 cuts per-pixel candidate traversal and Piece 5 wires DeferredLight to read its output)",
+            true,
+            "Estimate direct light from local lights, emitters, and directional discs via ReSTIR DI and denoised visibility",
         ),
         pick(
             "candidates",
@@ -90,7 +90,7 @@ pub static DIRECT: Group = Group {
                 choice("4", "One in 2x2"),
                 choice("16", "One in 4x4"),
             ],
-            "1",
+            "4",
             "Internal pixels one traced light sample stands for",
         ),
         integer(
@@ -115,7 +115,7 @@ impl DirectSettings {
             reuse: settings.bool("reuse"),
             neighbours: int("neighbours").min(4),
             history: int("history").clamp(1, 64),
-            block: settings.text("block").parse().unwrap_or(1),
+            block: settings.text("block").parse().unwrap_or(4),
             infinite_budget: int("infinite_budget").min(crate::MAX_DIRECTIONAL_LIGHTS as u32),
         }
     }
@@ -185,15 +185,16 @@ mod tests {
     #[test]
     fn every_choice_maps() {
         let defaults = DirectSettings::default();
-        assert!(!defaults.enabled && defaults.reuse);
+        assert!(defaults.enabled && defaults.reuse);
         assert_eq!(
             (
                 defaults.candidates,
                 defaults.neighbours,
                 defaults.history,
+                defaults.block,
                 defaults.infinite_budget,
             ),
-            (8, 2, 8, 4)
+            (8, 2, 8, 4, 4)
         );
         for (key, values) in [
             ("candidates", ["4", "8", "16"]),

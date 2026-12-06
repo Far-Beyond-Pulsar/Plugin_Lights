@@ -723,7 +723,7 @@ fn direct_shade(@builtin(global_invocation_id) id: vec3<u32>) {
             let e = light * weight * cos_i * bsdf_diffuse_light_share(s, cos_i);
             var input = DenoiseIrradianceInput(vec4<f32>(0.0), vec4<f32>(0.0));
             input = denoise_irradiance_add(input, e, wi);
-            d0 = vec4<f32>(input.signal0.xyz, min(distance, DIRECT_NO_HIT));
+            d0 = vec4<f32>(input.signal0.xyz, min(distance, here.width));
             d1 = vec4<f32>(input.signal1.xyz, confidence);
         }
         let albedo = bsdf_reflected(bsdf_albedo(prepared.lo.z, prepared.alpha), s.specular_f0);

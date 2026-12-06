@@ -427,7 +427,7 @@ impl InfiniteState {
         let stat = stream.stat(env.stats);
         Ok(Self {
             budget,
-            block: config.block,
+            block: TraceBlock::One,
             lights_sampler_id,
             signals,
             filtered: Vec::new(),
@@ -934,13 +934,14 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     let evaluation = light_samples::evaluation(build.env, 1)
         .ok_or_else(|| "direct infinite requires a light evaluation contract".to_string())?;
     let frame = build.env.frame;
+    let infinite_block = TraceBlock::One;
     let signals: Vec<Signal> = (0..budget)
         .map(|k| {
             let name = helio_frame_api::static_name(&format!("direct_vis_{k}"));
-            Signal::visibility(name, config.block, DEFAULT_SUN_ANGULAR_RADIUS)
+            Signal::visibility(name, infinite_block, DEFAULT_SUN_ANGULAR_RADIUS)
         })
         .collect();
-    let traced = Signal::visibility("direct_vis_0", config.block, DEFAULT_SUN_ANGULAR_RADIUS)
+    let traced = Signal::visibility("direct_vis_0", infinite_block, DEFAULT_SUN_ANGULAR_RADIUS)
         .traced_size([frame.internal_width.max(1), frame.internal_height.max(1)]);
     let stream = Stream::new(
         "direct_infinite",

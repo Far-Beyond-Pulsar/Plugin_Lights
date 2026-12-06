@@ -1,0 +1,7 @@
+# The render regression suite's stored values for this case (`render_regress bless`).
+# tolerance = max(3 x noise, the value's resolution); noise = the largest
+# leave-one-out deviation over the bless runs; `report` values are this machine's only.
+case = "sun_penumbra_path_traced"
+build = "Build: w1 d67457259 +changes; plugins/vendor/lights d105794 +changes; plugins/vendor/gi 7b23b2d +changes"
+runs = 1
+value = []
