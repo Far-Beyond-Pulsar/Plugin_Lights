@@ -263,3 +263,67 @@ reference = "sun_penumbra_path_traced"
 [[case.metric]]
 type = "temporal"
 frames = "f_*.png"
+
+[[case]]
+name = "lights_many_sun_path_traced"
+guards = """
+Reference path-traced ground truth for `lights_many_sun`: the 10,000-light city
+with an angled directional disc sun up (`HELIO_SUN=1`), casting building shadows
+across streets lit by the local lamps (no GI or sky light), summed over 2400
+frames at one bounce (`max_depth` 1)."""
+exe = "light_benchmark"
+package = "lights-examples"
+reference_only = true
+runs = 1
+timeout_s = 2400
+env = { HELIO_LIGHT_COUNT = "10000", HELIO_SUN = "1", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "2400" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f.png"
+
+[[case]]
+name = "lights_many_sun"
+guards = """
+The 10,000-light city with an angled directional disc sun up (`HELIO_SUN=1`)
+and direct lighting enabled: local street lights illuminating inside the
+buildings' sun shadows alongside sunlit facades, compared against its stored
+image and against `lights_many_sun_path_traced`."""
+exe = "light_benchmark"
+package = "lights-examples"
+timeout_s = 900
+env = { HELIO_LIGHT_COUNT = "10000", HELIO_SUN = "1", HELIO_DIRECT_ENABLED = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "path_traced"
+id = "lit_pt"
+frames = "f_*.png"
+reference = "lights_many_sun_path_traced"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "light_cull_ms"
+prefix = "[timings] LightCull "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "deferred_light_ms"
+prefix = "[timings] DeferredLight "
+report_only = true

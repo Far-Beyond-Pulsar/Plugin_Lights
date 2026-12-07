@@ -5,8 +5,10 @@
 //! street and half spot lights over the pavements, placed by a fixed seed, the
 //! lights' total power the same whatever their number (each one fainter as
 //! there are more: thousands of faint lights must still sum to the light they
-//! give). Blocks of buildings of seeded heights between the streets, no sun,
-//! no sky light. The lights' render regression cases (`regression/cases.toml`)
+//! give). Blocks of buildings of seeded heights between the streets, no sun
+//! by default (set `HELIO_SUN=1` to add an angled disc sun casting shadows
+//! over the lit streets), no sky light. The lights' render regression cases
+//! (`regression/cases.toml`)
 //! capture it with `HELIO_CAPTURE` at a fixed step, the camera still, the rows
 //! written once (so the reference path tracer's sum keeps accumulating), and
 //! compare it with the reference path tracer (`HELIO_DEBUG_MODE=62`,
@@ -264,6 +266,20 @@ impl ApplicationHandler for App {
         }
         for light in city_lights(count) {
             spawn_light(world, light);
+        }
+        if std::env::var("HELIO_SUN").ok().as_deref() == Some("1") {
+            let sun_dir = glam::Vec3::new(-0.55, -0.45, -0.70).normalize();
+            spawn_light(
+                world,
+                GpuLight {
+                    direction_outer: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
+                    color_intensity: [1.0, 0.92, 0.80, 1.8],
+                    shadow_index: u32::MAX,
+                    light_type: LightType::Directional as u32,
+                    shape: [0.0, 0.004675, 0.0, 0.0],
+                    ..Default::default()
+                },
+            );
         }
         let rays = device
             .features()

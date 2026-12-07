@@ -176,9 +176,9 @@ struct Pipelines {
     nearest: helio_core::shader::DeferredCompute,
     surface: helio_core::shader::DeferredCompute,
     density: helio_core::shader::DeferredCompute,
-    /// Bindings for what a kernel does not read (two: one bound read-only,
-    /// one read-write, never the same buffer twice in a dispatch).
-    unused: [wgpu::Buffer; 2],
+    /// Bindings for what a kernel does not read (three: one bound read-only,
+    /// two read-write, never the same buffer twice in a dispatch).
+    unused: [wgpu::Buffer; 3],
 }
 
 impl Pipelines {
@@ -225,6 +225,7 @@ impl Pipelines {
                     wgpu::TextureViewDimension::D2,
                 ),
                 uniform(15, sun_transmittance::FRAME_BYTES),
+                storage(16, false),
             ],
         });
         let module = helio_core::shader::module_with(
@@ -319,7 +320,10 @@ impl LightRayPass {
             }
             Mode::Density(b) => {
                 reads.extend([b.stream.hits, b.header, b.queries]);
-                (format!("LightRayDensities {}", b.name), vec![b.densities])
+                (
+                    format!("LightRayDensities {}", b.name),
+                    vec![b.densities, b.radiances],
+                )
             }
         };
         Self {
@@ -400,8 +404,8 @@ impl RenderPass for LightRayPass {
         ) else {
             return Ok(());
         };
-        let [unused_read, unused_write] = &self.pipelines.unused;
-        let (header, surfaces, queries, densities, pipeline) = match self.mode {
+        let [unused_read, unused_write_0, unused_write_1] = &self.pipelines.unused;
+        let (header, surfaces, queries, densities, radiances, pipeline) = match self.mode {
             Mode::Trace(s) | Mode::Surface(s) => {
                 let (Some(header), Some(surfaces)) =
                     (binding(s.header), s.surfaces.and_then(binding))
@@ -413,19 +417,30 @@ impl RenderPass for LightRayPass {
                 } else {
                     &self.pipelines.surface
                 };
-                (header, surfaces, unused_read, unused_write, pipeline)
+                (
+                    header,
+                    surfaces,
+                    unused_read,
+                    unused_write_0,
+                    unused_write_1,
+                    pipeline,
+                )
             }
             Mode::Density(b) => {
-                let (Some(header), Some(queries), Some(densities)) =
-                    (binding(b.header), binding(b.queries), binding(b.densities))
-                else {
+                let (Some(header), Some(queries), Some(densities), Some(radiances)) = (
+                    binding(b.header),
+                    binding(b.queries),
+                    binding(b.densities),
+                    binding(b.radiances),
+                ) else {
                     return Ok(());
                 };
                 (
                     header,
-                    unused_write,
+                    unused_write_0,
                     queries,
                     densities,
+                    radiances,
                     &self.pipelines.density,
                 )
             }
@@ -473,6 +488,7 @@ impl RenderPass for LightRayPass {
                         resource: wgpu::BindingResource::TextureView(sun_map),
                     },
                     entry(15, sun_frame),
+                    entry(16, radiances),
                 ],
             },
         );

@@ -17,5 +17,6 @@ glam = { workspace = true }
 
 [dev-dependencies]
 pollster = "0.4"
-# The frame's light tree, offered in the tests as Helio's presets offer it.
+# The frame's light tree and reference path tracer, offered in the tests as Helio's presets offer them.
 helio-pass-light-tree = { workspace = true }
+helio-pass-reference = { workspace = true }

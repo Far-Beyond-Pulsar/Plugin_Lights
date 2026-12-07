@@ -202,6 +202,7 @@ struct Harness {
     hits: wgpu::Buffer,
     surfaces: wgpu::Buffer,
     densities: wgpu::Buffer,
+    radiances: wgpu::Buffer,
     target: (wgpu::TextureView, wgpu::TextureView),
     met: u32,
 }
@@ -216,11 +217,12 @@ fn harness(gpu: &'static Gpu, lights: &[GpuLight], capacity: u32, meets_lights: 
     let lights_buffers = LightBatchBuffers::new(&gpu.device, &batch);
     let rays = StreamBuffers::new(&gpu.device, &stream);
     let pdfs = LightPdfBatchBuffers::new(&gpu.device, &pdf_batch);
-    let (samples, hits, surfaces, densities) = (
+    let (samples, hits, surfaces, densities, radiances) = (
         lights_buffers.samples.clone(),
         rays.hits.clone(),
         rays.surfaces.clone().unwrap(),
         pdfs.densities.clone(),
+        pdfs.radiances.clone(),
     );
     let stats = helio_core::FrameStats::new(&gpu.device);
     let camera = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -255,7 +257,12 @@ fn harness(gpu: &'static Gpu, lights: &[GpuLight], capacity: u32, meets_lights: 
     let mut writes = vec![batch.header, batch.queries, batch.samples];
     writes.extend([stream.header, stream.rays, stream.hits]);
     writes.extend(stream.surfaces);
-    writes.extend([pdf_batch.header, pdf_batch.queries, pdf_batch.densities]);
+    writes.extend([
+        pdf_batch.header,
+        pdf_batch.queries,
+        pdf_batch.densities,
+        pdf_batch.radiances,
+    ]);
     let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
     graph.add_pass(Box::new(Probe {
         batch,
@@ -330,6 +337,7 @@ fn harness(gpu: &'static Gpu, lights: &[GpuLight], capacity: u32, meets_lights: 
         hits,
         surfaces,
         densities,
+        radiances,
         target: (
             texture(wgpu::TextureFormat::Rgba8Unorm),
             texture(wgpu::TextureFormat::Depth32Float),
@@ -591,6 +599,7 @@ fn rays_meet_the_lights_shapes_and_their_densities_agree() {
     let hits: Vec<SceneHit> = read(gpu, &h.hits);
     let surfaces: Vec<SceneSurface> = read(gpu, &h.surfaces);
     let densities: Vec<f32> = read(gpu, &h.densities);
+    let radiances: Vec<[f32; 4]> = read(gpu, &h.radiances);
     // The ray follows the sample's direction as the row packs it
     // (`scene_pack_unit`, 16 bits a component: within EPSILON radians), so
     // it meets the light away from the sampled point: by `t EPSILON / cos`
@@ -625,6 +634,18 @@ fn rays_meet_the_lights_shapes_and_their_densities_agree() {
             "sample {i} of light {row}: density {d} against the sample's {} (tolerance {tolerance})",
             s.pdf
         );
+        let ans = radiances[i];
+        assert_eq!(ans[3], 1.0, "sample {i} of light {row}: radiance owned");
+        let surf_e = unpack_radiance(surfaces[i].emissive);
+        for c in 0..3 {
+            let diff = (ans[c] - surf_e[c]).abs();
+            assert!(
+                diff <= 0.02 * ans[c].max(1.0),
+                "sample {i} ch {c}: sampler radiance {} vs surface {:?}",
+                ans[c],
+                surf_e
+            );
+        }
         compared += 1;
     }
     assert!(compared > n / 2, "{compared} samples compared");
@@ -758,4 +779,706 @@ fn the_tracer_s_cost_a_ray_batch() {
         rays.len(),
         lights.len()
     );
+}
+
+const GROUND_WGSL: &str = r#"//!use frame_ray_stream
+//!use frame_ray_surface
+//!use frame_surface
+@group(0) @binding(0) var<storage, read> header: RayStreamHeader;
+@group(0) @binding(1) var<storage, read> rays: array<SceneRay>;
+@group(0) @binding(2) var<storage, read_write> hits: array<SceneHit>;
+@group(0) @binding(3) var<storage, read_write> surfaces: array<SceneSurface>;
+// x: tracer id, y: 1 for occlusion.
+@group(0) @binding(4) var<uniform> info: vec4<u32>;
+
+@compute @workgroup_size(RAY_STREAM_GROUP)
+fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
+    let row = ray_stream_row(id);
+    if row >= header.count { return; }
+    let ray = rays[row];
+    if ray.t_max <= 0.0 || ray.dir.y >= 0.0 || ray.origin.y <= 0.0 { return; }
+    let t = -ray.origin.y / ray.dir.y;
+    if t <= 0.0 || t >= scene_hit_reach(ray, hits[row]) { return; }
+    if info.y == 1u {
+        hits[row] = scene_occlusion(hits[row], vec3<f32>(0.0));
+        return;
+    }
+    hits[row] = scene_nearest(info.x, t, false, 0u, 0u, 0u);
+    let p = ray.origin + ray.dir * t;
+    let n = vec3<f32>(0.0, 1.0, 0.0);
+    // Left half (x < 0): rough dielectric; right half (x >= 0): smooth metallic.
+    let smooth_half = p.x >= 0.0;
+    let albedo = select(vec3<f32>(0.7), vec3<f32>(0.75), smooth_half);
+    let roughness = select(0.85, 0.16, smooth_half);
+    let metallic = select(0.0, 0.85, smooth_half);
+    let s = surface_data(albedo, n, roughness, metallic, vec3<f32>(0.0));
+    surfaces[row] = scene_surface_pack(s, n);
+}
+"#;
+
+struct GroundPass {
+    pipeline: wgpu::ComputePipeline,
+    info: wgpu::Buffer,
+    names: Vec<&'static str>,
+    reads: &'static [&'static str],
+    writes: &'static [&'static str],
+}
+
+impl GroundPass {
+    fn new(device: &wgpu::Device, stream: &Stream, id: stream::TracerId, occlusion: bool) -> Self {
+        use wgpu::util::DeviceExt;
+        let module = helio_core::shader::module_with(
+            device,
+            "GroundTracer",
+            GROUND_WGSL,
+            &[
+                stream::SNIPPET,
+                stream::SURFACE_SNIPPET,
+                helio_frame_api::gbuffer::SURFACE_SNIPPET,
+            ],
+        );
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("GroundTracer"),
+            layout: None,
+            module: &module,
+            entry_point: Some("trace"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let names = vec![
+            stream.header,
+            stream.rays,
+            stream.hits,
+            stream.surfaces.unwrap_or(stream.hits),
+        ];
+        let mut writes = vec![stream.hits];
+        writes.extend(stream.surfaces);
+        let info = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("GroundTracerInfo"),
+            contents: bytemuck::cast_slice(&[id.0, u32::from(occlusion), 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        Self {
+            pipeline,
+            info,
+            reads: helio_frame_api::static_names(&names),
+            writes: helio_frame_api::static_names(&writes),
+            names,
+        }
+    }
+}
+
+impl RenderPass for GroundPass {
+    fn name(&self) -> &'static str {
+        "GroundTracer"
+    }
+    fn reads(&self) -> &'static [&'static str] {
+        self.reads
+    }
+    fn writes(&self) -> &'static [&'static str] {
+        self.writes
+    }
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let mut bufs = Vec::with_capacity(self.names.len());
+        for name in &self.names {
+            let Some(b) = ctx.registry.buffer_binding(name) else {
+                return Ok(());
+            };
+            bufs.push(b.clone());
+        }
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = bufs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: bufs.len() as u32,
+            resource: self.info.as_entire_binding(),
+        });
+        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("GroundTracer"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut cmds = ctx.graphics_cmds();
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("GroundTracer"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, Some(&group), &[]);
+        pass.set_pipeline(&self.pipeline);
+        pass.dispatch_workgroups_indirect(&bufs[0], 0);
+        Ok(())
+    }
+}
+
+fn ground_tracer() -> stream::Tracer {
+    stream::Tracer {
+        name: "ground",
+        supported: Arc::new(|_| true),
+        trace: Arc::new(|build, s, id| {
+            let occlusion = s.class == RayClass::Occlusion;
+            let pass = GroundPass::new(build.env.device, s, id, occlusion);
+            build.graph.add_pass(Box::new(pass));
+            Ok(())
+        }),
+        surface: Arc::new(|_, _, _| Ok(())),
+    }
+}
+
+struct RefScene {
+    gpu: &'static Gpu,
+    camera: wgpu::Buffer,
+    camera_data: GpuCameraUniforms,
+    cam_gen: u64,
+    buffers: SceneBufferProjection,
+    frame: u64,
+}
+
+impl SceneInput for RefScene {
+    fn world_origin(&self) -> DVec3 {
+        DVec3::ZERO
+    }
+    fn device(&self) -> &Arc<wgpu::Device> {
+        &self.gpu.device
+    }
+    fn queue(&self) -> &Arc<wgpu::Queue> {
+        &self.gpu.queue
+    }
+    fn frame_count(&self) -> u64 {
+        self.frame
+    }
+    fn camera(&self) -> &wgpu::Buffer {
+        &self.camera
+    }
+    fn camera_data(&self) -> &GpuCameraUniforms {
+        &self.camera_data
+    }
+    fn camera_generation(&self) -> u64 {
+        self.cam_gen
+    }
+    fn scene_buffers(&self) -> &SceneBufferProjection {
+        &self.buffers
+    }
+}
+
+fn make_camera(eye: Vec3, target: Vec3, up: Vec3) -> GpuCameraUniforms {
+    use bytemuck::Zeroable;
+    let view = glam::camera::rh::view::look_at_mat4(eye, target, up);
+    let proj = glam::camera::rh::proj::directx::perspective_infinite_reverse(
+        60f32.to_radians(),
+        1.0,
+        0.05,
+    );
+    let view_proj = proj * view;
+    let mut c = GpuCameraUniforms::zeroed();
+    c.view = view.to_cols_array();
+    c.proj = proj.to_cols_array();
+    c.view_proj = view_proj.to_cols_array();
+    c.inv_view_proj = view_proj.inverse().to_cols_array();
+    c.position_near = [eye.x, eye.y, eye.z, 0.05];
+    c
+}
+
+const REF_SIZE: u32 = 32;
+
+#[derive(Clone, Copy)]
+struct RefOpts {
+    with_ground: bool,
+    depth: u32,
+    frames: u32,
+    light_samples: bool,
+    bsdf_samples: bool,
+}
+
+fn render_reference_scene(
+    gpu: &'static Gpu,
+    lights: &[GpuLight],
+    camera_data: GpuCameraUniforms,
+    opts: RefOpts,
+) -> Vec<Vec3> {
+    let RefOpts {
+        with_ground,
+        depth,
+        frames,
+        light_samples,
+        bsdf_samples,
+    } = opts;
+    use helio_feature_api::{FeatureSet, NodeRegistry};
+    use helio_frame_api::lighting::LightingSettings;
+    use helio_pass_reference::{
+        ReferenceDisplay, ReferenceFeature, ReferenceSettings, REFERENCE_VIEW,
+    };
+    use wgpu::util::DeviceExt;
+
+    let light_buffer = gpu
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ref test lights"),
+            contents: bytemuck::cast_slice(lights),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+    let camera_buffer = gpu
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ref test camera"),
+            contents: bytemuck::bytes_of(&camera_data),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
+        });
+    let stats = helio_core::FrameStats::new(&gpu.device);
+    let frame = FrameDesc {
+        width: REF_SIZE,
+        height: REF_SIZE,
+        internal_width: REF_SIZE,
+        internal_height: REF_SIZE,
+        surface_format: wgpu::TextureFormat::Rgba8Unorm,
+        xr: false,
+    };
+    let mut env = BuildEnv::new(
+        &gpu.device,
+        &gpu.queue,
+        frame,
+        &camera_buffer,
+        &camera_buffer,
+        &stats,
+        true,
+    )
+    .with_setting(ReferenceSettings {
+        resolution_scale: 1.0,
+        paths_per_frame: REF_SIZE * REF_SIZE,
+        max_depth: depth,
+        roulette_depth: 3,
+        light_samples,
+        bsdf_samples,
+    })
+    .with_setting(LightingSettings {
+        debug_mode: REFERENCE_VIEW,
+        ..Default::default()
+    });
+    if with_ground {
+        stream::offer(&mut env, ground_tracer());
+    }
+    stream::offer_light_tracer(&mut env, helio_pass_light_sampler::tracer::tracer());
+    light_samples::offer(&mut env, helio_pass_light_sampler::sampler());
+    light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
+
+    let mut registry = NodeRegistry::new();
+    FeatureSet::new()
+        .with(ReferenceFeature)
+        .register_into(&mut registry);
+    let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
+    let node = registry
+        .get("helio.pass.reference")
+        .expect("reference node");
+    let params = node.effective_params(&Default::default());
+    node.run(&mut NodeBuild {
+        graph: &mut graph,
+        env: &mut env,
+        params: &params,
+        node_id: "reference",
+    })
+    .expect("reference builds");
+    graph.lock(REF_SIZE, REF_SIZE);
+    graph.set_debug_mode(REFERENCE_VIEW);
+
+    let mut input = RefScene {
+        gpu,
+        camera: camera_buffer,
+        camera_data,
+        cam_gen: 0,
+        buffers: SceneBufferProjection::from_handles([(
+            helio_light_api::SCENE_LIGHTS.key(),
+            BufferHandle {
+                buffer: light_buffer,
+                epoch: 0,
+                row_bytes: std::mem::size_of::<GpuLight>() as u64,
+                content_generation: 1,
+            },
+        )]),
+        frame: 0,
+    };
+    let texture = |format| {
+        gpu.device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: REF_SIZE,
+                    height: REF_SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    };
+    let (target, depth_view) = (
+        texture(wgpu::TextureFormat::Rgba8Unorm),
+        texture(wgpu::TextureFormat::Depth32Float),
+    );
+    // Warm up until the lights' tracer has joined (`Hittable` readback),
+    // then reset accumulation via `cam_gen = 1` so every measurement frame
+    // traces the lights' own surfaces.
+    for _ in 0..6 {
+        let mut res = helio_core::ResourceRegistry::empty();
+        graph
+            .execute_with_registry(&input, &target, &depth_view, &mut res)
+            .expect("warmup frame");
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        input.frame += 1;
+    }
+    input.cam_gen = 1;
+    for _ in 0..frames {
+        let mut res = helio_core::ResourceRegistry::empty();
+        graph
+            .execute_with_registry(&input, &target, &depth_view, &mut res)
+            .expect("measurement frame");
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        input.frame += 1;
+    }
+    let image = graph
+        .find_pass::<ReferenceDisplay>()
+        .and_then(ReferenceDisplay::image)
+        .expect("reference image");
+    assert_eq!(image.frames, frames);
+    let sums: Vec<[f32; 4]> = read(gpu, &image.image);
+    sums.iter()
+        .take((REF_SIZE * REF_SIZE) as usize)
+        .map(|s| Vec3::new(s[0], s[1], s[2]) / s[3].max(1.0))
+        .collect()
+}
+
+/// Ray-meets-light-surface returns exact linear `f32` radiance from the light
+/// sampler (not RGB9E5 `SceneSurface`, which saturates at `65,408`), both at
+/// the `LightPdfBatch::radiances` contract and through `ReferenceFeature`.
+#[test]
+fn sampler_radiance_preserves_physical_sun_above_rgb9e5_ceiling() {
+    let Some(gpu) = gpu() else { return };
+    let angular_radius = 0.045f32;
+    let intensity = 1000.0f32;
+    let color = Vec3::new(1.0, 0.9, 0.7);
+    let omega = std::f32::consts::TAU * (1.0 - angular_radius.cos());
+    let expected = color * (intensity / omega);
+    assert!(
+        expected.x > 150_000.0 && expected.z > 100_000.0,
+        "physical sun radiance must exceed RGB9E5 ceiling 65,408: {expected}"
+    );
+    let lights = vec![GpuLight {
+        direction_outer: [0.0, -1.0, 0.0, 0.0],
+        color_intensity: [color.x, color.y, color.z, intensity],
+        shadow_index: u32::MAX,
+        light_type: 0,
+        ies_profile_index: -1,
+        light_function_index: -1,
+        shape: [0.0, angular_radius, 0.0, 0.0],
+        ..Default::default()
+    }];
+    let mut h = harness(gpu, &lights, 64, true);
+    for _ in 0..6 {
+        h.frame();
+        if h.tracer_scheduled() == Some(true) {
+            break;
+        }
+    }
+    assert_eq!(h.tracer_scheduled(), Some(true));
+    {
+        let mut rows = h.rows.lock().unwrap();
+        rows.rays = vec![ray(Vec3::Y, 1000.0)];
+        rows.asked = vec![LightPdfQuery {
+            position: [0.0, 0.0, 0.0],
+            width: 0.0,
+            normal: pack_unit([0.0, 1.0, 0.0]),
+            space: light_samples::QUERY_ANY_SIDE,
+            row: 0,
+            _pad: 0,
+        }];
+    }
+    h.frame();
+    let surfaces: Vec<SceneSurface> = read(gpu, &h.surfaces);
+    let radiances: Vec<[f32; 4]> = read(gpu, &h.radiances);
+    let rgb9e5 = unpack_radiance(surfaces[0].emissive);
+    assert!(
+        rgb9e5[0] <= 65_500.0,
+        "SceneSurface RGB9E5 saturates near 65,408: {rgb9e5:?}"
+    );
+    assert_eq!(radiances[0][3], 1.0);
+    let got = Vec3::new(radiances[0][0], radiances[0][1], radiances[0][2]);
+    assert!(
+        (got - expected).length() <= 1e-3 * expected.length(),
+        "sampler radiance {got} against expected {expected}"
+    );
+
+    // End-to-end camera looking straight up at the sun disc in ReferenceFeature.
+    let cam = make_camera(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::NEG_Z,
+    );
+    let image = render_reference_scene(
+        gpu,
+        &lights,
+        cam,
+        RefOpts {
+            with_ground: true,
+            depth: 1,
+            frames: 8,
+            light_samples: true,
+            bsdf_samples: true,
+        },
+    );
+    let center = image[((REF_SIZE / 2) * REF_SIZE + (REF_SIZE / 2)) as usize];
+    assert!(
+        center.x > 140_000.0 && (center - expected).length() <= 1e-3 * expected.length(),
+        "reference center pixel seeing sun disc got {center}, expected {expected}"
+    );
+}
+
+/// Large area light, small area light, and physical sun's disc (> 65,408
+/// radiance) over a ground plane split into rough (left) and smooth (right).
+fn mis_test_scene() -> (Vec<GpuLight>, GpuCameraUniforms) {
+    let sun_dir = Vec3::new(0.22, -0.92, -0.32).normalize();
+    let lights = vec![
+        // Large area rect overhead.
+        GpuLight {
+            color_intensity: [1.0, 0.85, 0.7, 400.0],
+            ..light(
+                AREA,
+                Vec3::new(0.0, 3.8, -1.0),
+                -Vec3::Y,
+                400.0,
+                [1.0, 0.0, 3.0, 2.0],
+                [1.0, 0.0, 0.0, 0.0],
+            )
+        },
+        // Small area rect.
+        GpuLight {
+            color_intensity: [0.7, 0.9, 1.0, 300.0],
+            ..light(
+                AREA,
+                Vec3::new(1.0, 2.6, -0.4),
+                -Vec3::Y,
+                300.0,
+                [1.0, 0.0, 0.35, 0.35],
+                [1.0, 0.0, 0.0, 0.0],
+            )
+        },
+        // Physical sun's disc (radiance ~76,400 > 65,408 RGB9E5 ceiling).
+        GpuLight {
+            direction_outer: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
+            color_intensity: [1.0, 0.95, 0.88, 150.0],
+            shadow_index: u32::MAX,
+            light_type: 0,
+            ies_profile_index: -1,
+            light_function_index: -1,
+            shape: [0.0, 0.025, 0.0, 0.0],
+            ..Default::default()
+        },
+    ];
+    let cam = make_camera(Vec3::new(0.0, 3.0, 4.0), Vec3::new(0.0, 0.0, -1.0), Vec3::Y);
+    (lights, cam)
+}
+
+fn luma(c: Vec3) -> f32 {
+    c.dot(Vec3::new(0.2126, 0.7152, 0.0722))
+}
+
+fn half_stats(image: &[Vec3], smooth: bool) -> (Vec3, f32) {
+    let mut sum = Vec3::ZERO;
+    let mut count = 0usize;
+    for y in 0..REF_SIZE {
+        for x in 0..REF_SIZE {
+            let in_smooth = x >= REF_SIZE / 2;
+            if in_smooth == smooth {
+                sum += image[(y * REF_SIZE + x) as usize];
+                count += 1;
+            }
+        }
+    }
+    let mean = sum / count as f32;
+    (mean, luma(mean))
+}
+
+fn paired_diff_luma_and_se(a: &[Vec3], b: &[Vec3], smooth: bool) -> (f32, f32) {
+    let mut diffs = Vec::with_capacity((REF_SIZE * REF_SIZE / 2) as usize);
+    for y in 0..REF_SIZE {
+        for x in 0..REF_SIZE {
+            let in_smooth = x >= REF_SIZE / 2;
+            if in_smooth == smooth {
+                let i = (y * REF_SIZE + x) as usize;
+                diffs.push(luma(a[i]) - luma(b[i]));
+            }
+        }
+    }
+    let k = diffs.len() as f32;
+    let mean = diffs.iter().sum::<f32>() / k;
+    let var = diffs.iter().map(|d| (d - mean) * (d - mean)).sum::<f32>() / (k * (k - 1.0));
+    (mean, var.sqrt())
+}
+
+#[test]
+fn mis_light_only_matches_expectation() {
+    let Some(gpu) = gpu() else { return };
+    let (lights, cam) = mis_test_scene();
+    // Depth 1 (`max_depth = 1`) draws only light samples (weight 1); depth 2
+    // with `bsdf_samples = false` must match it without double-counting BSDF
+    // hits on lights.
+    let direct = render_reference_scene(
+        gpu,
+        &lights,
+        cam,
+        RefOpts {
+            with_ground: true,
+            depth: 1,
+            frames: 256,
+            light_samples: true,
+            bsdf_samples: true,
+        },
+    );
+    let light_only = render_reference_scene(
+        gpu,
+        &lights,
+        cam,
+        RefOpts {
+            with_ground: true,
+            depth: 2,
+            frames: 512,
+            light_samples: true,
+            bsdf_samples: false,
+        },
+    );
+    for c in &light_only {
+        assert!(c.is_finite() && luma(*c) > 0.0, "non-positive pixel {c}");
+    }
+    for (name, smooth) in [("rough", false), ("smooth", true)] {
+        let (_, m_dir) = half_stats(&direct, smooth);
+        let (_, m_lo) = half_stats(&light_only, smooth);
+        let (diff, se) = paired_diff_luma_and_se(&light_only, &direct, smooth);
+        let bound = (4.5 * se).max(0.01 * m_dir);
+        eprintln!(
+            "light_only [{name}]: mean={m_lo:.3}, direct={m_dir:.3}, diff={diff:.4}, se={se:.4}"
+        );
+        assert!(
+            diff.abs() <= bound,
+            "light_only [{name}] diverged from direct expectation: diff={diff} > bound={bound}"
+        );
+    }
+}
+
+#[test]
+fn mis_bsdf_only_matches_expectation() {
+    let Some(gpu) = gpu() else { return };
+    let (lights, cam) = mis_test_scene();
+    let light_only = render_reference_scene(
+        gpu,
+        &lights,
+        cam,
+        RefOpts {
+            with_ground: true,
+            depth: 2,
+            frames: 512,
+            light_samples: true,
+            bsdf_samples: false,
+        },
+    );
+    let bsdf_only = render_reference_scene(
+        gpu,
+        &lights,
+        cam,
+        RefOpts {
+            with_ground: true,
+            depth: 2,
+            frames: 512,
+            light_samples: false,
+            bsdf_samples: true,
+        },
+    );
+    for c in &bsdf_only {
+        assert!(c.is_finite(), "non-finite pixel {c}");
+    }
+    for (name, smooth) in [("rough", false), ("smooth", true)] {
+        let (_, m_lo) = half_stats(&light_only, smooth);
+        let (_, m_bsdf) = half_stats(&bsdf_only, smooth);
+        let (diff, se) = paired_diff_luma_and_se(&bsdf_only, &light_only, smooth);
+        let bound = (4.5 * se).max(0.02 * m_lo);
+        eprintln!("bsdf_only [{name}]: mean={m_bsdf:.3}, light_only={m_lo:.3}, diff={diff:.4}, se={se:.4}");
+        assert!(m_bsdf > 0.0, "bsdf_only [{name}] produced zero radiance");
+        assert!(
+            diff.abs() <= bound,
+            "bsdf_only [{name}] diverged from expectation: diff={diff} > bound={bound}"
+        );
+    }
+}
+
+#[test]
+fn mis_combined_equals_light_only_and_bsdf_only_in_expectation() {
+    let Some(gpu) = gpu() else { return };
+    let (lights, cam) = mis_test_scene();
+    let frames = 512;
+    let light_only = render_reference_scene(
+        gpu,
+        &lights,
+        cam,
+        RefOpts {
+            with_ground: true,
+            depth: 2,
+            frames,
+            light_samples: true,
+            bsdf_samples: false,
+        },
+    );
+    let bsdf_only = render_reference_scene(
+        gpu,
+        &lights,
+        cam,
+        RefOpts {
+            with_ground: true,
+            depth: 2,
+            frames,
+            light_samples: false,
+            bsdf_samples: true,
+        },
+    );
+    let mis = render_reference_scene(
+        gpu,
+        &lights,
+        cam,
+        RefOpts {
+            with_ground: true,
+            depth: 2,
+            frames,
+            light_samples: true,
+            bsdf_samples: true,
+        },
+    );
+    for (name, smooth) in [("rough", false), ("smooth", true)] {
+        let (rgb_mis, m_mis) = half_stats(&mis, smooth);
+        let (rgb_lo, m_lo) = half_stats(&light_only, smooth);
+        let (rgb_bsdf, m_bsdf) = half_stats(&bsdf_only, smooth);
+        let (d_lo, se_lo) = paired_diff_luma_and_se(&mis, &light_only, smooth);
+        let (d_bsdf, se_bsdf) = paired_diff_luma_and_se(&mis, &bsdf_only, smooth);
+        let b_lo = (4.5 * se_lo).max(0.015 * m_mis);
+        let b_bsdf = (4.5 * se_bsdf).max(0.02 * m_mis);
+        eprintln!(
+            "mis [{name}]: mis={m_mis:.3} ({rgb_mis}), light_only={m_lo:.3} ({rgb_lo}, d={d_lo:.4}, se={se_lo:.4}), bsdf_only={m_bsdf:.3} ({rgb_bsdf}, d={d_bsdf:.4}, se={se_bsdf:.4})"
+        );
+        assert!(
+            d_lo.abs() <= b_lo,
+            "MIS [{name}] != light_only: diff={d_lo} > {b_lo}"
+        );
+        assert!(
+            d_bsdf.abs() <= b_bsdf,
+            "MIS [{name}] != bsdf_only: diff={d_bsdf} > {b_bsdf}"
+        );
+    }
 }

@@ -56,6 +56,7 @@ struct Params {
 @group(0) @binding(13) var ies_sampler: sampler;
 @group(0) @binding(14) var sun_transmittance_map: texture_2d<f32>;
 @group(0) @binding(15) var<uniform> sun_transmittance_frame: SunTransmittanceFrame;
+@group(0) @binding(16) var<storage, read_write> pdf_radiances: array<vec4<f32>>;
 
 // The deepest walk (the tree's depth is at most 96).
 const STACK: u32 = 96u;
@@ -161,18 +162,27 @@ fn light_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// What a ray from `o` along `dir` sees of light row `row`: its radiance and
-// the normal it met (toward the ray).
-fn seen(row: u32, o: vec3<f32>, dir: vec3<f32>) -> SurfaceData {
+// The radiance a ray from `o` along `dir` sees of light row `row`, in linear
+// `f32` directly from the light's sampler (never clamped by `SceneSurface`).
+fn seen_radiance(row: u32, o: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     let light = lights[row];
     var radiance = light_seen(light, o, dir, params.eye.xyz);
-    var n = -dir;
     if light.light_type == LIGHT_DIRECTIONAL {
         // The clouds' transmittance on the sun, as the sampler takes it.
         if dot(-sun_transmittance_frame.forward.xyz, normalize(-light.direction_outer.xyz)) > 0.99999 {
             radiance *= sun_transmittance_at(o - params.eye.xyz);
         }
-    } else {
+    }
+    return radiance;
+}
+
+// What a ray from `o` along `dir` sees of light row `row`: its radiance and
+// the normal it met (toward the ray).
+fn seen(row: u32, o: vec3<f32>, dir: vec3<f32>) -> SurfaceData {
+    let light = lights[row];
+    let radiance = seen_radiance(row, o, dir);
+    var n = -dir;
+    if light.light_type != LIGHT_DIRECTIONAL {
         let h = light_shape_hit(light, o, dir);
         if h.t > 0.0 { n = h.n; }
     }
@@ -205,5 +215,7 @@ fn light_rays_density(@builtin(global_invocation_id) id: vec3<u32>) {
     if row >= arrayLength(&lights) { return; }
     let q = light_pdf_query_point(question);
     let chosen = light_tree_probability(q, light_tree_record(params.info.y, row));
-    densities[i] = chosen * light_shape_pdf(lights[row], q.position, rays[question.row].dir);
+    let ray = rays[question.row];
+    densities[i] = chosen * light_shape_pdf(lights[row], q.position, ray.dir);
+    pdf_radiances[i] = vec4<f32>(seen_radiance(row, ray.origin, ray.dir), 1.0);
 }
