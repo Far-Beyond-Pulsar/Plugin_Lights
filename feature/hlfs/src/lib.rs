@@ -1005,6 +1005,24 @@ mod key_selection_tests;
 
 #[cfg(test)]
 mod tests {
+    /// HLFS has no `SurfaceData`, so `lighting.wgsl` carries a copy of the engine's specular
+    /// DFG (`surface_bsdf.wgsl`): the two must be the same text, names aside.
+    #[test]
+    fn environment_lobe_is_the_engine_s() {
+        fn function(source: &str, name: &str) -> String {
+            let source = source.replace("\r\n", "\n");
+            let start = source.find(&format!("fn {name}")).expect(name);
+            let end = start + source[start..].find("\n}").expect(name) + 2;
+            source[start..end].to_string()
+        }
+        let engine = helio_frame_api::gbuffer::BSDF_SNIPPET.source;
+        let copy = include_str!("../shaders/lighting.wgsl");
+        for name in ["environment_split_sum", "environment_lobe"] {
+            let want = function(engine, &format!("bsdf_{name}")).replace("bsdf_environment", "hlfs_environment");
+            assert_eq!(function(copy, &format!("hlfs_{name}")), want, "{name}");
+        }
+    }
+
     #[test]
     fn quality_and_reference_settings_retain_screen_space_mode() {
         use super::{HlfsConfig, HlfsDebugMode, HlfsMode};

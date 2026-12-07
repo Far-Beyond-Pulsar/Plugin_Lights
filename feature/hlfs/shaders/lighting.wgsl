@@ -5,15 +5,40 @@ struct Surface {
     albedo: vec3<f32>, f0: vec3<f32>, roughness: f32, metallic: f32,
     specular_factor: vec3<f32>,
 }
+// The engine's specular DFG: the very functions of `surface_bsdf.wgsl`
+// (`hlfs_environment_split_sum`, `hlfs_environment_lobe`), copied because this
+// module has no `SurfaceData`; a test (`environment_lobe_is_the_engine_s`) fails
+// when the two texts differ.
+fn hlfs_environment_split_sum(cos_o: f32, roughness: f32) -> vec2<f32> {
+    let x = sqrt(clamp(cos_o, 0.02, 1.0));
+    let r = clamp(roughness, 0.04, 1.0);
+    let sa0 = ((((-0.50892) * r + (5.46649)) * r + (-9.33137)) * r + (5.64159)) * r + (-0.21365);
+    let sa1 = ((((66.89077) * r + (-178.93107)) * r + (155.83845)) * r + (-45.67512)) * r + (0.86448);
+    let sa2 = ((((-261.37431) * r + (639.21486)) * r + (-497.25691)) * r + (112.35942)) * r + (6.90594);
+    let sa3 = ((((330.11537) * r + (-769.90159)) * r + (559.15552)) * r + (-106.42436)) * r + (-12.16777);
+    let sa4 = ((((-131.74287) * r + (297.43864)) * r + (-205.20542)) * r + (33.50452)) * r + (5.64701);
+    let sa = ((((sa4) * x + sa3) * x + sa2) * x + sa1) * x + sa0;
+    let sb0 = ((((5.67392) * r + (-14.42376)) * r + (13.27998)) * r + (-5.52927)) * r + (1.06042);
+    let sb1 = ((((-70.86227) * r + (160.99543)) * r + (-116.79044)) * r + (25.24926)) * r + (1.13779);
+    let sb2 = ((((186.53863) * r + (-403.06924)) * r + (258.95648)) * r + (-28.75303)) * r + (-13.19058);
+    let sb3 = ((((-178.92697) * r + (369.21740)) * r + (-209.20289)) * r + (-0.82079)) * r + (19.35740);
+    let sb4 = ((((57.33620) * r + (-112.13485)) * r + (53.25847)) * r + (10.02422)) * r + (-8.38279);
+    let sb = ((((sb4) * x + sb3) * x + sb2) * x + sb1) * x + sb0;
+    return vec2<f32>(max(sa, 0.0), max(sb, 0.0));
+}
+
+fn hlfs_environment_lobe(cos_o: f32, roughness: f32, f0: vec3<f32>) -> vec3<f32> {
+    let split = hlfs_environment_split_sum(cos_o, roughness);
+    let single = f0 * split.x + split.y;
+    let ems = max(1.0 - (split.x + split.y), 0.0);
+    let f_avg = f0 + (vec3<f32>(1.0) - f0) / 21.0;
+    return single + single * f_avg * ems / (vec3<f32>(1.0) - f_avg * ems);
+}
+
 fn specular_modulation(s: Surface) -> vec3<f32> {
-    // The engine's analytic split-sum DFG fit factors view angle and roughness
-    // out of the filtered specular signal along with the material reflectance.
-    let c0=vec4<f32>(-1.0,-0.0275,-0.572,0.022);
-    let c1=vec4<f32>(1.0,0.0425,1.04,-0.04);
-    let r=s.roughness*c0+c1;
-    let a004=min(r.x*r.x,exp2(-9.28*max(dot(s.normal,s.view),0.0)))*r.x+r.y;
-    let ab=vec2<f32>(-1.04,1.04)*a004+r.zw;
-    return max(s.f0*ab.x+ab.y,vec3<f32>(0.01));
+    // The filtered specular signal's view angle and roughness factor out
+    // with the material reflectance, as the deferred and ray paths apply it.
+    return max(hlfs_environment_lobe(max(dot(s.normal,s.view),0.0),s.roughness,s.f0),vec3<f32>(0.01));
 }
 fn surface_at(pixel: vec2<u32>) -> Surface {
     let p=vec2<i32>(pixel);
