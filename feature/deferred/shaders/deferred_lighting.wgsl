@@ -5,6 +5,7 @@
 //!use sky_table
 //!use surface_ambient
 //!use frame_indirect_specular
+//!use frame_indirect_occlusion
 //!use light_list
 //!use light_incidence
 //!use shadow_atlas
@@ -57,6 +58,15 @@ struct Globals {
     pixel_count: u32,
     // How far contact shadows march (m; 0: none).
     contact_reach: f32,
+    // 1 while another pass paints the debug mode into the G-buffer albedo
+    // (`RenderPass::debug_view_unlit`): the albedo is shown as it is.
+    unlit_albedo: u32,
+    // 1 when the primary sun's shadow is its traced visibility
+    // (`ShadowSettings::sun_mode`): where `sun_visibility` holds the sun's
+    // direction it is the sun's whole shadow, and no cascade is read.
+    sun_traced: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -156,6 +166,11 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 // visibility and yzw the sun's direction it holds for; zero where none is
 // published.
 @group(1) @binding(10) var sun_visibility: texture_2d<f32>;
+// The frame's indirect occlusion (`helio_frame_api::lighting::indirect_occlusion::
+// TEXTURE`): the screen-space visibility of the hemisphere and its bent
+// normal, the indirect diffuse's and the indirect specular's multiplier.
+// 1x1 where no pass writes it (nothing occluded).
+@group(1) @binding(11) var indirect_occlusion: texture_2d<f32>;
 
 // Group 2 – lights, shadows, environment (same as forward geometry pass)
 @group(2) @binding(0) var <storage, read> lights:          array<GpuLight>;
@@ -299,10 +314,82 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VSOut {
 
 // ── Shadow helpers ────────────────────────────────────────────────────────────
 
+// The plane of the surface a pixel shows, from the depth of its right and
+// lower neighbours: the geometric normal the G-buffer does not hold (it stores
+// the normal-mapped one). A shadow lookup takes the receiver plane from this:
+// a normal map's per-pixel tilt would otherwise change the depth bias from
+// pixel to pixel and shade a lit face with its own relief. Across a depth edge
+// (a neighbour far off the footprint of a pixel, or sky) the shading normal
+// stands in.
+// ── Sheen (SURFACE_FLAG_SHEEN) ───────────────────────────────────────────────
+// A cloth's fibres scatter light toward grazing angles. Charlie distribution
+// (Estevez and Kulla) with the Neubelt visibility, times the sheen colour.
+fn sheen_lobe(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32) -> f32 {
+    let NdL = max(dot(N, L), 0.0);
+    let NdV = max(dot(N, V), 1e-3);
+    let H = normalize(L + V);
+    let NdH = clamp(dot(N, H), 0.0, 1.0);
+    let alpha = max(roughness * roughness, 0.07);
+    let inv = 1.0 / alpha;
+    let sin2 = max(1.0 - NdH * NdH, 0.0078125);
+    let d = (2.0 + inv) * pow(sin2, inv * 0.5) / (2.0 * 3.14159265);
+    let v = 1.0 / (4.0 * (NdL + NdV - NdL * NdV));
+    return d * v * NdL;
+}
+// ── Clear coat (SURFACE_FLAG_CLEARCOAT) ──────────────────────────────────────
+// A dielectric layer (F0 0.04) over the base: GGX with Schlick Fresnel and the
+// Smith visibility, times its strength.
+fn coat_fresnel(cos_theta: f32) -> f32 {
+    let o = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let o2 = o * o;
+    return 0.04 + 0.96 * o2 * o2 * o;
+}
+fn coat_lobe(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32) -> f32 {
+    let NdL = max(dot(N, L), 0.0);
+    let NdV = max(dot(N, V), 1e-3);
+    let H = normalize(L + V);
+    let NdH = clamp(dot(N, H), 0.0, 1.0);
+    let a = max(roughness * roughness, 0.002);
+    let a2 = a * a;
+    let e = NdH * NdH * (a2 - 1.0) + 1.0;
+    let d = a2 / (3.14159265 * e * e);
+    let vis = 0.5 / (NdL * sqrt(NdV * NdV * (1.0 - a2) + a2) + NdV * sqrt(NdL * NdL * (1.0 - a2) + a2) + 1e-4);
+    return d * vis * coat_fresnel(clamp(dot(V, H), 0.0, 1.0)) * NdL;
+}
+// What the sheen layer reflects of light from every direction above (an
+// irradiance's factor): a fit to the Charlie lobe's directional albedo, low
+// head-on and rising toward the silhouette, lower for the sharper lobes.
+fn sheen_albedo(NdV: f32, roughness: f32) -> f32 {
+    let o = clamp(1.0 - NdV, 0.0, 1.0);
+    return mix(0.3, 0.9, o * o * o) * (0.5 + 0.5 * roughness);
+}
+
+fn surface_plane_normal(pix: vec2<i32>, world_pos: vec3<f32>, eye: vec3<f32>, fallback: vec3<f32>, screen_size: vec2<f32>) -> vec3<f32> {
+    let limit = 0.02 * length(world_pos - eye);
+    let max_pix = vec2<i32>(screen_size) - vec2<i32>(1);
+    let qx = min(pix + vec2<i32>(1, 0), max_pix);
+    let qy = min(pix + vec2<i32>(0, 1), max_pix);
+    let dx = textureLoad(gbuf_depth, qx, 0);
+    let dy = textureLoad(gbuf_depth, qy, 0);
+    if helio_is_sky(dx) || helio_is_sky(dy) { return fallback; }
+    let ux = (vec2<f32>(qx) + 0.5) / screen_size;
+    let uy = (vec2<f32>(qy) + 0.5) / screen_size;
+    let hx = cameras[0].view_proj_inv * vec4<f32>(ux.x * 2.0 - 1.0, 1.0 - ux.y * 2.0, dx, 1.0);
+    let hy = cameras[0].view_proj_inv * vec4<f32>(uy.x * 2.0 - 1.0, 1.0 - uy.y * 2.0, dy, 1.0);
+    let step_x = hx.xyz / hx.w - world_pos;
+    let step_y = hy.xyz / hy.w - world_pos;
+    if length(step_x) > limit || length(step_y) > limit { return fallback; }
+    let n = cross(step_y, step_x);
+    let n_len = length(n);
+    if n_len < 1e-12 { return fallback; }
+    // Facing the side the shading normal faces.
+    return select(-n, n, dot(n, fallback) >= 0.0) / n_len;
+}
+
 // The lights' filtering (`//!use shadow_filter`) from this view's eye and cascades.
 fn shadow_light(light_idx: u32) -> ShadowLight {
     let light = lights[light_idx];
-    return ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type);
+    return ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type, sun_penumbra(light.light_type, light.inner_angle));
 }
 fn light_transmittance(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     if !ENABLE_SHADOWS { return vec3<f32>(1.0); }
@@ -507,7 +594,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     // than the frame's indirect diffuse resolves is its publisher's
     // (`helio_frame_api::lighting::indirect_occlusion`), in the indirect
     // diffuse itself.
-    let ao_combined  = ao;
+    let ao_combined  = ao * indirect_occlusion_diffuse(
+        indirect_occlusion_load(indirect_occlusion, pix, N_host), albedo);
     if globals.debug_mode == 38u {
         let tile_x = u32(pix.x) / TILE_SIZE;
         let tile_y = u32(pix.y) / TILE_SIZE;
@@ -545,16 +633,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     }
 
     // ── Debug mode: bypass lighting ───────────────────────────────────────────
-    // Mode 1 (UV Grid) and Mode 2 (Texture Direct) show raw colors without lighting
     // Mode 3 (Lit without normal mapping) goes through normal lighting
     // Mode 4 (G-buffer readback test) shows albedo read from G-buffer without lighting
     // Mode 5 (World normals) remaps N from [-1,1] → [0,1] as RGB (R=+X, G=+Y, B=+Z)
-    // Mode 20 (VG triangle debug): per-face colour written into albedo by vg_gbuffer.wgsl
-    // Mode 21 (VG cluster colours) and modes 100..127 (virtual-geometry debug views):
-    // colours written into albedo by helio-pass-vg-shade's debug resolve
-    if globals.debug_mode == 1u || globals.debug_mode == 2u || globals.debug_mode == 4u
-    || globals.debug_mode == 20u || globals.debug_mode == 21u
-    || (globals.debug_mode >= 100u && globals.debug_mode < 128u) {
+    // `unlit_albedo`: a mode another pass painted into the albedo (UV grid,
+    // texture direct, virtual geometry and impostor views), shown as it is.
+    if globals.debug_mode == 4u || globals.unlit_albedo != 0u {
         return vec4<f32>(albedo, alpha);
     }
     if globals.debug_mode == 5u {
@@ -587,7 +671,11 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         eye       = (unmap * vec4<f32>(eye, 1.0)).xyz;
     }
 
-    // ── Debug mode 10: shadow factor heatmap ──────────────────────────────────
+    // The surface's own plane, for the shadow receivers.
+    var N_plane = N;
+    if !remapped { N_plane = surface_plane_normal(pix, world_pos, eye, N, screen_size); }
+
+    // ── Debug mode 10: shadow factor heatmap──────────────────────────────────
     // Shows shadow_factor() per light averaged across all lights.
     // White = fully lit, black = fully occluded.
     // Useful for verifying shadow atlas is filled and matrices are correct.
@@ -634,6 +722,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let has_subsurface = (surface_flags & SURFACE_FLAG_SUBSURFACE) != 0u;
     let low_specular   = (surface_flags & SURFACE_FLAG_LOW_SPECULAR) != 0u;
     let two_sided      = (surface_flags & SURFACE_FLAG_TWO_SIDED) != 0u;
+    let has_sheen      = (surface_flags & SURFACE_FLAG_SHEEN) != 0u;
+    let has_coat       = (surface_flags & SURFACE_FLAG_CLEARCOAT) != 0u;
 
     if globals.debug_mode == 15u {
         return vec4<f32>(sss_color, 1.0);
@@ -726,6 +816,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(clamp(sun_seen.x, 0.0, 1.0)), 1.0);
     }
     var Lo = vec3<f32>(0.0);
+    var Lo_sheen = vec3<f32>(0.0);
+    var Lo_coat = vec3<f32>(0.0);
     // The surface as the lighting takes it: in its content's space.
     var lit_surface = surface;
     lit_surface.normal = N;
@@ -765,13 +857,22 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             let back = dot(N, to_light_dir) < -1e-4;
             if back && !two_sided { continue; }
             let N_lit = select(N, -N, back);
+            let N_receiver = select(N_plane, -N_plane, back);
             // Local shadow maps are light-relative and can be sampled in
             // content space. Directional cascades and screen contact shadows
             // are built around the primary eye.
             var sf = 1.0;
             var transmit = vec3<f32>(1.0);
-            if !remapped {
-                sf = shadow_factor(light_idx, world_pos, N_lit, in.clip_pos.xy, globals.frame);
+            // The sun's traced visibility replaces its shadow maps.
+            var sun_is_traced = false;
+            if !remapped && light.light_type == 0u && globals.sun_traced != 0u
+                && dot(sun_seen.yzw, sun_seen.yzw) > 0.5 {
+                sun_is_traced = dot(normalize(sun_seen.yzw), -normalize(light.direction_outer.xyz)) > 0.99999;
+            }
+            if sun_is_traced {
+                sf = clamp(sun_seen.x, 0.0, 1.0);
+            } else if !remapped {
+                sf = shadow_factor(light_idx, world_pos, N_receiver, in.clip_pos.xy, globals.frame);
             } else if content_space == 0u && light.light_type != 0u {
                 sf = raster_shadow_factor(light_idx, world_pos, N_lit, in.clip_pos.xy);
             }
@@ -782,7 +883,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             if !remapped && light.light_type != 0u && i < 32u {
                 if tile_lights.source == LIGHT_LIST_BINNED { sf *= terrain_light_visibility(local_words, i); }
             }
-            if !remapped && light.light_type == 0u && i < MAX_LIGHTS_PER_TILE && dot(sun_seen.yzw, sun_seen.yzw) > 0.5 {
+            if !sun_is_traced && !remapped && light.light_type == 0u && i < MAX_LIGHTS_PER_TILE && dot(sun_seen.yzw, sun_seen.yzw) > 0.5 {
                 let light_direction = -normalize(light.direction_outer.xyz);
                 if dot(normalize(sun_seen.yzw), light_direction) > 0.99999 {
                     sf *= clamp(sun_seen.x, 0.0, 1.0);
@@ -799,6 +900,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             if !back && all(incidence.radiance < vec3<f32>(0.002)) { continue; }
             let visible = select(sf, mix(sf, 1.0, 0.3), has_subsurface && !back);
             Lo += transmit * bsdf_eval_prepared(lit, V, incidence.L) * incidence.radiance * visible;
+            if has_sheen {
+                Lo_sheen += transmit * sss_color * sheen_lobe(N, V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
+            }
+            if has_coat {
+                Lo_coat += transmit * sss_color.x * coat_lobe(N, V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
+            }
         }
     }
 
@@ -865,6 +972,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         return vec4<f32>(gi_weight, 0.0, 0.0, 1.0);
     }
 
+    // The sheen layer's share of the ambient light.
+    var sheen_extra = vec3<f32>(0.0);
+    if has_sheen {
+        let sheen_irradiance = mix(
+            surface_ambient(world_pos - eye, N, globals.ambient_color.rgb * globals.ambient_intensity, content_space == 0u),
+            gi, gi_weight);
+        sheen_extra = sss_color * sheen_albedo(NdV, surface.subsurface_radius) * sheen_irradiance * ao_combined;
+    }
+
     // The sky's ambient or the frame's indirect diffuse (`hemi`).
     let ambient_final = hemi;
 
@@ -872,8 +988,28 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     // Direct light is dynamic for every surface; baked lighting contributes
     // indirect irradiance only, through the frame's indirect diffuse (above),
     // so nothing is counted twice and lights a bake did not see still light.
-    let lo_final  = Lo;
-    let indirect  = ambient_final * ao_combined;
+    // The sheen layer lies over the base: the base keeps what the layer does
+    // not reflect (energy conservation: the largest channel of the sheen
+    // colour times its directional albedo).
+    var sheen_keep = 1.0;
+    if has_sheen {
+        sheen_keep = 1.0 - max(sss_color.r, max(sss_color.g, sss_color.b)) * sheen_albedo(NdV, surface.subsurface_radius);
+    }
+    // The coat reflects its Fresnel share of the light; the base keeps the rest.
+    var coat_extra = vec3<f32>(0.0);
+    if has_coat {
+        let fc = coat_fresnel(NdV) * sss_color.x;
+        sheen_keep = 1.0 - fc;
+        // The coat's reflection of the ambient light along the mirror direction
+        // (the sky or the probes' irradiance there; the environment cube is
+        // the reflection pass's, not this one's).
+        let coat_irradiance = mix(
+            surface_ambient(world_pos - eye, reflect(-V, N), globals.ambient_color.rgb * globals.ambient_intensity, content_space == 0u),
+            gi, gi_weight);
+        coat_extra = coat_irradiance * fc * ao_combined;
+    }
+    let lo_final  = Lo * sheen_keep + Lo_sheen + Lo_coat;
+    let indirect  = ambient_final * ao_combined * sheen_keep;
     var color     = lo_final + indirect;
     if globals.debug_mode == 22u {
         return vec4<f32>(lo_final, 1.0);
@@ -888,6 +1024,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         return vec4<f32>(emissive + sss_transmission, 1.0);
     }
     color        += emissive;               // emissive from G-buffer
+    color        += sheen_extra + coat_extra;
     color        += sss_transmission;       // SSS rim glow
     // Transmission is added by fs_reflection (additive, like reflections).
 
@@ -918,7 +1055,7 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
     }
 
     // These modes replace lighting with another diagnostic in fs_main.
-    if globals.debug_mode == 1u || globals.debug_mode == 2u
+    if globals.unlit_albedo != 0u
         || globals.debug_mode == 4u || globals.debug_mode == 5u
         || globals.debug_mode == 6u || globals.debug_mode == 7u
         || globals.debug_mode == 8u || globals.debug_mode == 9u
@@ -934,8 +1071,6 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         || globals.debug_mode == 37u || globals.debug_mode == 38u
         || globals.debug_mode == 34u || globals.debug_mode == 35u
         || globals.debug_mode == 36u || globals.debug_mode == 39u
-        || (globals.debug_mode >= 100u && globals.debug_mode < 128u)
-        || globals.debug_mode == 20u || globals.debug_mode == 21u
         || globals.debug_mode == 32u || globals.debug_mode == 33u
         || globals.debug_mode == 50u || globals.debug_mode == 51u
         || globals.debug_mode == 52u {
@@ -979,8 +1114,7 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
     let R = reflect(-V, N);
     // What the specular lobe makes of radiance arriving along it (the split
     // sum): the probes' and every layer's radiance alike.
-    let env_brdf = bsdf_environment_split_sum(NdV, roughness);
-    let lobe = F0 * env_brdf.x + env_brdf.y;
+    let lobe = bsdf_environment_lobe(NdV, roughness, F0);
 
     var spec_ind = vec3<f32>(0.0);
     if globals.enable_env_reflections != 0u {
@@ -999,7 +1133,9 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         spec_ind = spec_ind * (1.0 - planar_hit.a) + planar_hit.rgb * lobe;
     }
 
-    let contribution = spec_ind * ao_combined;
+    let occlusion = indirect_occlusion_load(indirect_occlusion, pix, N_host);
+    let R_host = reflect(-normalize(cameras[0].position_near.xyz - world_pos_host), N_host);
+    let contribution = spec_ind * ao_combined * indirect_specular_occlusion(occlusion, R_host, roughness);
     var added = vec3<f32>(0.0);
     if all(vec2<u32>(pix) < textureDimensions(transmission)) {
         added = textureLoad(transmission, pix, 0).rgb;

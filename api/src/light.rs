@@ -37,7 +37,9 @@ pub const MAX_DIRECTIONAL_LIGHTS: usize = 32;
 pub struct DirectionalLight {
     /// Unit direction toward the light (xyz), and 1.
     pub toward: [f32; 4],
-    /// Linear RGB colour times intensity (xyz).
+    /// Linear RGB colour times intensity (xyz), and the tangent of the
+    /// angular radius of the disk its shadow takes (w: 0 a point source, a
+    /// hard edge; negative: the light casts no shadow).
     pub radiance: [f32; 4],
     /// Its emitter disk (the light's flare words): angular radius, brightness,
     /// texture kind, enabled.
@@ -133,7 +135,9 @@ pub struct GpuLight {
     pub shadow_index: u32,
     /// LightType discriminant
     pub light_type: u32,
-    /// Spot inner cos angle
+    /// Spot inner cos angle. A directional light has no cone: it carries the
+    /// tangent of its disk's angular radius here (0 is a point source), which
+    /// sizes its shadow's penumbra (`sun_penumbra`, shadow filter snippet).
     pub inner_angle: f32,
     /// Shadow-intent flags (name retained for source/ABI compatibility).
     /// Bit 0 marks explicit RT intent; bit 1 enables RT shadows. When bit 0 is

@@ -29,13 +29,14 @@ pub use gpu_types::*;
 /// Sampled textures visible to each deferred-light fragment entry point
 /// (their pipeline layouts; a test counts them).
 ///
-/// Base lighting uses nine G-buffer inputs (the depth and the sun's
-/// visibility included) and four scene textures (the dynamic and static
+/// Base lighting uses ten G-buffer inputs (the depth, the sun's
+/// visibility and the indirect occlusion included) and four scene textures (the dynamic and static
 /// shadow atlases, the IES profiles, the shadow transmittance). Reflection
-/// composition uses five G-buffer inputs, the environment cubes, two
+/// composition uses six G-buffer inputs (the indirect occlusion
+/// included), the environment cubes, two
 /// indirect-specular layers and the transmission.
-pub const BASE_SAMPLED_TEXTURE_COUNT: u32 = 13;
-pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 9;
+pub const BASE_SAMPLED_TEXTURE_COUNT: u32 = 14;
+pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 10;
 const _: () = assert!(BASE_SAMPLED_TEXTURE_COUNT <= 16);
 const _: () = assert!(REFLECTION_SAMPLED_TEXTURE_COUNT <= 16);
 
@@ -50,6 +51,7 @@ const SHADER_SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     SKY_TABLE_SNIPPET,
     helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
     helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
+    helio_frame_api::lighting::indirect_occlusion::SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
     helio_light_api::SHADOW_ATLAS_SNIPPET,
     helio_light_api::SHADOW_LOOKUP_SNIPPET,
@@ -89,6 +91,13 @@ struct DeferredGlobals {
     pixel_count: u32,
     /// How far contact shadows march (m; 0: none).
     contact_reach: f32,
+    /// 1 while another pass paints the debug mode into the G-buffer albedo.
+    unlit_albedo: u32,
+    /// 1 when the primary sun's shadow is the traced visibility
+    /// (`ShadowSettings::sun_mode`): a pixel whose sun visibility holds the
+    /// sun's direction takes it as the sun's shadow and reads no cascade.
+    sun_traced: u32,
+    _pad: [u32; 2],
 }
 
 pub struct DeferredLightPass {
@@ -98,6 +107,7 @@ pub struct DeferredLightPass {
     globals_buf: wgpu::Buffer,
     shadow_config_buf: wgpu::Buffer,
     contact_reach: f32,
+    sun_traced: bool,
     bgl_0: wgpu::BindGroupLayout,
     fallback_shadow_caster_counts: wgpu::Buffer,
     /// A zeroed `SkyFrame`: no atmosphere, bound until one publishes.
@@ -166,6 +176,8 @@ pub struct DeferredLightPass {
     ies_profiles: Option<wgpu::TextureView>,
     ies_sampler: wgpu::Sampler,
     pub debug_mode: u32,
+    /// [`RenderPass::set_unlit_debug_view`].
+    unlit_debug_view: bool,
     /// Most recently completed GPU duration for this pass.
     measured_lighting_ms: f32,
     /// Whether the environment cubemap contributes indirect specular.
@@ -713,7 +725,9 @@ impl DeferredLightPass {
             ies_profiles: None,
             ies_sampler,
             contact_reach: helio_light_api::ShadowSettings::default().contact_distance,
+            sun_traced: false,
             debug_mode: 0,
+            unlit_debug_view: false,
             measured_lighting_ms: 0.0,
             enable_env_reflections: false,
         }
@@ -741,6 +755,12 @@ impl DeferredLightPass {
     /// Set shadow quality at runtime (zero CPU cost per frame, one-time buffer write).
     /// How far the contact shadows of lights that cast them march (m; 0:
     /// none).
+    /// Whether the primary sun's shadow is the traced sun visibility
+    /// (`ShadowSettings::sun_mode`, built with the pass that traces it).
+    pub fn set_sun_traced(&mut self, traced: bool) {
+        self.sun_traced = traced;
+    }
+
     pub fn set_contact_reach(&mut self, metres: f32) {
         self.contact_reach = metres.max(0.0);
     }
@@ -801,6 +821,7 @@ impl RenderPass for DeferredLightPass {
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
         builder.read_optional(helio_light_api::REMAPPED_TILE_LIGHTS);
+        builder.read_optional(helio_frame_api::lighting::indirect_occlusion::TEXTURE);
         builder.write_color_raw(
             helio_frame_api::color::SCENE_COLOR,
             self.pre_aa_format,
@@ -853,6 +874,9 @@ impl RenderPass for DeferredLightPass {
             measured_lighting_ms: self.measured_lighting_ms,
             pixel_count: ctx.width.saturating_mul(ctx.height).max(1),
             contact_reach: self.contact_reach,
+            unlit_albedo: u32::from(self.unlit_debug_view),
+            sun_traced: u32::from(self.sun_traced),
+            _pad: [0; 2],
         };
         ctx.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         Ok(())
@@ -929,6 +953,11 @@ impl RenderPass for DeferredLightPass {
             .texture_binding(SUN_VISIBILITY)
             .or_else(|| ctx.registry.texture_binding(DIRECTIONAL_VISIBILITY))
             .unwrap_or(&self.fallback_ssr_view);
+        // The frame's indirect occlusion; the 1x1 stand-in reads as nothing occluded.
+        let occlusion_view = ctx
+            .registry
+            .texture_binding(helio_frame_api::lighting::indirect_occlusion::TEXTURE)
+            .unwrap_or(&self.fallback_ssr_view);
 
         let gbuffer_key: Vec<wgpu::TextureView> = [
             gbuffer.views[0],
@@ -940,6 +969,7 @@ impl RenderPass for DeferredLightPass {
             sss_view,
             extra_view,
             directional_visibility_view,
+            occlusion_view,
         ]
         .into_iter()
         .cloned()
@@ -964,6 +994,7 @@ impl RenderPass for DeferredLightPass {
                     // Extra surface data (binding 9)
                     texture_view_entry(9, extra_view),
                     texture_view_entry(10, directional_visibility_view),
+                    texture_view_entry(11, occlusion_view),
                 ],
             }));
             self.bind_group_1_key = Some(gbuffer_key);
@@ -975,6 +1006,7 @@ impl RenderPass for DeferredLightPass {
             gbuffer.views[3],
             ctx.depth,
             surface_view,
+            occlusion_view,
         ]
         .into_iter()
         .cloned()
@@ -993,6 +1025,7 @@ impl RenderPass for DeferredLightPass {
                             resource: wgpu::BindingResource::TextureView(ctx.depth),
                         },
                         texture_view_entry(7, surface_view),
+                        texture_view_entry(11, occlusion_view),
                     ],
                 }));
             self.reflection_bind_group_1_key = Some(reflection_gbuffer_key);
@@ -1356,6 +1389,10 @@ impl RenderPass for DeferredLightPass {
         self.debug_mode = mode;
     }
 
+    fn set_unlit_debug_view(&mut self, unlit: bool) {
+        self.unlit_debug_view = unlit;
+    }
+
     fn debug_views(&self) -> &'static [DebugViewDescriptor] {
         static VIEWS: &[DebugViewDescriptor] = &[
             DebugViewDescriptor {
@@ -1691,6 +1728,8 @@ fn base_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
         // Extra surface data: roughness_aniso_x, roughness_aniso_y, aniso_rotation, bitcast<f32>(flags) (Rgba16Float)
         texture_entry(9, wgpu::TextureSampleType::Float { filterable: false }),
         texture_entry(10, wgpu::TextureSampleType::Float { filterable: false }),
+        // The frame's indirect occlusion (binding 11)
+        texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
     ]
 }
 
@@ -1787,6 +1826,7 @@ fn reflection_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
             count: None,
         },
         texture_entry(7, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
     ]
 }
 

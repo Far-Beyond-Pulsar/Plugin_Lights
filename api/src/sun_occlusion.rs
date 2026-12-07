@@ -1,6 +1,6 @@
 //! The sun's occlusion by terrain that does not draw into the shadow maps
 //! (voxel terrain, which is traced, not rasterised): a virtual clipmap of
-//! orthographic depth pages along the sun, as Unreal's virtual shadow maps
+//! orthographic depth pages along the sun, as another engine's virtual shadow maps
 //! page a directional light. Level k's texels are 2^k of the finest wide,
 //! each level a window of pages around the eye; only pages a reader asked
 //! for are traced, into physical pages of one atlas, and kept until the
@@ -50,12 +50,33 @@ pub const SUN_OCCLUSION_PAGES_BYTES: u64 =
 /// Texel format of the atlas.
 pub const SUN_OCCLUSION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 
+/// Bytes of a request bitmap: a bit a page of each level's window.
+pub const SUN_OCCLUSION_REQUEST_BYTES: u64 =
+    (SUN_OCCLUSION_LEVELS as u64) * (SUN_OCCLUSION_WINDOW as u64) * (SUN_OCCLUSION_WINDOW as u64) / 8;
+/// The bit of page `page` (the window's coordinates, from 0) of level
+/// `level` in a request bitmap.
+pub const fn sun_occlusion_request_bit(level: usize, page: [u32; 2]) -> usize {
+    (level * SUN_OCCLUSION_WINDOW as usize + page[1] as usize) * SUN_OCCLUSION_WINDOW as usize
+        + page[0] as usize
+}
+
 /// Marker opting a shader into [`SUN_OCCLUSION_SNIPPET`].
 pub const SUN_OCCLUSION_MARKER: &str = "//!use sun_occlusion";
 /// `SunOcclusionFrame` and `sun_occlusion(p, n, footprint)`
 /// (`sun_occlusion.wgsl`).
 pub const SUN_OCCLUSION_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!(SUN_OCCLUSION_MARKER, "sun_occlusion.wgsl");
+
+/// Marker opting a shader into [`SUN_OCCLUSION_REQUESTS_SNIPPET`] (after
+/// `sun_occlusion`).
+pub const SUN_OCCLUSION_REQUESTS_MARKER: &str = "//!use sun_occlusion_requests";
+/// `sun_occlusion_request(p, footprint)` (`sun_occlusion_requests.wgsl`): sets
+/// the request bits of the pages a point reads; the reader binds
+/// `sun_requests`.
+pub const SUN_OCCLUSION_REQUESTS_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+    SUN_OCCLUSION_REQUESTS_MARKER,
+    "sun_occlusion_requests.wgsl"
+);
 
 /// A level of a [`SunOcclusionEpoch`]: the eye's texel in it, counted from
 /// the epoch's anchor along right and down, as a whole texel and the
@@ -155,6 +176,43 @@ pub struct SunOcclusionRead {
     pub frac: [f32; 2],
     /// The epoch's direction to the sun.
     pub sun: [f32; 3],
+}
+
+impl SunOcclusionFrame {
+    /// As `sun_occlusion_request`: the request bits (`sun_occlusion_request_bit`)
+    /// of the pages camera-relative `p` reads at `footprint` (m) in the
+    /// current epoch; none without one.
+    pub fn request_bits(&self, p: [f32; 3], footprint: f32) -> Vec<usize> {
+        let epoch = &self.epochs[0];
+        let finest = self.info[0];
+        let levels = self.info[1] as usize;
+        if epoch.right[3] == 0.0 || finest <= 0.0 || levels == 0 {
+            return Vec::new();
+        }
+        let level = sun_occlusion_level(finest, levels, footprint);
+        let l = epoch.levels[level];
+        let texel = finest * (level as f32).exp2();
+        let dot = |a: [f32; 4]| a[0] * p[0] + a[1] * p[1] + a[2] * p[2];
+        let c = [dot(epoch.right) / texel + l.frac[0], dot(epoch.down) / texel + l.frac[1]];
+        let whole = c.map(f32::floor);
+        let frac = [c[0] - whole[0], c[1] - whole[1]];
+        let at = [l.texel[0] + whole[0] as i32, l.texel[1] + whole[1] as i32];
+        let base = [0, 1].map(|k| at[k] + if frac[k] < 0.5 { -1 } else { 0 });
+        let shift = SUN_OCCLUSION_PAGE.trailing_zeros();
+        let side = SUN_OCCLUSION_WINDOW as i32;
+        let eye = l.texel.map(|t| t >> shift);
+        let lo = [0, 1].map(|k| (base[k] >> shift) - eye[k] + side / 2);
+        let hi = [0, 1].map(|k| ((base[k] + 1) >> shift) - eye[k] + side / 2);
+        let mut bits = Vec::new();
+        for y in lo[1]..=hi[1] {
+            for x in lo[0]..=hi[0] {
+                if x >= 0 && y >= 0 && x < side && y < side {
+                    bits.push(sun_occlusion_request_bit(level, [x as u32, y as u32]));
+                }
+            }
+        }
+        bits
+    }
 }
 
 impl SunOcclusionSnapshot {

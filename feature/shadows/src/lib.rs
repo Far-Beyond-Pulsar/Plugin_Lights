@@ -2,6 +2,8 @@
 use bytemuck::{Pod, Zeroable};
 use helio_core::{CommandRecorder, PassContext, PrepareContext, RenderPass, Result as HelioResult};
 pub mod feature;
+pub mod sun_page_requests;
+pub mod sun_rays;
 pub use feature::ShadowViewsFeature;
 // The lights' contract (matrices, budget, settings, flags) is the api's.
 use helio_light_api::*;

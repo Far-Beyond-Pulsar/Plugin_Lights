@@ -53,3 +53,44 @@ fn light_forward(
     }
     return lit;
 }
+
+// The direct light of `light_forward`, with the specular lobe apart from the
+// rest: a blended surface keeps its highlights at full strength whatever its
+// opacity (a clear pane is glossy), and scales only the diffuse by it.
+struct ForwardLight {
+    diffuse:  vec3<f32>,
+    specular: vec3<f32>,
+}
+
+fn light_forward_split(
+    frag_xy:     vec2<f32>,
+    num_tiles_x: u32,
+    world_pos:   vec3<f32>,
+    N:           vec3<f32>,
+    V:           vec3<f32>,
+    F0:          vec3<f32>,
+    albedo:      vec3<f32>,
+    roughness:   f32,
+    metallic:    f32,
+) -> ForwardLight {
+    let tile = light_tile_index(frag_xy, num_tiles_x);
+    let count = min(tile_light_counts[tile], LIGHT_MAX_PER_TILE);
+    var out: ForwardLight;
+    out.diffuse = vec3<f32>(0.0);
+    out.specular = vec3<f32>(0.0);
+    var surface = surface_data(albedo, N, roughness, metallic, vec3<f32>(0.0));
+    surface.specular_f0 = F0;
+    var gloss = surface;
+    gloss.albedo = vec4<f32>(0.0, 0.0, 0.0, gloss.albedo.a);
+    for (var i = 0u; i < count; i++) {
+        let light = lights[tile_light_lists[tile * LIGHT_MAX_PER_TILE + i]];
+        let incidence = light_arrival(light, world_pos);
+        if all(incidence.radiance < vec3<f32>(0.002)) { continue; }
+        let visible = incidence.radiance * light_visibility(light, world_pos, N, frag_xy);
+        let full = bsdf_eval(surface, V, incidence.L);
+        let spec = bsdf_eval(gloss, V, incidence.L);
+        out.diffuse += max(full - spec, vec3<f32>(0.0)) * visible;
+        out.specular += spec * visible;
+    }
+    return out;
+}

@@ -27,6 +27,8 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_light_api::CONTACT_SHADOW_SNIPPET,
     helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
     helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
+    helio_frame_api::lighting::indirect_occlusion::SNIPPET,
+    helio_frame_api::rays::RAY_TRANSMISSION_SNIPPET,
 ];
 
 /// The lights' shadow shaders as their passes build them. (What casts into
@@ -40,6 +42,8 @@ fn production_shadow_shaders_validate() {
     for path in [
         "shadows/shaders/shadow_casters.wgsl",
         "shadows/shaders/shadow_matrices.wgsl",
+        "shadows/shaders/sun_rays.wgsl",
+        "cull/shaders/directional_lights.wgsl",
         "deferred/shaders/deferred_lighting.wgsl",
         "cull/shaders/light_cull.wgsl",
     ] {
@@ -60,6 +64,37 @@ fn production_shadow_shaders_validate() {
         "HLFS raster fallback",
         &helio_core::shader::resolve_with(&source, SNIPPETS),
     );
+}
+
+/// Every reader that builds a `ShadowLight` takes the disk's size from the
+/// one rule (`sun_penumbra`), so the deferred, HLFS and forward lookups agree.
+#[test]
+fn every_shadow_light_takes_its_penumbra_from_one_rule() {
+    let lights = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut seen = 0;
+    for path in [
+        "deferred/shaders/deferred_lighting.wgsl",
+        "hlfs/shaders/shadows.wgsl",
+        "../api/src/shaders/forward_shadows.wgsl",
+    ] {
+        let source = std::fs::read_to_string(lights.join(path)).unwrap();
+        for line in source.lines().filter(|l| l.contains("ShadowLight(")) {
+            if line.contains("fn ") {
+                continue;
+            }
+            seen += 1;
+            assert!(
+                line.contains("sun_penumbra(light.light_type, light.inner_angle)"),
+                "{path}: {line}"
+            );
+        }
+    }
+    assert_eq!(seen, 3);
+    let filter = include_str!("../../../api/src/shaders/shadow_filter.wgsl");
+    assert!(filter.contains("fn sun_penumbra(light_type: u32, inner_angle: f32)"));
+    // The disk path is the quality's own taps, not its own constants.
+    assert!(filter.contains("shadow_config.pcss_blocker_samples"));
+    assert!(filter.contains("shadow_config.pcss_filter_samples"));
 }
 
 #[test]

@@ -14,7 +14,11 @@ fn cs_directional_lights() {
         if light_is_sun(light) {
             directional.lights[count] = DirectionalLight(
                 vec4<f32>(-normalize(light.direction_outer.xyz), 1.0),
-                vec4<f32>(light.color_intensity.rgb * light.color_intensity.w, 0.0),
+                // w: the shadow's penumbra, the tangent of the sun's angular
+                // radius (`ShadowLight::penumbra`); -1 for a sun that casts
+                // no shadow.
+                vec4<f32>(light.color_intensity.rgb * light.color_intensity.w,
+                          select(-1.0, max(light.inner_angle, 0.0), light_casts_shadows(light))),
                 vec4<f32>(
                     light.flare_scale,
                     light.flare_intensity,

@@ -19,7 +19,7 @@
 // both atlases.
 fn shadow_light(id: u32) -> ShadowLight {
     let light = lights[id];
-    return ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type);
+    return ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type, sun_penumbra(light.light_type, light.inner_angle));
 }
 fn compare_shadow_atlases(uv: vec2<f32>, layer: u32, depth_ref: f32) -> f32 {
     return min(budget_compare(shadow_atlas, shadow_sampler, uv, layer, depth_ref, 32u),

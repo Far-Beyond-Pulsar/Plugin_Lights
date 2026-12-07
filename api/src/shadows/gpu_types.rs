@@ -31,19 +31,43 @@ pub struct GpuShadowMatrix {
 /// `helio-pass-shadow-matrix/shaders/shadow_matrices.wgsl`.
 pub const CSM_SPLITS: [f32; 4] = [16.0, 80.0, 300.0, 1400.0];
 
+/// Fraction of a split distance over which receivers cross-fade between
+/// adjacent cascades (`SHADOW_CSM_BLEND_ZONE` of the lookup).
+pub const CSM_BLEND_ZONE: f32 = 0.1;
+
+/// The nearest distance from the eye at which a receiver reads sun cascade
+/// `cascade` (`shadow_csm_select`): 0 for the first. What is drawn into the
+/// cascade is never read by a receiver nearer than this.
+pub fn csm_nearest_receiver(cascade: usize) -> f32 {
+    match cascade {
+        1..=3 => CSM_SPLITS[cascade - 1] * (1.0 - 0.5 * CSM_BLEND_ZONE),
+        _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod csm_tests {
+    #[test]
+    fn the_lookup_blends_over_the_same_zone() {
+        let lookup = include_str!("../shaders/shadow_lookup.wgsl");
+        let line = format!("const SHADOW_CSM_BLEND_ZONE: f32 = {:?};", super::CSM_BLEND_ZONE);
+        assert!(lookup.contains(&line));
+    }
+}
+
 /// Shadow quality presets for runtime configuration.
 ///
 /// The Vogel disk uses a stable per-pixel hash so noise is static across
 /// frames and TAA can accumulate it effectively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowQuality {
-    /// 8-sample PCF, no PCSS — low-end / mobile
+    /// 8-sample PCF for local lights, 4 blocker / 4 filter taps for the sun: low-end / mobile
     Low,
-    /// 12-sample PCF, no PCSS — mid-tier default
+    /// 12-sample PCF, 8 blocker / 8 filter taps: mid-tier default
     Medium,
-    /// 12-sample PCF + PCSS 8 blocker / 16 filter — high-end PC
+    /// 12-sample PCF, 8 blocker / 16 filter taps: high-end PC
     High,
-    /// 16-sample PCF + PCSS 16 blocker / 32 filter — cinematic
+    /// 16-sample PCF, 16 blocker / 32 filter taps: cinematic
     Ultra,
 }
 
@@ -55,9 +79,7 @@ pub struct CascadeConfig {
     pub split_distance: f32,
     /// PCF filter radius (texels in shadow atlas)
     pub filter_radius: f32,
-    /// PCSS light size (meters, 0.0 = disable PCSS for this cascade)
-    pub pcss_light_size: f32,
-    pub _pad: f32,
+    pub _pad: [f32; 2],
 }
 
 /// Global shadow configuration (96 bytes, GPU uniform).
@@ -69,13 +91,12 @@ pub struct CascadeConfig {
 pub struct ShadowConfig {
     /// Per-cascade settings (4 cascades × 16 bytes = 64 bytes)
     pub cascades: [CascadeConfig; 4],
-    /// Global PCSS toggle (0 = PCF only, 1 = PCSS enabled)
-    pub enable_pcss: u32,
-    /// Blocker search sample count (8-16 recommended)
+    pub _pad: u32,
+    /// The sun's blocker search sample count (8-16 recommended)
     pub pcss_blocker_samples: u32,
-    /// PCSS filter sample count (16-32 recommended)
+    /// The sun's penumbra filter sample count (16-32 recommended)
     pub pcss_filter_samples: u32,
-    /// Standard PCF sample count (non-PCSS path). Quality-driven.
+    /// Point and spot light PCF sample count. Quality-driven.
     /// Low=4, Medium=8, High=12, Ultra=16
     pub pcf_sample_count: u32,
 }
@@ -95,29 +116,25 @@ impl ShadowConfig {
                     CascadeConfig {
                         split_distance: 16.0,
                         filter_radius: 1.0,
-                        pcss_light_size: 0.0, // No PCSS
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
                     CascadeConfig {
                         split_distance: 80.0,
                         filter_radius: 1.5,
-                        pcss_light_size: 0.0,
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
                     CascadeConfig {
                         split_distance: 300.0,
                         filter_radius: 2.0,
-                        pcss_light_size: 0.0,
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
                     CascadeConfig {
                         split_distance: 1400.0,
                         filter_radius: 3.0,
-                        pcss_light_size: 0.0,
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
-                ],
-                enable_pcss: 0,
+                ],
+                _pad: 0,
                 pcss_blocker_samples: 4,
                 pcss_filter_samples: 4,
                 pcf_sample_count: 8,
@@ -127,29 +144,25 @@ impl ShadowConfig {
                     CascadeConfig {
                         split_distance: 16.0,
                         filter_radius: 1.5,
-                        pcss_light_size: 0.0, // No PCSS
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
                     CascadeConfig {
                         split_distance: 80.0,
                         filter_radius: 2.0,
-                        pcss_light_size: 0.0,
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
                     CascadeConfig {
                         split_distance: 300.0,
                         filter_radius: 2.5,
-                        pcss_light_size: 0.0,
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
                     CascadeConfig {
                         split_distance: 1400.0,
                         filter_radius: 3.5,
-                        pcss_light_size: 0.0,
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
-                ],
-                enable_pcss: 0,
+                ],
+                _pad: 0,
                 pcss_blocker_samples: 8,
                 pcss_filter_samples: 8,
                 pcf_sample_count: 12,
@@ -159,29 +172,25 @@ impl ShadowConfig {
                     CascadeConfig {
                         split_distance: 16.0,
                         filter_radius: 2.0,
-                        pcss_light_size: 2.0, // PCSS enabled
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
                     CascadeConfig {
                         split_distance: 80.0,
                         filter_radius: 2.5,
-                        pcss_light_size: 4.0,
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
                     CascadeConfig {
                         split_distance: 300.0,
                         filter_radius: 3.0,
-                        pcss_light_size: 8.0,
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
                     CascadeConfig {
                         split_distance: 1400.0,
                         filter_radius: 4.0,
-                        pcss_light_size: 16.0,
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
-                ],
-                enable_pcss: 1,
+                ],
+                _pad: 0,
                 pcss_blocker_samples: 8,
                 pcss_filter_samples: 16,
                 pcf_sample_count: 12,
@@ -191,29 +200,25 @@ impl ShadowConfig {
                     CascadeConfig {
                         split_distance: 16.0,
                         filter_radius: 2.5,
-                        pcss_light_size: 2.0, // PCSS enabled
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
                     CascadeConfig {
                         split_distance: 80.0,
                         filter_radius: 3.0,
-                        pcss_light_size: 4.0,
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
                     CascadeConfig {
                         split_distance: 300.0,
                         filter_radius: 3.5,
-                        pcss_light_size: 8.0,
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
                     CascadeConfig {
                         split_distance: 1400.0,
                         filter_radius: 4.5,
-                        pcss_light_size: 16.0,
-                        _pad: 0.0,
+                        _pad: [0.0; 2],
                     },
-                ],
-                enable_pcss: 1,
+                ],
+                _pad: 0,
                 pcss_blocker_samples: 16,
                 pcss_filter_samples: 32,
                 pcf_sample_count: 16,

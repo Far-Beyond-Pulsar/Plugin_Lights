@@ -86,9 +86,41 @@ pub struct LightSourceRow {
     pub ies_angle_offset: f32,
 }
 
+/// The widest angular radius, in degrees, a directional light's shadow takes.
+pub const MAX_SUN_ANGULAR_RADIUS_DEGREES: f32 = 10.0;
+/// The angular radius of the real sun's disk, in degrees (0.53 across): what a
+/// directional light with no authored radius (0) shadows with.
+pub const SUN_ANGULAR_RADIUS_DEGREES: f32 = 0.2679;
+
+/// A directional light's disk as its shadow reads it (WGSL `ShadowLight::
+/// penumbra`): the tangent of its angular radius, `source_radius` in degrees
+/// (0, unauthored: the real sun's), scaled by `shadow_softness` (0: a point
+/// source, a hard edge). Carried in `GpuLight::inner_angle`, which only a spot
+/// light's cone reads.
+pub fn sun_penumbra(light: &LightComponent) -> f32 {
+    let authored = light.attenuation.source_radius;
+    let softness = light.shadows.shadow_softness;
+    if !(authored.is_finite() && softness.is_finite()) || authored < 0.0 || softness <= 0.0 {
+        return 0.0;
+    }
+    let degrees = if authored == 0.0 {
+        SUN_ANGULAR_RADIUS_DEGREES
+    } else {
+        authored
+    };
+    degrees
+        .min(MAX_SUN_ANGULAR_RADIUS_DEGREES)
+        .to_radians()
+        .tan()
+        * softness.min(10.0)
+}
+
 impl LightSourceRow {
     pub fn of(light: &LightComponent) -> Self {
         let mut row: Self = bytemuck::cast(light.to_gpu_mirror().to_helio_gpu_light());
+        if light.general.light_type == super::LightType::Directional {
+            row.inner_angle = sun_penumbra(light);
+        }
         let rotation = light.advanced.rotation_offset.map(f32::to_radians);
         let local_direction =
             glam::Quat::from_euler(glam::EulerRot::XYZ, rotation[0], rotation[1], rotation[2])
@@ -147,6 +179,43 @@ pulsar_scenedb::pulsar_reflection::inventory::submit! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sun(source_radius: f32, softness: f32) -> LightComponent {
+        let mut light = LightComponent::default();
+        light.general.light_type = crate::LightType::Directional;
+        light.attenuation.source_radius = source_radius;
+        light.shadows.shadow_softness = softness;
+        light
+    }
+
+    #[test]
+    fn a_suns_default_radius_is_the_real_suns_and_zero_softness_a_point_source() {
+        let real = SUN_ANGULAR_RADIUS_DEGREES.to_radians().tan();
+        assert!((LightSourceRow::of(&sun(0.0, 1.0)).inner_angle - real).abs() < 1e-7);
+        assert_eq!(LightSourceRow::of(&sun(0.0, 0.0)).inner_angle, 0.0);
+        // A spot's cone is untouched by the sun's disk.
+        let mut spot = sun(5.0, 1.0);
+        spot.general.light_type = crate::LightType::Spot;
+        assert_eq!(
+            LightSourceRow::of(&spot).inner_angle,
+            spot.attenuation.inner_cone_angle.to_radians().cos()
+        );
+    }
+
+    #[test]
+    fn a_suns_radius_and_softness_set_the_penumbra_tangent() {
+        let real = LightSourceRow::of(&sun(0.2675, 1.0)).inner_angle;
+        assert!((real - 0.2675_f32.to_radians().tan()).abs() < 1e-7);
+        let doubled = LightSourceRow::of(&sun(0.2675, 2.0)).inner_angle;
+        assert!((doubled - 2.0 * real).abs() < 1e-7);
+        assert_eq!(LightSourceRow::of(&sun(0.2675, 0.0)).inner_angle, 0.0);
+        // The radius is bounded, and bad values are a hard edge.
+        let widest = LightSourceRow::of(&sun(90.0, 1.0)).inner_angle;
+        assert!((widest - MAX_SUN_ANGULAR_RADIUS_DEGREES.to_radians().tan()).abs() < 1e-7);
+        assert_eq!(LightSourceRow::of(&sun(f32::NAN, 1.0)).inner_angle, 0.0);
+        assert_eq!(LightSourceRow::of(&sun(-1.0, 1.0)).inner_angle, 0.0);
+        assert_eq!(LightSourceRow::of(&sun(1.0, f32::NAN)).inner_angle, 0.0);
+    }
 
     #[test]
     fn the_row_is_a_gpu_light_with_the_enabled_flag_in_its_padding() {

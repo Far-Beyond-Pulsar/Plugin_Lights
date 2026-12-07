@@ -23,7 +23,7 @@
 //! No passes: a kind that reads lights depends on this crate, never on the
 //! lights' feature crates. How others draw the line: Bevy's `bevy_pbr`
 //! exports its light and cluster structs and `#import`able WGSL to any
-//! crate shading against them; Unreal's light data is one renderer-owned
+//! crate shading against them; another engine's light data is one renderer-owned
 //! definition (`LightData.ush`) every shader includes. Here the owner is
 //! the lights plugin and the import is its snippet, so a change to a row
 //! lands in one file and every reader compiles against it. With

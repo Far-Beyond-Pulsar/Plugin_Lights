@@ -16,6 +16,11 @@
 const FACES_PER_LIGHT: u32 = 6u;
 const CSM_SPLITS: vec4f = vec4f(16.0, 80.0, 300.0, 1400.0);
 const SCENE_DEPTH: f32 = 4000.0;
+/// The step a cascade's eye moves in along the light's direction: far coarser
+/// than its lattice across it, since it decides only the depth a texel stores
+/// (the range reaches SCENE_DEPTH to either side), not which texels the
+/// cascade holds or how fine they are.
+const CASCADE_ALONG_STEP: f32 = SCENE_DEPTH / 8.0;
 
 // ── Input/Output structs ──────────────────────────────────────────────────────
 
@@ -37,8 +42,9 @@ struct ShadowMatrixParams {
 @group(0) @binding(1) var<storage, read_write> shadow_matrices: array<LightMatrix>;
 @group(0) @binding(2) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(3) var<uniform>             params:         ShadowMatrixParams;
-@group(0) @binding(4) var<storage, read_write> shadow_dirty:   array<atomic<u32>>;  // Atomic dirty flags per caster slot
-@group(0) @binding(5) var<storage, read_write> shadow_hashes:  array<u32>;  // FNV hashes to detect changes
+// A word a caster slot, a bit a face whose matrix changed (`LightDirtyFlags`).
+@group(0) @binding(4) var<storage, read_write> shadow_dirty:   array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> shadow_hashes:  array<u32>;  // FNV hash of every face's matrix
 
 // ── Matrix math helpers ───────────────────────────────────────────────────────
 
@@ -256,7 +262,7 @@ fn compute_directional_cascades(light_idx: u32, direction: vec3f) {
         // Along the light's direction the eye is snapped too: it sets the depth
         // every texel stores, so an eye that followed the camera exactly would
         // change the whole cascade's contents (and matrix) with any movement.
-        let snapped_along = round(dot(dir, centroid) / snap) * snap;
+        let snapped_along = round(dot(dir, centroid) / CASCADE_ALONG_STEP) * CASCADE_ALONG_STEP;
         let stable_centroid = right_ws * snapped_x + up_ws * snapped_y + dir * snapped_along;
 
         let light_view = mat4_look_at_rh(stable_centroid - dir * SCENE_DEPTH, stable_centroid, up);
@@ -296,22 +302,6 @@ fn fnv_hash_mat(m: mat4x4f) -> u32 {
     return hash;
 }
 
-fn fnv_hash_mats_6(base_idx: u32) -> u32 {
-    var hash: u32 = 2166136261u;
-    for (var i = 0u; i < 6u; i++) {
-        let mat_hash = fnv_hash_mat(shadow_matrices[base_idx + i].mat);
-        hash ^= (mat_hash & 0xFFu);
-        hash = hash * 16777619u;
-        hash ^= ((mat_hash >> 8u) & 0xFFu);
-        hash = hash * 16777619u;
-        hash ^= ((mat_hash >> 16u) & 0xFFu);
-        hash = hash * 16777619u;
-        hash ^= ((mat_hash >> 24u) & 0xFFu);
-        hash = hash * 16777619u;
-    }
-    return hash;
-}
-
 // ── Main compute entry point ──────────────────────────────────────────────────
 
 @compute @workgroup_size(64)
@@ -335,17 +325,19 @@ fn compute_shadow_matrices(@builtin(global_invocation_id) gid: vec3u) {
         compute_spot_matrix(light_idx, light.position_range.xyz, light.direction_outer.xyz, light.position_range.w, light.direction_outer.w);
     }
 
-    // Hash the computed matrices to detect changes
-    // This enables shadow atlas caching for static geometry
+    // Hash each face's matrix to detect changes: a cached face is redrawn only
+    // when its own matrix moves. One cascade crossing its lattice must not
+    // redraw the others, whose cached depth still matches their matrices.
     let base_idx = light.shadow_index;
-    let caster_slot = base_idx / FACES_PER_LIGHT;
-    let new_hash = fnv_hash_mats_6(base_idx);
-    let old_hash = shadow_hashes[caster_slot];
-
-    // Update hash and mark dirty if changed
-    if new_hash != old_hash {
-        shadow_hashes[caster_slot] = new_hash;
-        // Atomically set dirty flag for this light
-        atomicStore(&shadow_dirty[caster_slot], 1u);
+    var changed = 0u;
+    for (var i = 0u; i < FACES_PER_LIGHT; i++) {
+        let hash = fnv_hash_mat(shadow_matrices[base_idx + i].mat);
+        if hash != shadow_hashes[base_idx + i] {
+            shadow_hashes[base_idx + i] = hash;
+            changed |= 1u << i;
+        }
+    }
+    if changed != 0u {
+        atomicOr(&shadow_dirty[base_idx / FACES_PER_LIGHT], changed);
     }
 }

@@ -14,6 +14,12 @@ pub struct ShadowBudget {
     pub updates_per_frame: u32,
     /// Sum of updated tile areas. Static and dynamic updates each count.
     pub update_texels_per_frame: u32,
+    /// Caster triangles one frame redraws of a face's cached static layer. A
+    /// face whose casters hold more is redrawn over several frames while its
+    /// old shadow stays in use, so the cost of a frame does not grow with the
+    /// world; the new shadow appears that many frames later. 0: every face is
+    /// redrawn whole, in one frame. Needs a GPU draw count.
+    pub static_triangles_per_frame: u32,
     pub max_resolution: u32,
     pub fade_frames: u32,
     pub max_distance: f32,
@@ -33,6 +39,7 @@ impl Default for ShadowBudget {
             memory_bytes: 160 * 1024 * 1024,
             updates_per_frame: 32,
             update_texels_per_frame: 4 * 1024 * 1024,
+            static_triangles_per_frame: 150_000_000,
             max_resolution: 2048,
             fade_frames: 12,
             max_distance: 500.0,
@@ -129,6 +136,41 @@ pub struct ShadowSettings {
     /// How far screen-space contact shadows march toward a light that casts
     /// them (m; 0: none).
     pub contact_distance: f32,
+    /// What decides the primary sun's shadow ([`SunMode`]).
+    pub sun_mode: SunMode,
+    /// Shadow rays a pixel sends a frame towards the sun's disk in
+    /// [`SunMode::Rays`] (their frames' average is the penumbra).
+    pub sun_ray_samples: u32,
+}
+
+/// What decides the primary sun's shadow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SunMode {
+    /// The cascaded shadow maps ([`ShadowSettings::budget`]).
+    Maps,
+    /// Rays traced from each pixel to the sun's disk against the frame's
+    /// acceleration structure (hardware ray queries), with no bias and the
+    /// penumbra of the disk's angular size at every distance; the maps stay
+    /// the sun's shadow where the device has no ray queries or the frame
+    /// has no acceleration structure.
+    #[default]
+    Rays,
+}
+
+impl SunMode {
+    /// The most rays a pixel sends a frame.
+    pub const MAX_SAMPLES: u32 = 16;
+
+    /// Whether a graph built on `device` traces the sun: the mode asks for it
+    /// and the device has ray queries (the shadow maps' feature and the
+    /// lighting that reads its result both ask this, so they agree).
+    pub fn traces(self, device: &wgpu::Device) -> bool {
+        self == Self::Rays
+            && device
+                .features()
+                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            && device.limits().max_tlas_instance_count > 0
+    }
 }
 
 impl Default for ShadowSettings {
@@ -137,6 +179,8 @@ impl Default for ShadowSettings {
             budget: ShadowBudget::default(),
             quality: crate::ShadowQuality::Medium,
             contact_distance: 0.5,
+            sun_mode: SunMode::default(),
+            sun_ray_samples: 4,
         }
     }
 }

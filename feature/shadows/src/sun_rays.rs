@@ -1,0 +1,425 @@
+//! The primary sun's shadow by rays ([`SunMode::Rays`], setting
+//! `shadows.sun_mode`): the quality tier above the cascaded shadow maps, and
+//! the reference the maps' filtering is judged against.
+//!
+//! [`SunRayPass`] sends, from every surface of the G-buffer, a few rays a
+//! frame towards points of the sun's disk (its angular size, the penumbra
+//! tangent the lights publish with [`helio_light_api::DIRECTIONAL_LIGHTS`])
+//! against the frame's acceleration structure, the one the mesh rays and GI
+//! trace (`RenderEnvironment::tlas`). A ray that reaches the sun adds its
+//! share; the lighting's temporal filter averages the frames, so the
+//! penumbra is exact at every distance (hard at contact, as wide as the
+//! disk makes it under a tall caster) with no depth bias, no texel and no
+//! cascade seam. The result is the occluders'
+//! [`DIRECTIONAL_VISIBILITY`], times an earlier occluder's term for the same
+//! sun (terrain that is not in the acceleration structure); deferred
+//! lighting takes it as the sun's whole shadow (`DeferredLightPass::
+//! set_sun_traced`) where it holds the sun's direction, so those pixels read
+//! no cascade at all.
+//!
+//! Only where the device has hardware ray queries ([`SunMode::traces`]); on
+//! any other the node builds nothing and the maps stay the sun's shadow. A
+//! frame without an acceleration structure (none published) leaves the
+//! term unwritten, and the lighting reads the maps in it.
+//!
+//! **Cost** (internal pixels `P`, `s` rays): `P x s` ray queries of one
+//! first-hit traversal each (opaque scene: `TERMINATE_ON_FIRST_HIT`), and
+//! the texture of 8 bytes a pixel. Nothing scales with lights or casters.
+
+use std::sync::Mutex;
+
+use bytemuck::{Pod, Zeroable};
+use helio_core::graph::ResourceBuilder;
+use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_feature_api::{pass_node, BuildEnv, NodeBuild, NodeDescriptor};
+use helio_frame_api::lighting::{lighting_model, model, DIRECTIONAL_VISIBILITY};
+use helio_frame_api::rays::{RAY_TRANSMISSION, RAY_TRANSMISSION_SNIPPET};
+use helio_frame_api::{FrameNode, Slot};
+use helio_light_api::{ShadowSettings, SunMode, DIRECTIONAL_LIGHTS};
+
+/// `SunRayParams` (sun_rays.wgsl).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Params {
+    size: [u32; 2],
+    frame: u32,
+    samples: u32,
+    flags: [u32; 2],
+    pixel_scale: f32,
+    _pad: f32,
+}
+
+const PARAMS_BYTES: u64 = std::mem::size_of::<Params>() as u64;
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// The sun's rays ([`crate`]).
+pub struct SunRayPass {
+    samples: u32,
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+    /// Zeros bound where the frame publishes no sun row or transmission.
+    no_rows: wgpu::Buffer,
+    no_prior: wgpu::TextureView,
+    image: Mutex<Option<Image>>,
+    cache: helio_core::gpu_cache::GpuCache,
+    published: bool,
+}
+
+struct Image {
+    size: [u32; 2],
+    view: wgpu::TextureView,
+}
+
+fn entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty,
+        count: None,
+    }
+}
+
+fn storage_buffer() -> wgpu::BindingType {
+    wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only: true },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    }
+}
+
+fn texture(depth: bool) -> wgpu::BindingType {
+    wgpu::BindingType::Texture {
+        sample_type: if depth {
+            wgpu::TextureSampleType::Depth
+        } else {
+            wgpu::TextureSampleType::Float { filterable: false }
+        },
+        view_dimension: wgpu::TextureViewDimension::D2,
+        multisampled: false,
+    }
+}
+
+impl SunRayPass {
+    pub fn new(device: &wgpu::Device, samples: u32) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Sun rays"),
+            entries: &[
+                entry(
+                    0,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+                entry(1, storage_buffer()),
+                entry(2, texture(true)),
+                entry(3, texture(false)),
+                entry(4, texture(false)),
+                entry(5, storage_buffer()),
+                entry(
+                    6,
+                    wgpu::BindingType::AccelerationStructure {
+                        vertex_return: false,
+                    },
+                ),
+                entry(7, storage_buffer()),
+                entry(
+                    8,
+                    wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                ),
+            ],
+        });
+        let module = helio_core::shader::module_with(
+            device,
+            "Sun rays",
+            helio_core::include_wgsl!("../shaders/sun_rays.wgsl"),
+            &[RAY_TRANSMISSION_SNIPPET],
+        );
+        let pipeline = helio_core::shader::create_compute_pipeline(
+            device,
+            wgpu::ComputePipelineDescriptor {
+                label: Some("Sun rays"),
+                layout: Some(
+                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("Sun rays"),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    }),
+                ),
+                module: &module,
+                entry_point: Some("cs_sun_rays"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
+        let buffer = |label: &str, size: u64, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let no_prior = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Sun rays no prior"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        Self {
+            samples,
+            pipeline,
+            layout,
+            params: buffer(
+                "Sun rays params",
+                PARAMS_BYTES,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ),
+            no_rows: buffer("Sun rays no rows", 256, wgpu::BufferUsages::STORAGE),
+            no_prior,
+            image: Mutex::new(None),
+            cache: helio_core::gpu_cache::GpuCache::new(),
+            published: false,
+        }
+    }
+}
+
+impl RenderPass for SunRayPass {
+    fn name(&self) -> &'static str {
+        "SunRays"
+    }
+
+    fn scene_buffers(&self) -> &'static [&'static str] {
+        &[DIRECTIONAL_LIGHTS]
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        &[
+            helio_frame_api::gbuffer::GROUP,
+            helio_frame_api::gbuffer::DEPTH,
+            helio_core::resource_keys::RENDER_ENVIRONMENT,
+        ]
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        &[DIRECTIONAL_VISIBILITY]
+    }
+
+    fn declare_resources(&self, builder: &mut ResourceBuilder) {
+        // An earlier occluder's term, which this one multiplies.
+        builder.read_optional(DIRECTIONAL_VISIBILITY);
+        builder.read_optional(RAY_TRANSMISSION);
+    }
+
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        _target: &'a wgpu::TextureView,
+        _depth: &'a wgpu::TextureView,
+        _resources: &'a helio_core::ResourceRegistry<'a>,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        None
+    }
+
+    fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::RenderSize) {
+        *self.image.get_mut().unwrap() = None;
+    }
+
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        let size = [ctx.width.max(1), ctx.height.max(1)];
+        let p = ctx.camera_data.proj;
+        let params = Params {
+            size,
+            frame: ctx.frame_num as u32,
+            samples: self.samples,
+            // Flags are set in `execute`, where the frame's bindings are.
+            flags: [0, 0],
+            pixel_scale: 2.0 / (p[5].abs().max(1e-12) * size[1] as f32),
+            _pad: 0.0,
+        };
+        ctx.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        Ok(())
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        self.published = false;
+        let Some(gbuffer) = ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(
+            helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
+            "SunRays",
+        ) else {
+            return Ok(());
+        };
+        let Some(tlas) = ctx
+            .registry
+            .read::<helio_core::RenderEnvironment>(
+                helio_core::resource_keys::render_environment(),
+                "SunRays",
+            )
+            .and_then(|environment| environment.tlas)
+        else {
+            return Ok(());
+        };
+        let Some(sun) = ctx
+            .scene_buffers
+            .get(pulsar_scenedb::gpu::BufferKey::of(DIRECTIONAL_LIGHTS))
+            .map(|handle| &handle.buffer)
+        else {
+            return Ok(());
+        };
+        let extent = ctx.depth.texture().size();
+        let size = [extent.width, extent.height];
+        let mut image = self.image.lock().unwrap();
+        if image.as_ref().is_none_or(|i| i.size != size) {
+            *image = Some(Image {
+                size,
+                view: ctx
+                    .device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("Sun ray visibility"),
+                        size: wgpu::Extent3d {
+                            width: size[0],
+                            height: size[1],
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: FORMAT,
+                        usage: wgpu::TextureUsages::STORAGE_BINDING
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default()),
+            });
+        }
+        let Some(image) = image.as_ref() else {
+            return Ok(());
+        };
+        let prior = ctx.registry.texture_binding(DIRECTIONAL_VISIBILITY);
+        let transmission = ctx
+            .registry
+            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(RAY_TRANSMISSION));
+        // The two flags the shader reads (`SunRayParams::flags`).
+        ctx.write_buffer(
+            &self.params,
+            16,
+            bytemuck::bytes_of(&[u32::from(prior.is_some()), u32::from(transmission.is_some())]),
+        );
+        self.cache.end_frame();
+        let group = self.cache.bind_group(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("Sun rays"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: ctx.camera.as_entire_binding(),
+                    },
+                    view_entry(2, ctx.depth),
+                    view_entry(3, gbuffer.views[1]),
+                    view_entry(4, prior.unwrap_or(&self.no_prior)),
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: sun.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: tlas.as_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: transmission
+                            .unwrap_or(&self.no_rows)
+                            .as_entire_binding(),
+                    },
+                    view_entry(8, &image.view),
+                ],
+            },
+        );
+        let mut cmds = ctx.graphics_cmds();
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Sun rays"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        drop(pass);
+        self.published = true;
+        Ok(())
+    }
+
+    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+        if !self.published {
+            return;
+        }
+        if let Some(image) = self.image.lock().unwrap().as_ref() {
+            // SAFETY of lifetime: the registry takes the view for the frame
+            // (`write_texture_binding`), as every pass that publishes a view
+            // it owns does.
+            frame.write_texture_binding(DIRECTIONAL_VISIBILITY, &image.view, self.name());
+        }
+    }
+}
+
+fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    }
+}
+
+fn enabled(env: &BuildEnv<'_>) -> Option<ShadowSettings> {
+    let settings = env.setting::<ShadowSettings>().copied().unwrap_or_default();
+    // The deferred lighting is what takes the term as the sun's shadow, and a
+    // capture's view (a reflection, a mirror) shares neither its sun nor its
+    // pixels.
+    (settings.sun_mode.traces(env.device)
+        && lighting_model(env) == Some(model::DEFERRED)
+        && helio_frame_api::view::view_of(env).is_primary())
+    .then_some(settings)
+}
+
+fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
+    let Some(settings) = enabled(build.env) else {
+        return Ok(());
+    };
+    debug_assert_eq!(settings.sun_mode, SunMode::Rays);
+    build.graph.add_pass(Box::new(SunRayPass::new(
+        build.env.device,
+        settings.sun_ray_samples.clamp(1, SunMode::MAX_SAMPLES),
+    )));
+    Ok(())
+}
+
+/// The sun rays node, registered by the shadow views feature.
+pub(crate) fn node() -> NodeDescriptor {
+    pass_node(
+        "sun_rays",
+        "Shadows: Sun Rays",
+        "Passes: Lighting",
+        "Traces rays from each surface to the sun disk against the frame acceleration structure: the primary sun shadow, exact at every distance. Builds nothing unless the sun shadow mode is rays and the device has ray queries.",
+        build,
+    )
+    .in_slot(Slot::LightingInputs, -20)
+}

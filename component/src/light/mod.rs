@@ -7,7 +7,10 @@ mod sub_props;
 mod types;
 
 pub use component::{LightComponent, LightComponentGpuMirror};
-pub use source_row::{LIGHT_SOURCE_ENABLED_BIT, LIGHT_SOURCES_BUFFER, LightSourceRow};
+pub use source_row::{
+    LIGHT_SOURCE_ENABLED_BIT, LIGHT_SOURCES_BUFFER, LightSourceRow, MAX_SUN_ANGULAR_RADIUS_DEGREES,
+    sun_penumbra,
+};
 pub use sub_props::EmitterDiskTexture;
 
 /// The light's emission axis before its owner's world rotation.

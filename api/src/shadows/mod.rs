@@ -34,8 +34,8 @@ pub const fn shadow_matrices<T>() -> helio_core::ResourceKey<T> {
     helio_core::ResourceKey::new(SHADOW_MATRICES)
 }
 
-/// The shadow views' per-caster dirty flags: The shadow views set a
-/// caster's flag when its light's matrices change, and whatever draws into
+/// The shadow views' dirty flags, one word a caster: the shadow views set bit
+/// `f` of it when the matrix of the caster's face `f` changes, and whatever draws into
 /// the shadow casters reads them to know which faces to redraw (the meshes'
 /// caster invalidation, which also dirties faces its own moved casters
 /// touch). One per graph: the node that builds the matrix pass shares it

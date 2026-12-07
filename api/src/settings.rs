@@ -4,7 +4,7 @@
 
 use helio_settings::{choice, integer, number, pick, toggle, Choice, Group, Resolved};
 
-use crate::shadows::{ShadowQuality, ShadowSettings};
+use crate::shadows::{ShadowQuality, ShadowSettings, SunMode};
 
 const QUALITY_TIERS: &[Choice] = &[
     choice("low", "Low"),
@@ -64,6 +64,14 @@ pub static SHADOWS: Group = Group {
             4.0,
             "Millions of shadow texels redrawn a frame at most",
         ),
+        integer(
+            "redraw_megatriangles",
+            "Shadow Redraw Triangles per Frame (M)",
+            "Shadows",
+            (0, 4000),
+            150,
+            "Millions of caster triangles a frame redraws of a cached shadow; a larger redraw is spread over frames while the old shadow stays (0: never)",
+        ),
         number(
             "max_distance",
             "Shadow Distance",
@@ -87,6 +95,22 @@ pub static SHADOWS: Group = Group {
             (0.0, 1.0, 0.05),
             0.2,
             "How much a light's shadow resolution must change before its tile is reallocated",
+        ),
+        pick(
+            "sun_mode",
+            "Sun Shadow",
+            "Shadows",
+            &[choice("maps", "Shadow maps"), choice("rays", "Ray traced")],
+            "rays",
+            "What shadows the primary sun: rays from each pixel to the sun's disk (the default; the cascaded shadow maps stay the sun's shadow on a device without hardware ray queries), or the cascaded shadow maps everywhere",
+        ),
+        integer(
+            "sun_ray_samples",
+            "Sun Rays per Pixel",
+            "Shadows",
+            (1, 16),
+            4,
+            "Shadow rays a pixel traces a frame towards the sun's disk when the sun is ray traced",
         ),
         toggle(
             "page_invalidation",
@@ -119,10 +143,17 @@ impl ShadowSettings {
         budget.updates_per_frame = settings.number("updates_per_frame") as u32;
         budget.update_texels_per_frame =
             (settings.number("update_megatexels") * 1024.0 * 1024.0) as u32;
+        budget.static_triangles_per_frame =
+            (settings.number("redraw_megatriangles") * 1_000_000.0) as u32;
         budget.max_distance = f("max_distance");
         budget.fade_frames = settings.number("fade_frames") as u32;
         budget.hysteresis = f("hysteresis");
         budget.page_invalidation = settings.bool("page_invalidation");
+        shadows.sun_mode = match settings.text("sun_mode") {
+            "rays" => SunMode::Rays,
+            _ => SunMode::Maps,
+        };
+        shadows.sun_ray_samples = (settings.number("sun_ray_samples") as u32).clamp(1, SunMode::MAX_SAMPLES);
         shadows
     }
 }
@@ -164,6 +195,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_sun_is_shadowed_by_rays_unless_maps_are_chosen() {
+        let sun = |mode: &'static str, samples: f64| {
+            let settings = SHADOWS.resolve(|key| match key {
+                "sun_mode" => Some(helio_settings::Value::Text(mode.into())),
+                "sun_ray_samples" => Some(helio_settings::Value::Number(samples)),
+                _ => None,
+            });
+            ShadowSettings::from_settings(&settings)
+        };
+        assert_eq!(ShadowSettings::default().sun_mode, SunMode::Rays);
+        assert_eq!(sun("maps", 4.0).sun_mode, SunMode::Maps);
+        assert_eq!(sun("rays", 4.0).sun_mode, SunMode::Rays);
+        assert_eq!(sun("rays", 1000.0).sun_ray_samples, SunMode::MAX_SAMPLES);
+        assert_eq!(sun("rays", 0.0).sun_ray_samples, 1);
     }
 
     #[test]

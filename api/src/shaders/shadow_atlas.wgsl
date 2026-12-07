@@ -49,7 +49,7 @@ fn budget_valid(layer:u32,disabled:u32)->bool {
 // A receiver is biased in world units of the texel it is compared in, on every
 // face: an orthographic cascade's texel grows with its slice, a local light's
 // with distance, so one constant in depth is metres on a deep cascade and
-// swallows every shadow on a perspective face (Unity HDRP and Unreal bias by
+// swallows every shadow on a perspective face (Unity HDRP and other engines bias by
 // the texel for the same reason).
 
 // Texels a receiver is moved toward the light before its depth is compared:
