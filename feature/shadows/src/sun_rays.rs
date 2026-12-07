@@ -80,6 +80,8 @@ pub struct SunRayPass {
     no_prior: wgpu::TextureView,
     image: Mutex<Option<Image>>,
     cache: helio_core::gpu_cache::GpuCache,
+    /// The materials' group, which holds the texture table.
+    materials_group: helio_core::gpu_cache::BindGroupSlot,
     published: bool,
 }
 
@@ -228,6 +230,7 @@ impl SunRayPass {
             no_prior,
             image: Mutex::new(None),
             cache: helio_core::gpu_cache::GpuCache::new(),
+            materials_group: Default::default(),
             published: false,
         }
     }
@@ -450,7 +453,7 @@ impl RenderPass for SunRayPass {
             _ => (stand_in.rows(), stand_in.textures()),
         };
         let materials_entries = helio_mats::vg_alpha::bind_entries(self.binding, 1, rows, textures);
-        let materials_group = self.cache.bind_group(
+        let materials_group = self.materials_group.get(
             ctx.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("Sun rays materials"),
