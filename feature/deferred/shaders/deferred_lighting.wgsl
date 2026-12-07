@@ -995,8 +995,23 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         sheen_extra = sss_color * sheen_albedo(NdV, surface.subsurface_radius) * sheen_irradiance * ao_combined;
     }
 
-    // The sky's ambient or the frame's indirect diffuse (`hemi`).
-    let ambient_final = hemi;
+    // A thin two-sided surface (a leaf) lets through `subsurface_color` of
+    // the light behind it, as the direct light's back lobe does: the sky
+    // over its back face, occluded as much as its front is (the frame's
+    // indirect against the open sky's, where it holds the point).
+    var through_ambient = vec3<f32>(0.0);
+    if two_sided {
+        let sky_scale = globals.ambient_color.rgb * globals.ambient_intensity;
+        let behind = surface_ambient(world_pos - eye, -N, sky_scale, content_space == 0u);
+        let l = vec3<f32>(0.2126, 0.7152, 0.0722);
+        let open = max(dot(surface_ambient(world_pos - eye, N, sky_scale, content_space == 0u), l), 1e-6);
+        let seen = mix(1.0, clamp(dot(gi, l) / open, 0.0, 1.0), gi_weight);
+        through_ambient = behind * sss_color * seen;
+    }
+
+    // The sky's ambient or the frame's indirect diffuse (`hemi`), and what
+    // a thin surface lets through from behind.
+    let ambient_final = hemi + through_ambient;
 
     // ── Combine ───────────────────────────────────────────────────────────────
     // Direct light is dynamic for every surface; baked lighting contributes
