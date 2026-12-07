@@ -8,6 +8,11 @@ helio-light-api = { workspace = true }
 helio-core = { workspace = true }
 helio-feature-api = { workspace = true }
 helio-frame-api = { workspace = true }
+# The sun's rays cut leaves, fences and decals as the raster does: the meshes'
+# ray rows and cut-out test (`RAY_CUT_OUT_SNIPPET`) and the materials' cut-out
+# alpha (`vg_alpha`). Both api crates; absent kinds bind stand-ins.
+helio-mesh-api = { workspace = true }
+helio-mats = { workspace = true }
 pulsar_scenedb = { workspace = true }
 log = { workspace = true }
 wgpu = { workspace = true }

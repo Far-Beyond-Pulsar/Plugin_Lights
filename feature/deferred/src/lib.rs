@@ -5,7 +5,9 @@ use helio_core::{
     RenderPass, Result as HelioResult,
 };
 use helio_frame_api::lighting::sky::{
-    SKY_FRAME, SKY_FRAME_BYTES, SKY_SNIPPET, SKY_TABLE, SKY_TABLE_BYTES, SKY_TABLE_SNIPPET,
+    sky_radiance_sampler as make_sky_radiance_sampler, sky_radiance_stand_in, SKY_FRAME,
+    SKY_FRAME_BYTES, SKY_RADIANCE, SKY_RADIANCE_SNIPPET, SKY_SNIPPET, SKY_TABLE, SKY_TABLE_BYTES,
+    SKY_TABLE_SNIPPET,
 };
 use helio_frame_api::lighting::{
     DIRECTIONAL_VISIBILITY, ENVIRONMENT_CUBES, ENVIRONMENT_CUBES_SAMPLER, ENVIRONMENT_PROBES,
@@ -34,9 +36,11 @@ pub use gpu_types::*;
 /// shadow atlases, the IES profiles, the shadow transmittance). Reflection
 /// composition uses six G-buffer inputs (the indirect occlusion
 /// included), the environment cubes, two
-/// indirect-specular layers and the transmission.
-pub const BASE_SAMPLED_TEXTURE_COUNT: u32 = 14;
-pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 10;
+/// indirect-specular layers and the transmission. Both also read the sky's
+/// radiance table (one more: a surface's sky specular and a coat's sky
+/// reflection where no cube holds the sky).
+pub const BASE_SAMPLED_TEXTURE_COUNT: u32 = 15;
+pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 11;
 const _: () = assert!(BASE_SAMPLED_TEXTURE_COUNT <= 16);
 const _: () = assert!(REFLECTION_SAMPLED_TEXTURE_COUNT <= 16);
 
@@ -49,6 +53,7 @@ const SHADER_SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_light_api::LIGHT_INCIDENCE_SNIPPET,
     SKY_SNIPPET,
     SKY_TABLE_SNIPPET,
+    SKY_RADIANCE_SNIPPET,
     helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
     helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
     helio_frame_api::lighting::indirect_occlusion::SNIPPET,
@@ -133,13 +138,13 @@ pub struct DeferredLightPass {
     bind_group_1_key: Option<Vec<wgpu::TextureView>>,
     bind_group_2_key: Option<(
         usize,
-        [wgpu::TextureView; 4],
+        [wgpu::TextureView; 5],
         [wgpu::Sampler; 3],
         wgpu::Buffer,
     )>,
     bind_group_3_key: Option<[wgpu::Buffer; 7]>,
     reflection_bind_group_1_key: Option<Vec<wgpu::TextureView>>,
-    reflection_bind_group_2_key: Option<([wgpu::TextureView; 4], wgpu::Sampler, wgpu::Buffer)>,
+    reflection_bind_group_2_key: Option<([wgpu::TextureView; 5], wgpu::Sampler, wgpu::Buffer)>,
     fallback_tile_counts: wgpu::Buffer,
     fallback_tile_offsets: wgpu::Buffer,
     fallback_binned_tile_lights: wgpu::Buffer,
@@ -157,6 +162,8 @@ pub struct DeferredLightPass {
     shadow_depth_sampler: wgpu::Sampler,
     fallback_env_view: wgpu::TextureView,
     fallback_env_sampler: wgpu::Sampler,
+    no_sky_radiance: wgpu::TextureView,
+    sky_radiance_sampler: wgpu::Sampler,
     /// 1×1 black Rgba16Float: nothing adds transmission.
     fallback_transmission_view: wgpu::TextureView,
     /// Bound in place of `"environment_probes"` when no
@@ -604,6 +611,8 @@ impl DeferredLightPass {
             compare: None, // No comparison - returns actual depth values for PCSS blocker search
             ..Default::default()
         });
+        let no_sky_radiance = sky_radiance_stand_in(device);
+        let sky_radiance_sampler = make_sky_radiance_sampler(device);
         let (_fallback_env_texture, fallback_env_view) = black_cube_texture(device, queue);
         let fallback_env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Deferred Env Sampler"),
@@ -716,6 +725,8 @@ impl DeferredLightPass {
             shadow_depth_sampler,
             fallback_env_view,
             fallback_env_sampler,
+            no_sky_radiance,
+            sky_radiance_sampler,
             fallback_transmission_view,
             fallback_reflection_captures,
             fallback_surface_view,
@@ -821,6 +832,7 @@ impl RenderPass for DeferredLightPass {
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
         builder.read_optional(helio_light_api::REMAPPED_TILE_LIGHTS);
+        builder.read_optional(SKY_RADIANCE);
         builder.read_optional(helio_frame_api::lighting::indirect_occlusion::TEXTURE);
         builder.write_color_raw(
             helio_frame_api::color::SCENE_COLOR,
@@ -1065,6 +1077,13 @@ impl RenderPass for DeferredLightPass {
             .get(helio_core::ResourceKey::new(ENVIRONMENT_CUBES_SAMPLER))
             .unwrap_or(&self.fallback_env_sampler);
 
+        // The sky's radiance table (the atmosphere's sky along a direction):
+        // one texel, and no atmosphere to read, while nothing publishes it.
+        let sky_view = ctx
+            .registry
+            .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(SKY_RADIANCE))
+            .unwrap_or(&self.no_sky_radiance);
+
         // Radiance media add (the frame's `transmission`).
         let transmission_view = ctx
             .registry
@@ -1110,6 +1129,7 @@ impl RenderPass for DeferredLightPass {
                 static_shadow_view.clone(),
                 ies_view.clone(),
                 transmittance_view.clone(),
+                sky_view.clone(),
             ],
             [
                 shadow_sampler.clone(),
@@ -1160,6 +1180,13 @@ impl RenderPass for DeferredLightPass {
                         binding: 21,
                         resource: wgpu::BindingResource::Sampler(&self.fallback_env_sampler),
                     },
+                    // The sky's radiance table and its sampler (the clear coat's
+                    // sky reflection).
+                    texture_view_entry(22, sky_view),
+                    wgpu::BindGroupEntry {
+                        binding: 23,
+                        resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
+                    },
                 ],
             }));
             self.bind_group_2_key = Some(scene_key);
@@ -1171,6 +1198,7 @@ impl RenderPass for DeferredLightPass {
                 ssr_view.clone(),
                 planar_view.clone(),
                 transmission_view.clone(),
+                sky_view.clone(),
             ],
             env_sampler.clone(),
             reflection_captures_buf.clone(),
@@ -1193,6 +1221,11 @@ impl RenderPass for DeferredLightPass {
                         },
                         texture_view_entry(16, planar_view),
                         texture_view_entry(8, transmission_view),
+                        texture_view_entry(22, sky_view),
+                        wgpu::BindGroupEntry {
+                            binding: 23,
+                            resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
+                        },
                     ],
                 }));
             self.reflection_bind_group_2_key = Some(reflection_scene_key);
@@ -1806,6 +1839,15 @@ fn base_group_2_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         },
+        // The sky's radiance table (22) and its sampler (23): the clear
+        // coat's sky reflection.
+        sky_radiance_entry(22),
+        wgpu::BindGroupLayoutEntry {
+            binding: 23,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
     ]
 }
 
@@ -1855,7 +1897,29 @@ fn reflection_group_2_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
         texture_entry(16, wgpu::TextureSampleType::Float { filterable: true }),
         // The frame's transmission (radiance media add).
         texture_entry(8, wgpu::TextureSampleType::Float { filterable: false }),
+        // The sky's radiance table and its sampler: the sky specular where no
+        // cube holds the sky.
+        sky_radiance_entry(22),
+        wgpu::BindGroupLayoutEntry {
+            binding: 23,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
     ]
+}
+
+fn sky_radiance_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D3,
+            multisampled: false,
+        },
+        count: None,
+    }
 }
 
 fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {

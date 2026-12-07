@@ -3,6 +3,7 @@
 //!use frame_bsdf
 //!use frame_sky
 //!use sky_table
+//!use sky_radiance
 //!use surface_ambient
 //!use frame_indirect_specular
 //!use frame_indirect_occlusion
@@ -183,6 +184,10 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 @group(2) @binding(3) var env_cube:       texture_cube_array<f32>;
 @group(2) @binding(4) var <storage, read> shadow_matrices: array<LightMatrix>;
 @group(2) @binding(6) var env_sampler:    sampler;
+// The sky's radiance table (the atmosphere's sky along a direction) and its
+// sampler, for `sky_radiance_eval`.
+@group(2) @binding(22) var sky_radiance: texture_3d<f32>;
+@group(2) @binding(23) var sky_radiance_sampler: sampler;
 @group(2) @binding(7) var shadow_depth_sampler: sampler;  // Non-comparison sampler for PCSS blocker search
 // Radiance media add at each pixel (`helio_frame_api::lighting::TRANSMISSION`:
 // light water focuses, say), added to the indirect term. 1x1 black without.
@@ -520,7 +525,13 @@ fn sample_reflection_environment(P: vec3<f32>, R: vec3<f32>, lod: f32) -> vec3<f
     if accum_a < 0.999 {
         // Layer 0 stands in as the skylight: an un-parallaxed lookup for points
         // no capture reaches.
-        let sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
+        var sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
+        if !any(sky > vec3<f32>(0.0)) {
+            // No cube holds the sky: the atmosphere's own radiance along R
+            // (km from the eye), so a rough dielectric's F0 and the coat
+            // reflect the sky as the BSDF's lobe says.
+            sky = sky_radiance_eval((P - cameras[0].position_near.xyz) * 0.001, R);
+        }
         accum = accum + sky * (1.0 - accum_a);
     }
     return accum;
@@ -1003,13 +1014,16 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     if has_coat {
         let fc = coat_fresnel(max(dot(coat_n, V), 0.0)) * sss_color.x;
         sheen_keep = 1.0 - fc;
-        // The coat's reflection of the ambient light along the mirror direction
-        // (the sky or the probes' irradiance there; the environment cube is
-        // the reflection pass's, not this one's).
-        let coat_irradiance = mix(
-            surface_ambient(world_pos - eye, reflect(-V, coat_n), globals.ambient_color.rgb * globals.ambient_intensity, content_space == 0u),
+        // The coat's reflection of the sky along the mirror direction: the
+        // atmosphere's radiance there; with no atmosphere the ambient
+        // irradiance there.
+        let coat_r = reflect(-V, coat_n);
+        let coat_sky = sky_radiance_eval((world_pos - eye) * 0.001, coat_r);
+        let coat_ambient = mix(
+            surface_ambient(world_pos - eye, coat_r, globals.ambient_color.rgb * globals.ambient_intensity, content_space == 0u),
             gi, gi_weight);
-        coat_extra = coat_irradiance * fc * ao_combined;
+        let coat_light = select(coat_ambient, coat_sky, any(coat_sky > vec3<f32>(0.0)));
+        coat_extra = coat_light * fc * ao_combined;
     }
     let lo_final  = Lo * sheen_keep + Lo_sheen + Lo_coat;
     let indirect  = ambient_final * ao_combined * sheen_keep;

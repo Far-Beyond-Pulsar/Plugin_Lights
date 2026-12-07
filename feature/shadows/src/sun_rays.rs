@@ -22,9 +22,16 @@
 //! frame without an acceleration structure (none published) leaves the
 //! term unwritten, and the lighting reads the maps in it.
 //!
+//! Cut-outs (leaves, fences, decals: the meshes' `RAY_INSTANCE_MASKED`
+//! segments, non-opaque in their BLAS) stop a ray only where their alpha says
+//! the surface is, by the meshes' own test (`helio_mesh_api::RAY_CUT_OUT_SNIPPET`,
+//! the materials' `vg_alpha`), as the raster cuts them; without the meshes or
+//! the materials their stand-ins make every candidate opaque.
+//!
 //! **Cost** (internal pixels `P`, `s` rays): `P x s` ray queries of one
-//! first-hit traversal each (opaque scene: `TERMINATE_ON_FIRST_HIT`), and
-//! the texture of 8 bytes a pixel. Nothing scales with lights or casters.
+//! first-hit traversal each, plus a UV fetch and an alpha read for each
+//! cut-out candidate a ray meets (at most `MAX_CUT_OUTS`, 16), and the
+//! texture of 8 bytes a pixel. Nothing scales with lights or casters.
 
 use std::sync::Mutex;
 
@@ -57,6 +64,14 @@ pub struct SunRayPass {
     samples: u32,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    /// Group 1: the meshes' ray rows and pools, for the cut-out test.
+    meshes_layout: wgpu::BindGroupLayout,
+    /// Group 2: the cut-outs' alpha (`vg_alpha`: material rows, texture table).
+    materials_layout: wgpu::BindGroupLayout,
+    binding: helio_mats::MaterialBindingConfig,
+    /// The materials' stand-in (a grey opaque row, a white table) where the
+    /// frame has no material table; made on the first frame.
+    stand_in: Option<helio_mats::MaterialStandIn>,
     params: wgpu::Buffer,
     /// Zeros bound where the frame publishes no sun row or transmission.
     no_rows: wgpu::Buffer,
@@ -135,11 +150,20 @@ impl SunRayPass {
                 ),
             ],
         });
+        let meshes_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Sun rays meshes"),
+            entries: &(0..6).map(|binding| entry(binding, storage_buffer())).collect::<Vec<_>>(),
+        });
+        let binding = helio_mats::MaterialBindingConfig::for_device(device);
+        let materials_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Sun rays materials"),
+            entries: &helio_mats::vg_alpha::layout_entries(binding, 1, wgpu::ShaderStages::COMPUTE),
+        });
         let module = helio_core::shader::module_with(
             device,
             "Sun rays",
-            helio_core::include_wgsl!("../shaders/sun_rays.wgsl"),
-            &[RAY_TRANSMISSION_SNIPPET],
+            &shader_source(binding),
+            &SNIPPETS,
         );
         let pipeline = helio_core::shader::create_compute_pipeline(
             device,
@@ -148,7 +172,7 @@ impl SunRayPass {
                 layout: Some(
                     &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("Sun rays"),
-                        bind_group_layouts: &[Some(&layout)],
+                        bind_group_layouts: &[Some(&layout), Some(&meshes_layout), Some(&materials_layout)],
                         immediate_size: 0,
                     }),
                 ),
@@ -186,6 +210,10 @@ impl SunRayPass {
             samples,
             pipeline,
             layout,
+            meshes_layout,
+            materials_layout,
+            binding,
+            stand_in: None,
             params: buffer(
                 "Sun rays params",
                 PARAMS_BYTES,
@@ -206,7 +234,13 @@ impl RenderPass for SunRayPass {
     }
 
     fn scene_buffers(&self) -> &'static [&'static str] {
-        &[DIRECTIONAL_LIGHTS]
+        const LIST: &[&str] = &[
+            DIRECTIONAL_LIGHTS,
+            helio_mesh_api::MESH_VERTICES.name(),
+            helio_mesh_api::MESH_INDICES.name(),
+            helio_mats::MATERIALS.name(),
+        ];
+        LIST
     }
 
     fn reads(&self) -> &'static [&'static str] {
@@ -225,6 +259,16 @@ impl RenderPass for SunRayPass {
         // An earlier occluder's term, which this one multiplies.
         builder.read_optional(DIRECTIONAL_VISIBILITY);
         builder.read_optional(RAY_TRANSMISSION);
+        // The cut-out test's inputs (stand-ins where absent).
+        for name in [
+            helio_mesh_api::RAY_INSTANCES,
+            helio_mesh_api::RAY_PROXY_VERTICES,
+            helio_mesh_api::RAY_PROXY_INDICES,
+            helio_mesh_api::RAY_SKINNED_VERTICES,
+            helio_mats::MATERIAL_TEXTURES,
+        ] {
+            builder.read_optional(name);
+        }
     }
 
     fn render_pass_descriptor<'a>(
@@ -356,6 +400,59 @@ impl RenderPass for SunRayPass {
                 ],
             },
         );
+        // The meshes' rows and pools and the materials' alpha, for the
+        // cut-out test; stand-ins where a kind is absent.
+        let named = |name: &'static str| {
+            ctx.registry
+                .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(name))
+                .map(|buffer| (*buffer).clone())
+        };
+        let pool = |key: helio_core::BufferKey| ctx.scene_buffers.get(key).map(|handle| handle.buffer.clone());
+        let meshes = [
+            named(helio_mesh_api::RAY_INSTANCES),
+            pool(helio_mesh_api::MESH_VERTICES.key()),
+            pool(helio_mesh_api::MESH_INDICES.key()),
+            named(helio_mesh_api::RAY_PROXY_VERTICES),
+            named(helio_mesh_api::RAY_PROXY_INDICES),
+            named(helio_mesh_api::RAY_SKINNED_VERTICES),
+        ]
+        .map(|buffer| buffer.unwrap_or_else(|| self.no_rows.clone()));
+        let meshes_entries: Vec<_> = meshes
+            .iter()
+            .enumerate()
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding: binding as u32,
+                resource: buffer.as_entire_binding(),
+            })
+            .collect();
+        let meshes_group = self.cache.bind_group(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("Sun rays meshes"),
+                layout: &self.meshes_layout,
+                entries: &meshes_entries,
+            },
+        );
+        let stand_in = self
+            .stand_in
+            .get_or_insert_with(|| helio_mats::MaterialStandIn::new(ctx.device, ctx.queue));
+        let rows = pool(helio_mats::MATERIALS.key());
+        let textures = ctx
+            .registry
+            .get::<helio_mats::MaterialTextureBindings<'_>>(helio_mats::material_textures());
+        let (rows, textures) = match (rows.as_ref(), textures) {
+            (Some(rows), Some(textures)) => (rows, textures),
+            _ => (stand_in.rows(), stand_in.textures()),
+        };
+        let materials_entries = helio_mats::vg_alpha::bind_entries(self.binding, 1, rows, textures);
+        let materials_group = self.cache.bind_group(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("Sun rays materials"),
+                layout: &self.materials_layout,
+                entries: &materials_entries,
+            },
+        );
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Sun rays"),
@@ -363,6 +460,8 @@ impl RenderPass for SunRayPass {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(1, &meshes_group, &[]);
+        pass.set_bind_group(2, &materials_group, &[]);
         pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         drop(pass);
         self.published = true;
@@ -381,6 +480,28 @@ impl RenderPass for SunRayPass {
         }
     }
 }
+
+/// `sun_rays.wgsl` with the cut-outs' alpha evaluator (`helio_mats::vg_alpha`,
+/// group 2 from binding 1) in front, for `binding`'s device.
+pub fn shader_source(binding: helio_mats::MaterialBindingConfig) -> String {
+    use helio_mats::vg_alpha;
+    format!(
+        "{}{}\n{}\n{}",
+        vg_alpha::module_header(binding),
+        vg_alpha::bindings_wgsl(binding, 2, 1),
+        vg_alpha::WGSL,
+        include_str!("../shaders/sun_rays.wgsl")
+    )
+}
+
+/// What the shader resolves (`//!use` markers).
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
+    RAY_TRANSMISSION_SNIPPET,
+    helio_frame_api::rays::stream::SNIPPET,
+    helio_mesh_api::RAY_ROWS_SNIPPET,
+    helio_mesh_api::RAY_SURFACE_SNIPPET,
+    helio_mesh_api::RAY_CUT_OUT_SNIPPET,
+];
 
 fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {

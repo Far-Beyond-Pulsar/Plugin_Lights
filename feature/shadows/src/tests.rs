@@ -18,6 +18,7 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_light_api::LIGHT_INCIDENCE_SNIPPET,
     helio_frame_api::lighting::sky::SKY_SNIPPET,
     helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
+    helio_frame_api::lighting::sky::SKY_RADIANCE_SNIPPET,
     helio_frame_api::lighting::sun_transmittance::SNIPPET,
     helio_light_api::SUN_OCCLUSION_SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
@@ -31,6 +32,26 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::rays::RAY_TRANSMISSION_SNIPPET,
 ];
 
+/// The sun's rays as the pass composes them (`sun_rays::shader_source`): the
+/// cut-outs' alpha in front, the meshes' cut-out test, both texture binding
+/// tiers.
+#[test]
+fn the_sun_rays_shader_validates_as_composed() {
+    for mode in [
+        helio_mats::MaterialBindingMode::BindingArray,
+        helio_mats::MaterialBindingMode::Expanded,
+    ] {
+        let binding = helio_mats::MaterialBindingConfig { mode, max_textures: 4 };
+        validate(
+            &format!("sun rays ({mode:?})"),
+            &helio_core::shader::resolve_with(
+                &crate::sun_rays::shader_source(binding),
+                &crate::sun_rays::SNIPPETS,
+            ),
+        );
+    }
+}
+
 /// The lights' shadow shaders as their passes build them. (What casts into
 /// the views, the meshes' shadow passes, and what samples them, fog,
 /// validate in their own crates.)
@@ -42,7 +63,6 @@ fn production_shadow_shaders_validate() {
     for path in [
         "shadows/shaders/shadow_casters.wgsl",
         "shadows/shaders/shadow_matrices.wgsl",
-        "shadows/shaders/sun_rays.wgsl",
         "cull/shaders/directional_lights.wgsl",
         "deferred/shaders/deferred_lighting.wgsl",
         "cull/shaders/light_cull.wgsl",
