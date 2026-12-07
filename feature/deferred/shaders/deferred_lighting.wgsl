@@ -724,6 +724,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let two_sided      = (surface_flags & SURFACE_FLAG_TWO_SIDED) != 0u;
     let has_sheen      = (surface_flags & SURFACE_FLAG_SHEEN) != 0u;
     let has_coat       = (surface_flags & SURFACE_FLAG_CLEARCOAT) != 0u;
+    // The coat lies over the base's normal map: it follows the surface's own
+    // plane (where that agrees with the shading normal), not the map's detail.
+    let coat_n = select(N, N_plane, dot(N_plane, N) > 0.5);
 
     if globals.debug_mode == 15u {
         return vec4<f32>(sss_color, 1.0);
@@ -904,7 +907,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 Lo_sheen += transmit * sss_color * sheen_lobe(N, V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
             }
             if has_coat {
-                Lo_coat += transmit * sss_color.x * coat_lobe(N, V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
+                Lo_coat += transmit * sss_color.x * coat_lobe(coat_n, V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
             }
         }
     }
@@ -998,13 +1001,13 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     // The coat reflects its Fresnel share of the light; the base keeps the rest.
     var coat_extra = vec3<f32>(0.0);
     if has_coat {
-        let fc = coat_fresnel(NdV) * sss_color.x;
+        let fc = coat_fresnel(max(dot(coat_n, V), 0.0)) * sss_color.x;
         sheen_keep = 1.0 - fc;
         // The coat's reflection of the ambient light along the mirror direction
         // (the sky or the probes' irradiance there; the environment cube is
         // the reflection pass's, not this one's).
         let coat_irradiance = mix(
-            surface_ambient(world_pos - eye, reflect(-V, N), globals.ambient_color.rgb * globals.ambient_intensity, content_space == 0u),
+            surface_ambient(world_pos - eye, reflect(-V, coat_n), globals.ambient_color.rgb * globals.ambient_intensity, content_space == 0u),
             gi, gi_weight);
         coat_extra = coat_irradiance * fc * ao_combined;
     }
