@@ -112,6 +112,14 @@ pub static SHADOWS: Group = Group {
             4,
             "Shadow rays a pixel traces a frame towards the sun's disk when the sun is ray traced",
         ),
+        integer(
+            "sun_ray_cut_outs",
+            "Sun Ray Cut-Out Tests",
+            "Shadows",
+            (0, 16),
+            16,
+            "Leaves, grass and fences a sun ray tests for holes before it counts as blocked: fewer is cheaper in foliage and darker under dense canopies; 0 shadows every cut-out as a solid card",
+        ),
         toggle(
             "page_invalidation",
             "Shadow Page Invalidation",
@@ -154,6 +162,7 @@ impl ShadowSettings {
             _ => SunMode::Maps,
         };
         shadows.sun_ray_samples = (settings.number("sun_ray_samples") as u32).clamp(1, SunMode::MAX_SAMPLES);
+        shadows.sun_ray_cut_outs = (settings.number("sun_ray_cut_outs") as u32).min(SunMode::MAX_CUT_OUTS);
         shadows
     }
 }
@@ -212,6 +221,20 @@ mod tests {
         assert_eq!(sun("rays", 4.0).sun_mode, SunMode::Rays);
         assert_eq!(sun("rays", 1000.0).sun_ray_samples, SunMode::MAX_SAMPLES);
         assert_eq!(sun("rays", 0.0).sun_ray_samples, 1);
+    }
+
+    #[test]
+    fn sun_rays_test_every_cut_out_unless_asked_for_fewer() {
+        let cut_outs = |value: Option<f64>| {
+            let settings = SHADOWS.resolve(|key| {
+                (key == "sun_ray_cut_outs").then_some(value.map(helio_settings::Value::Number)).flatten()
+            });
+            ShadowSettings::from_settings(&settings).sun_ray_cut_outs
+        };
+        assert_eq!(cut_outs(None), SunMode::MAX_CUT_OUTS);
+        assert_eq!(cut_outs(Some(4.0)), 4);
+        assert_eq!(cut_outs(Some(0.0)), 0);
+        assert_eq!(cut_outs(Some(1000.0)), SunMode::MAX_CUT_OUTS);
     }
 
     #[test]

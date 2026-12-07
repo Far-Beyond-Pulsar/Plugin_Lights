@@ -141,6 +141,11 @@ pub struct ShadowSettings {
     /// Shadow rays a pixel sends a frame towards the sun's disk in
     /// [`SunMode::Rays`] (their frames' average is the penumbra).
     pub sun_ray_samples: u32,
+    /// Cut-outs (leaves, grass, fences) a sun ray alpha-tests at most in
+    /// [`SunMode::Rays`]; past them the ray counts as blocked. Fewer is
+    /// cheaper in foliage and darker under dense canopies; 0 takes every
+    /// cut-out as solid.
+    pub sun_ray_cut_outs: u32,
 }
 
 /// What decides the primary sun's shadow.
@@ -160,6 +165,8 @@ pub enum SunMode {
 impl SunMode {
     /// The most rays a pixel sends a frame.
     pub const MAX_SAMPLES: u32 = 16;
+    /// The most cut-outs a sun ray tests (the meshes' `MAX_CUT_OUTS`).
+    pub const MAX_CUT_OUTS: u32 = 16;
 
     /// Whether a graph built on `device` traces the sun: the mode asks for it
     /// and the device has ray queries (the shadow maps' feature and the
@@ -181,6 +188,7 @@ impl Default for ShadowSettings {
             contact_distance: 0.5,
             sun_mode: SunMode::default(),
             sun_ray_samples: 4,
+            sun_ray_cut_outs: SunMode::MAX_CUT_OUTS,
         }
     }
 }

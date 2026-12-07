@@ -53,7 +53,8 @@ struct Params {
     samples: u32,
     flags: [u32; 2],
     pixel_scale: f32,
-    _pad: f32,
+    /// Cut-outs a ray alpha-tests at most (`ShadowSettings::sun_ray_cut_outs`).
+    cut_outs: u32,
 }
 
 const PARAMS_BYTES: u64 = std::mem::size_of::<Params>() as u64;
@@ -62,6 +63,7 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The sun's rays ([`crate`]).
 pub struct SunRayPass {
     samples: u32,
+    cut_outs: u32,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     /// Group 1: the meshes' ray rows and pools, for the cut-out test.
@@ -116,7 +118,9 @@ fn texture(depth: bool) -> wgpu::BindingType {
 }
 
 impl SunRayPass {
-    pub fn new(device: &wgpu::Device, samples: u32) -> Self {
+    /// `samples` rays a pixel a frame, each testing at most `cut_outs`
+    /// cut-outs (`ShadowSettings`).
+    pub fn new(device: &wgpu::Device, samples: u32, cut_outs: u32) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Sun rays"),
             entries: &[
@@ -208,6 +212,7 @@ impl SunRayPass {
             .create_view(&Default::default());
         Self {
             samples,
+            cut_outs: cut_outs.min(SunMode::MAX_CUT_OUTS),
             pipeline,
             layout,
             meshes_layout,
@@ -294,7 +299,7 @@ impl RenderPass for SunRayPass {
             // Flags are set in `execute`, where the frame's bindings are.
             flags: [0, 0],
             pixel_scale: 2.0 / (p[5].abs().max(1e-12) * size[1] as f32),
-            _pad: 0.0,
+            cut_outs: self.cut_outs,
         };
         ctx.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         Ok(())
@@ -529,6 +534,7 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
     build.graph.add_pass(Box::new(SunRayPass::new(
         build.env.device,
         settings.sun_ray_samples.clamp(1, SunMode::MAX_SAMPLES),
+        settings.sun_ray_cut_outs,
     )));
     Ok(())
 }

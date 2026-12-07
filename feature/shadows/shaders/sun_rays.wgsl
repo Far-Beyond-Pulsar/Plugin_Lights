@@ -26,7 +26,9 @@ struct SunRayParams {
     flags:   vec2<u32>,
     // Metres of view depth a pixel spans per metre of distance.
     pixel_scale: f32,
-    _pad:    f32,
+    // Cut-outs a ray alpha-tests at most (`shadows.sun_ray_cut_outs`, up to
+    // `MAX_CUT_OUTS`); past them it is blocked. 0: every cut-out solid.
+    cut_outs: u32,
 }
 
 // The primary sun, as the lights publish it (`DIRECTIONAL_LIGHTS`; read as
@@ -73,7 +75,7 @@ fn sun_noise(p: vec2<f32>, frame: u32, salt: f32) -> f32 {
 // transmission rows) tint it. Opaque triangles commit and end it; the
 // non-opaque ones are candidates: a cut-out (leaves, a fence) stops it only
 // where its alpha says the surface is, from either side (the meshes'
-// `cut_out_shadow`, at the ray's footprint `width`, at most `MAX_CUT_OUTS`
+// `cut_out_shadow`, at the ray's footprint `width`, at most `params.cut_outs`
 // tested), a sheet tints it.
 fn sun_ray_clear(origin: vec3<f32>, dir: vec3<f32>, width: f32, seed: u32) -> f32 {
     var query: ray_query;
@@ -89,7 +91,7 @@ fn sun_ray_clear(origin: vec3<f32>, dir: vec3<f32>, width: f32, seed: u32) -> f3
         let hit = rayQueryGetCandidateIntersection(&query);
         if is_cut_out(ray_row(hit)) {
             cut_outs++;
-            if cut_outs <= MAX_CUT_OUTS && !cut_out_shadow(hit, dir, width, seed) { continue; }
+            if cut_outs <= min(params.cut_outs, MAX_CUT_OUTS) && !cut_out_shadow(hit, dir, width, seed) { continue; }
             rayQueryTerminate(&query);
             return 0.0;
         }
