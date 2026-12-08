@@ -24,6 +24,12 @@ pub const SHADOW_SAMPLER: &str = "shadow_sampler";
 /// Graph key of the casters' per-face counts.
 pub const SHADOW_CASTER_COUNTS: &str = "shadow_caster_counts";
 
+/// Frame demand (`helio_core::FrameDemands`): some pass samples the sun's
+/// shadow maps this frame. While rays shadow the sun and nobody demands this,
+/// the sun is given no map faces, so **every pass that samples a directional
+/// light's maps must declare it** in `declare_frame_demands`.
+pub const SUN_SHADOW_MAPS: &str = "sun_shadow_maps";
+
 /// Graph key of the shadow views' matrices
 /// ([`ShadowMatricesFrameData`]).
 pub const SHADOW_MATRICES: &str = "shadow_matrices";

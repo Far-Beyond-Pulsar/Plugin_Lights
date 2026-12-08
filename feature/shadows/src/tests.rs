@@ -759,3 +759,47 @@ fn gpu_residency_keeps_lights_that_leave_the_view() {
         "a light behind the camera keeps its tiles while capacity is free"
     );
 }
+
+/// A sun that rays shadow and nobody samples takes no map faces; a second sun
+/// in another direction, and a local light, keep theirs. Asking again gives
+/// the faces back.
+#[test]
+fn gpu_a_traced_sun_nobody_samples_takes_no_faces() {
+    let mut gpu = Gpu::new(64, 8);
+    // Tiles small enough that every light fits the test atlas.
+    gpu.params.tuning[1] = 512.;
+    let primary = buffer(
+        &gpu.device,
+        "primary sun",
+        16,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    );
+    gpu.queue
+        .write_buffer(&primary, 0, bytemuck::cast_slice(&[0f32, 1., 0., 1.]));
+    gpu.pass.bound_sun = primary;
+    gpu.pass.caster_bind_group = gpu.pass.allocation_bindings(&gpu.device);
+
+    let mut rows = vec![[0u32; 32]; 64];
+    rows[0] = light(0., 1., 0); // down: toward the light is up, the traced sun
+    rows[1] = light(0., 1., 0);
+    rows[1][4] = 1f32.to_bits(); // another direction
+    rows[2] = light(0., 0.5, 2); // a spot
+    let owners = |table: &ResidencyTable| {
+        let mut owners: Vec<u32> = table
+            .residents
+            .iter()
+            .filter(|r| r.owner != 0 && r.tiles.iter().any(|t| t.size > 0))
+            .map(|r| r.owner - 1)
+            .collect();
+        owners.sort_unstable();
+        owners
+    };
+
+    let drawn = gpu.run(&rows, &ResidencyTable::default());
+    assert_eq!(owners(&drawn), [0, 1, 2]);
+    gpu.params.tuning[3] = 1.;
+    let skipped = gpu.run(&rows, &ResidencyTable::default());
+    assert_eq!(owners(&skipped), [1, 2]);
+    gpu.params.tuning[3] = 0.;
+    assert_eq!(owners(&gpu.run(&rows, &skipped)), [0, 1, 2]);
+}

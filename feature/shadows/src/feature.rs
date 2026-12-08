@@ -95,6 +95,7 @@ impl Feature for ShadowViewsFeature {
                         usage: wgpu::BufferUsages::STORAGE,
                         mapped_at_creation: false,
                     });
+                    let traced = build.env.shared(crate::SunTraced::default).clone();
                     build.graph.add_pass(Box::new(
                         ShadowMatrixPass::new(
                             device,
@@ -105,7 +106,8 @@ impl Feature for ShadowViewsFeature {
                             &hashes,
                             atlas_size,
                         )
-                        .with_budget(budget),
+                        .with_budget(budget)
+                        .with_sun_traced(traced),
                     ));
                     build.env.shared(|| dirty);
                     Ok(())

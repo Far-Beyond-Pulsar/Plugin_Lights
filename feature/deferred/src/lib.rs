@@ -787,6 +787,17 @@ impl DeferredLightPass {
 }
 
 impl RenderPass for DeferredLightPass {
+    fn declare_frame_demands(
+        &mut self,
+        _ctx: &helio_core::PrepareContext,
+        demands: &mut helio_core::FrameDemands,
+    ) {
+        // A view whose sun is not traced is shadowed by the maps.
+        if !self.sun_traced {
+            demands.demand(helio_light_api::SUN_SHADOW_MAPS);
+        }
+    }
+
     fn scene_buffers(&self) -> &'static [&'static str] {
         &[ENVIRONMENT_PROBES, LIGHT_LIST]
     }

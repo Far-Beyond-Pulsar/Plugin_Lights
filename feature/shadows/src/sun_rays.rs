@@ -62,6 +62,8 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// The sun's rays ([`crate`]).
 pub struct SunRayPass {
+    /// Whether this frame's sun is shadowed here, for the shadow allocator.
+    traced: crate::SunTraced,
     samples: u32,
     cut_outs: u32,
     pipeline: wgpu::ComputePipeline,
@@ -122,6 +124,12 @@ fn texture(depth: bool) -> wgpu::BindingType {
 impl SunRayPass {
     /// `samples` rays a pixel a frame, each testing at most `cut_outs`
     /// cut-outs (`ShadowSettings`).
+    /// Shares the flag the shadow allocator reads.
+    pub fn with_sun_traced(mut self, traced: crate::SunTraced) -> Self {
+        self.traced = traced;
+        self
+    }
+
     pub fn new(device: &wgpu::Device, samples: u32, cut_outs: u32) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Sun rays"),
@@ -213,6 +221,7 @@ impl SunRayPass {
             })
             .create_view(&Default::default());
         Self {
+            traced: Default::default(),
             samples,
             cut_outs: cut_outs.min(SunMode::MAX_CUT_OUTS),
             pipeline,
@@ -261,6 +270,22 @@ impl RenderPass for SunRayPass {
 
     fn writes(&self) -> &'static [&'static str] {
         &[DIRECTIONAL_VISIBILITY]
+    }
+
+    fn declare_frame_demands(
+        &mut self,
+        ctx: &PrepareContext,
+        _demands: &mut helio_core::FrameDemands,
+    ) {
+        // Not a demand of its own: tells the allocator, before it prepares,
+        // whether this frame's sun is shadowed here.
+        self.traced.set(
+            ctx.registry
+                .get::<helio_core::RenderEnvironment>(
+                    helio_core::resource_keys::render_environment(),
+                )
+                .is_some_and(|environment| environment.tlas.is_some()),
+        );
     }
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
@@ -534,11 +559,15 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         return Ok(());
     };
     debug_assert_eq!(settings.sun_mode, SunMode::Rays);
-    build.graph.add_pass(Box::new(SunRayPass::new(
-        build.env.device,
-        settings.sun_ray_samples.clamp(1, SunMode::MAX_SAMPLES),
-        settings.sun_ray_cut_outs,
-    )));
+    let traced = build.env.shared(crate::SunTraced::default).clone();
+    build.graph.add_pass(Box::new(
+        SunRayPass::new(
+            build.env.device,
+            settings.sun_ray_samples.clamp(1, SunMode::MAX_SAMPLES),
+            settings.sun_ray_cut_outs,
+        )
+        .with_sun_traced(traced),
+    ));
     Ok(())
 }
 

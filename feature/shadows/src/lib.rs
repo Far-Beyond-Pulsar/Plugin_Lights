@@ -27,6 +27,21 @@ struct CasterParams {
     camera: [f32; 4],
     tuning: [f32; 4],
 }
+/// Whether rays shadow the sun this frame, shared by the sun ray pass (which
+/// sets it before any pass prepares) and the allocator. False without a ray
+/// pass in the graph, so the maps are then drawn as ever.
+#[derive(Clone, Default)]
+pub struct SunTraced(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl SunTraced {
+    pub fn set(&self, traced: bool) {
+        self.0.store(traced, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Minimum frames between residency solves. The solve is cheap now and a
 /// longer gap only delays new lights getting their maps (shadow pop-in); the
 /// readback in flight already bounds the rate.
@@ -55,6 +70,12 @@ pub struct ShadowMatrixPass {
     shadow_dirty_buf: wgpu::Buffer,
     shadow_hashes_buf: wgpu::Buffer,
     bound_lights: wgpu::Buffer,
+    /// `DIRECTIONAL_LIGHTS` as the allocator binds it (zeros until published).
+    bound_sun: wgpu::Buffer,
+    /// Set by the sun ray pass each frame it traces the sun.
+    sun_traced: SunTraced,
+    /// The primary sun was given no maps by the last solve asked for.
+    sun_skipped: bool,
     shadow_atlas_size: u32,
     face_capacity: u32,
     caster_pipelines: [helio_core::shader::DeferredCompute; 4],
@@ -201,7 +222,8 @@ impl ShadowMatrixPass {
             ],
         );
         let matrix_pipeline = pipeline(device, &layout, &shader, "compute_shadow_matrices");
-        let caster_layout = bgl(device, "Shadow allocation", &[rw, Uniform, rw, ro, rw]);
+        let caster_layout = bgl(device, "Shadow allocation", &[rw, Uniform, rw, ro, rw, ro]);
+        let no_sun = buffer(device, "No primary sun", 16, U::STORAGE);
         let proposed = buffer(
             device,
             "Proposed shadow residency",
@@ -229,7 +251,7 @@ impl ShadowMatrixPass {
         let caster_bindings = bind(
             device,
             &caster_layout,
-            &[lights, &params, &proposed, &committed, &candidates],
+            &[lights, &params, &proposed, &committed, &candidates, &no_sun],
         );
         let shader = helio_core::shader::module_with(
             device,
@@ -255,6 +277,9 @@ impl ShadowMatrixPass {
             shadow_dirty_buf: dirty.clone(),
             shadow_hashes_buf: hashes.clone(),
             bound_lights: lights.clone(),
+            bound_sun: no_sun,
+            sun_traced: SunTraced::default(),
+            sun_skipped: false,
             shadow_atlas_size: atlas_size,
             face_capacity: (matrices.size() / std::mem::size_of::<GpuShadowMatrix>() as u64) as u32,
             caster_pipelines: pipelines,
@@ -287,6 +312,11 @@ impl ShadowMatrixPass {
             budget: ShadowBudget::default(),
             selected_height: 0,
         }
+    }
+    /// Shares the flag the sun ray pass sets while it traces the sun.
+    pub fn with_sun_traced(mut self, traced: SunTraced) -> Self {
+        self.sun_traced = traced;
+        self
     }
     pub fn with_budget(mut self, budget: ShadowBudget) -> Self {
         let wanted = budget.max_resolution.min(self.shadow_atlas_size).clamp(128, 2048);
@@ -405,6 +435,20 @@ impl ShadowMatrixPass {
             }
         }
     }
+    fn allocation_bindings(&self, device: &wgpu::Device) -> wgpu::BindGroup {
+        bind(
+            device,
+            &self.caster_bind_group_layout,
+            &[
+                &self.bound_lights,
+                &self.caster_params_buf,
+                &self.proposed,
+                &self.committed,
+                &self.candidates,
+                &self.bound_sun,
+            ],
+        )
+    }
     fn rebuild_due(&self) -> bool {
         self.rebuild && matches!(self.readback, Readback::Idle) && self.frame >= self.next_rebuild
     }
@@ -420,7 +464,7 @@ impl ShadowMatrixPass {
 }
 impl RenderPass for ShadowMatrixPass {
     fn scene_buffers(&self) -> &'static [&'static str] {
-        &[helio_light_api::LIGHT_LIST]
+        &[helio_light_api::LIGHT_LIST, helio_light_api::DIRECTIONAL_LIGHTS]
     }
 
     fn name(&self) -> &'static str {
@@ -467,7 +511,29 @@ impl RenderPass for ShadowMatrixPass {
             .scene_buffers
             .get(helio_core::BufferKey::of(helio_light_api::LIGHT_LIST));
         self.rows = lights.map_or(0, |l| l.row_capacity());
-        if let Some(l) = lights.filter(|l| l.buffer != self.bound_lights) {
+        let sun = ctx
+            .scene_buffers
+            .get(helio_core::BufferKey::of(helio_light_api::DIRECTIONAL_LIGHTS))
+            .map(|handle| &handle.buffer);
+        let new_sun = sun.filter(|buffer| **buffer != self.bound_sun);
+        if let Some(buffer) = new_sun {
+            self.bound_sun = buffer.clone();
+        }
+        let new_lights = lights.filter(|l| l.buffer != self.bound_lights);
+        if new_sun.is_some() && new_lights.is_none() {
+            self.caster_bind_group = self.allocation_bindings(ctx.device);
+            self.rebuild = true;
+        }
+        // Skipped only on positive evidence: rays trace the sun and the
+        // frame's demands, which this graph collected, do not name its maps.
+        let skip = self.sun_traced.get()
+            && sun.is_some()
+            && !helio_core::is_demanded(ctx.registry, helio_light_api::SUN_SHADOW_MAPS);
+        if skip != self.sun_skipped {
+            self.sun_skipped = skip;
+            self.rebuild = true;
+        }
+        if let Some(l) = new_lights {
             self.bound_lights = l.buffer.clone();
             self.candidates = buffer(
                 ctx.device,
@@ -487,17 +553,7 @@ impl RenderPass for ShadowMatrixPass {
                     &self.shadow_hashes_buf,
                 ],
             );
-            self.caster_bind_group = bind(
-                ctx.device,
-                &self.caster_bind_group_layout,
-                &[
-                    &self.bound_lights,
-                    &self.caster_params_buf,
-                    &self.proposed,
-                    &self.committed,
-                    &self.candidates,
-                ],
-            );
+            self.caster_bind_group = self.allocation_bindings(ctx.device);
             self.rebuild = true;
             self.commit = true;
             self.next_rebuild = 0;
@@ -617,7 +673,7 @@ impl RenderPass for ShadowMatrixPass {
                 ctx.height.max(1) as f32,
                 max_res as f32,
                 self.budget.hysteresis,
-                0.0,
+                f32::from(u8::from(self.sun_skipped)),
             ],
         };
         ctx.queue
