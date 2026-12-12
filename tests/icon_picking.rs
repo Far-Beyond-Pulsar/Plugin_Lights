@@ -17,16 +17,20 @@ use pulsar_scenedb::{Entity, World};
 struct TestBox;
 
 inventory::submit! {
-    engine_backend::subsystems::render::helio_renderer::ContentGeometryRegistration {
+    engine_backend::subsystems::render::helio_renderer::PickRegistration {
         origin: pulsar_plugins::origin!(),
         name: "test_box",
-        local_bounds: |world, object| {
-            world
-                .get::<TestBox>(object)
-                .map(|_| (Vec3::splat(-0.5), Vec3::splat(0.5)))
+        shape: |world, object| {
+            world.get::<TestBox>(object).map(|_| {
+                engine_backend::subsystems::render::helio_renderer::PickShape::Box {
+                    min: Vec3::splat(-0.5),
+                    max: Vec3::splat(0.5),
+                }
+            })
         },
-        hit: |_, _, _, _| None,
-        triangles: |_, _| {},
+        hit: None,
+        triangles: None,
+        sub_objects: None,
     }
 }
 

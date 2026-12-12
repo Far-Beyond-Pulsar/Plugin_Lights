@@ -29,6 +29,16 @@ struct SunRayParams {
     // Cut-outs a ray alpha-tests at most (`shadows.sun_ray_cut_outs`, up to
     // `MAX_CUT_OUTS`); past them it is blocked. 0: every cut-out solid.
     cut_outs: u32,
+    // Metres from the eye the sun is traced within (`shadows.sun_rays_within_shadow_distance`,
+    // the shadow distance); 0: no limit.
+    range: f32,
+    // 1: past the range the canopy cover grid dims the sun (`shadows.sun_far_cover`).
+    far_cover: u32,
+    // 1: the sun's rays count the meshes' coarse canopy boxes (`shadows.sun_volume_shadows`).
+    volumes: u32,
+    // Metres past which the cover stand-in dims the sun (`shadows.sun_far_cover_from`, 0: everywhere): nearer,
+    // the traced impostor casters are the canopy's shadow.
+    cover_from: f32,
 }
 
 // The primary sun, as the lights publish it (`DIRECTIONAL_LIGHTS`; read as
@@ -53,6 +63,10 @@ struct SunRow { toward: vec4<f32>, radiance: vec4<f32>, disk: vec4<f32> }
 @group(1) @binding(3) var<storage, read> proxy_vertices: array<f32>;
 @group(1) @binding(4) var<storage, read> proxy_indices: array<u32>;
 @group(1) @binding(5) var<storage, read> skinned_vertices: array<u32>;
+// The meshes' canopy cover grid (`helio_mesh_api::RAY_CANOPY_COVER`): vec4 0 = (origin x, origin z, cell, side
+// in cells; 0: none); then side x side cells of (canopy bottom, canopy top, cover 0..1, crowns), frame-relative
+// metres. The sun reads the first three (the crowns are the canopy sky occlusion's).
+@group(1) @binding(6) var<storage, read> canopy_cover: array<vec4<f32>>;
 // Group 2: the material rows and the texture table for the cut-outs' alpha
 // (`helio_mats::vg_alpha`, spliced in before this file, from binding 1).
 
@@ -62,6 +76,26 @@ struct SunRow { toward: vec4<f32>, radiance: vec4<f32>, disk: vec4<f32> }
 const MIN_OFFSET: f32 = 0.0005;
 const OFFSET_PIXELS: f32 = 0.25;
 const SUN_RAY_FAR: f32 = 100000.0;
+// What a fully covered, fully deep cell takes of the sun past the range (the cover stand-in).
+const FAR_CANOPY_ABSORB: f32 = 0.8;
+
+// The sun at `p` past the traced range, from the canopy cover grid: the cell's cover dims it by how far down
+// into the canopy `p` is (the ground fully, the tops not at all). 1 where there is no grid or no cover.
+fn far_sun(p: vec3<f32>) -> f32 {
+    if params.far_cover == 0u || arrayLength(&canopy_cover) < 2u { return 1.0; }
+    // Within the traced casters' reach they are the canopy's shadow; the stand-in fades in over the fifth before.
+    let share = select(1.0, smoothstep(0.8 * params.cover_from, params.cover_from, distance(p, cameras[0].position_near.xyz)), params.cover_from > 0.0);
+    if share <= 0.0 { return 1.0; }
+    let head = canopy_cover[0];
+    let side = u32(head.w);
+    if side == 0u || arrayLength(&canopy_cover) < 1u + side * side { return 1.0; }
+    let c = (p.xz - head.xy) / head.z;
+    if c.x < 0.0 || c.y < 0.0 || c.x >= f32(side) || c.y >= f32(side) { return 1.0; }
+    let cell = canopy_cover[1u + u32(c.y) * side + u32(c.x)];
+    if cell.z <= 0.0 { return 1.0; }
+    let deep = clamp((cell.y - p.y) / max(cell.y - cell.x, 1.0), 0.0, 1.0);
+    return 1.0 - FAR_CANOPY_ABSORB * clamp(cell.z, 0.0, 1.0) * deep * share;
+}
 
 // Interleaved gradient noise (Jimenez 2014) of a pixel, advanced by the
 // golden ratio each frame so the frames' samples tile the disk.
@@ -77,7 +111,7 @@ fn sun_noise(p: vec2<f32>, frame: u32, salt: f32) -> f32 {
 // where its alpha says the surface is, from either side (the meshes'
 // `cut_out_shadow`, at the ray's footprint `width`, at most `params.cut_outs`
 // tested), a sheet tints it.
-fn sun_ray_clear(origin: vec3<f32>, dir: vec3<f32>, width: f32, seed: u32) -> f32 {
+fn sun_ray_clear(origin: vec3<f32>, dir: vec3<f32>, width: f32, seed: u32, far: f32) -> f32 {
     var query: ray_query;
     let rows = params.flags.y != 0u;
     // Rows whose BLAS opacity does not match them: every hit a candidate.
@@ -86,7 +120,7 @@ fn sun_ray_clear(origin: vec3<f32>, dir: vec3<f32>, width: f32, seed: u32) -> f3
     var cut_outs = 0u;
     rayQueryInitialize(&query, acc_struct, RayDesc(
         select(0x04u, 0x02u, force),
-        0x03u, 0.0, SUN_RAY_FAR, origin, dir));
+        0x03u, 0.0, far, origin, dir));
     while rayQueryProceed(&query) {
         let hit = rayQueryGetCandidateIntersection(&query);
         if is_cut_out(ray_row(hit)) {
@@ -98,6 +132,13 @@ fn sun_ray_clear(origin: vec3<f32>, dir: vec3<f32>, width: f32, seed: u32) -> f3
         if !rows || hit.instance_index >= ray_transmission_count() {
             rayQueryTerminate(&query);
             return 0.0;
+        }
+        // A coarse volume (a cell's axis-aligned canopy box, which on a slope holds air above the crowns) is
+        // passed unless asked for (`volumes`), and then it counts its front faces only: a surface inside it is
+        // not shadowed by it, a surface outside is by the face its ray enters through.
+        let row = ray_row(hit);
+        if row < arrayLength(&instances) && (instances[row].flags & RAY_INSTANCE_VOLUME) != 0u && (params.volumes == 0u || !hit.front_face) {
+            continue;
         }
         let tint = ray_transmission.rows[hit.instance_index].rgb;
         throughput *= dot(tint, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -128,6 +169,13 @@ fn cs_sun_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
     // A surface lit from behind (two-sided foliage) is traced from its lit side.
     N = select(N, -N, dot(N, toward) < 0.0);
     let distance = length(world_pos - cameras[0].position_near.xyz);
+    // Past the range the sun is not shadowed here (the maps' own end): no trace, and the terrain
+    // and hills there cast nothing onto the near scene by length either (`far`).
+    if params.range > 0.0 && distance >= params.range {
+        textureStore(sun_visibility_out, px, vec4<f32>(far_sun(world_pos), toward));
+        return;
+    }
+    let far = select(SUN_RAY_FAR, params.range, params.range > 0.0);
     let offset = max(MIN_OFFSET, OFFSET_PIXELS * params.pixel_scale * distance);
     let origin = world_pos + N * offset;
 
@@ -151,9 +199,13 @@ fn cs_sun_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
         // slanted cards (grass, leaves) into a mip where thin blades let most
         // rays through.
         let seed = hash(gid.x ^ (gid.y * 0x9e3779b9u) ^ (params.frame * 0x85ebca6bu) ^ i);
-        lit += sun_ray_clear(origin, d, 0.0, seed);
+        lit += sun_ray_clear(origin, d, 0.0, seed, far);
     }
-    var visibility = lit / f32(n);
+    var visibility = lit / f32(n) * far_sun(world_pos);
+    // The last fifth of the range fades to unshadowed: no new edge at the range.
+    if params.range > 0.0 {
+        visibility = mix(visibility, far_sun(world_pos), smoothstep(0.8 * params.range, params.range, distance));
+    }
     if params.flags.x != 0u {
         let before = textureLoad(prior, min(vec2<u32>(gid.xy), textureDimensions(prior) - vec2<u32>(1u)), 0);
         if dot(before.yzw, before.yzw) > 0.5 && dot(normalize(before.yzw), toward) > 0.99999 {

@@ -26,3 +26,6 @@ helio-components = { workspace = true, optional = true }
 pulsar_scenedb_derive = { workspace = true, optional = true }
 # `#[derive(SceneStore)]` expands to `::serde_json`, `::wgpu` and reflection paths.
 serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+pollster = "0.4"

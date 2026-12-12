@@ -55,6 +55,14 @@ struct Params {
     pixel_scale: f32,
     /// Cut-outs a ray alpha-tests at most (`ShadowSettings::sun_ray_cut_outs`).
     cut_outs: u32,
+    /// Metres from the eye past which a pixel is not traced and the rays are no longer (0: no limit).
+    range: f32,
+    /// 1: past the range the canopy cover grid dims the sun.
+    far_cover: u32,
+    /// 1: the sun's rays count the canopy boxes.
+    volumes: u32,
+    /// Metres past which the cover stand-in dims the sun (`ShadowSettings::sun_far_cover_from`).
+    cover_from: f32,
 }
 
 const PARAMS_BYTES: u64 = std::mem::size_of::<Params>() as u64;
@@ -66,6 +74,11 @@ pub struct SunRayPass {
     traced: crate::SunTraced,
     samples: u32,
     cut_outs: u32,
+    /// `Params::range`.
+    range: f32,
+    far_cover: bool,
+    cover_from: f32,
+    volumes: bool,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     /// Group 1: the meshes' ray rows and pools, for the cut-out test.
@@ -130,6 +143,23 @@ impl SunRayPass {
         self
     }
 
+    /// The distance from the eye the sun is traced within, metres (0: everywhere): past it a pixel
+    /// is lit by the sun unshadowed, as the shadow maps leave a pixel past their distance, and a
+    /// ray is no longer than it. Fades over the last fifth.
+    pub fn with_range(mut self, metres: f32, far_cover: bool, volumes: bool) -> Self {
+        self.range = metres.max(0.0);
+        self.far_cover = far_cover;
+        self.volumes = volumes;
+        self
+    }
+
+    /// The distance past which the canopy cover stand-in dims the sun (0: everywhere), fading in over the
+    /// fifth before it.
+    pub fn with_cover_from(mut self, metres: f32) -> Self {
+        self.cover_from = metres.max(0.0);
+        self
+    }
+
     pub fn new(device: &wgpu::Device, samples: u32, cut_outs: u32) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Sun rays"),
@@ -166,7 +196,7 @@ impl SunRayPass {
         });
         let meshes_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Sun rays meshes"),
-            entries: &(0..6).map(|binding| entry(binding, storage_buffer())).collect::<Vec<_>>(),
+            entries: &(0..7).map(|binding| entry(binding, storage_buffer())).collect::<Vec<_>>(),
         });
         let binding = helio_mats::MaterialBindingConfig::for_device(device);
         let materials_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -224,6 +254,10 @@ impl SunRayPass {
             traced: Default::default(),
             samples,
             cut_outs: cut_outs.min(SunMode::MAX_CUT_OUTS),
+            range: 0.0,
+            far_cover: false,
+            cover_from: 0.0,
+            volumes: false,
             pipeline,
             layout,
             meshes_layout,
@@ -298,6 +332,7 @@ impl RenderPass for SunRayPass {
             helio_mesh_api::RAY_PROXY_VERTICES,
             helio_mesh_api::RAY_PROXY_INDICES,
             helio_mesh_api::RAY_SKINNED_VERTICES,
+            helio_mesh_api::RAY_CANOPY_COVER,
             helio_mats::MATERIAL_TEXTURES,
         ] {
             builder.read_optional(name);
@@ -328,6 +363,10 @@ impl RenderPass for SunRayPass {
             flags: [0, 0],
             pixel_scale: 2.0 / (p[5].abs().max(1e-12) * size[1] as f32),
             cut_outs: self.cut_outs,
+            range: self.range,
+            far_cover: u32::from(self.far_cover),
+            volumes: u32::from(self.volumes),
+            cover_from: self.cover_from,
         };
         ctx.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         Ok(())
@@ -448,6 +487,7 @@ impl RenderPass for SunRayPass {
             named(helio_mesh_api::RAY_PROXY_VERTICES),
             named(helio_mesh_api::RAY_PROXY_INDICES),
             named(helio_mesh_api::RAY_SKINNED_VERTICES),
+            named(helio_mesh_api::RAY_CANOPY_COVER),
         ]
         .map(|buffer| buffer.unwrap_or_else(|| self.no_rows.clone()));
         let meshes_entries: Vec<_> = meshes
@@ -566,7 +606,9 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
             settings.sun_ray_samples.clamp(1, SunMode::MAX_SAMPLES),
             settings.sun_ray_cut_outs,
         )
-        .with_sun_traced(traced),
+        .with_sun_traced(traced)
+        .with_range(settings.sun_ray_range, settings.sun_far_cover, settings.sun_volume_shadows)
+        .with_cover_from(settings.sun_far_cover_from),
     ));
     Ok(())
 }
@@ -581,4 +623,29 @@ pub(crate) fn node() -> NodeDescriptor {
         build,
     )
     .in_slot(Slot::LightingInputs, -20)
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    /// `SunRayParams` (sun_rays.wgsl) is 48 bytes: the pad words fill its last 16-byte row.
+    #[test]
+    fn the_params_are_the_shaders_48_bytes() {
+        assert_eq!(PARAMS_BYTES, 48);
+        assert_eq!(std::mem::offset_of!(Params, range), 32);
+        assert_eq!(std::mem::offset_of!(Params, far_cover), 36);
+    }
+
+    /// The sun is traced within the shadow distance by default, and the setting turns it off.
+    #[test]
+    fn the_sun_is_traced_to_two_kilometres_with_the_far_stand_in_on() {
+        let settings = ShadowSettings::default();
+        assert_eq!(settings.sun_ray_range, 2000.0);
+        assert!(settings.sun_far_cover);
+        assert!(!settings.sun_volume_shadows);
+        assert_eq!(std::mem::offset_of!(Params, volumes), 40);
+        assert_eq!(std::mem::offset_of!(Params, cover_from), 44);
+        assert_eq!(settings.sun_far_cover_from, 1800.0);
+    }
 }

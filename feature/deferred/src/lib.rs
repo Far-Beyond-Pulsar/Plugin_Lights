@@ -31,16 +31,16 @@ pub use gpu_types::*;
 /// Sampled textures visible to each deferred-light fragment entry point
 /// (their pipeline layouts; a test counts them).
 ///
-/// Base lighting uses ten G-buffer inputs (the depth, the sun's
-/// visibility and the indirect occlusion included) and four scene textures (the dynamic and static
+/// Base lighting uses eleven G-buffer inputs (the depth, the sun's
+/// visibility and the indirect occlusion, near and far, included) and four scene textures (the dynamic and static
 /// shadow atlases, the IES profiles, the shadow transmittance). Reflection
-/// composition uses six G-buffer inputs (the indirect occlusion
-/// included), the environment cubes, two
+/// composition uses seven G-buffer inputs (the indirect occlusion, near and
+/// far, included), the environment cubes, two
 /// indirect-specular layers and the transmission. Both also read the sky's
 /// radiance table (one more: a surface's sky specular and a coat's sky
 /// reflection where no cube holds the sky).
-pub const BASE_SAMPLED_TEXTURE_COUNT: u32 = 15;
-pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 11;
+pub const BASE_SAMPLED_TEXTURE_COUNT: u32 = 16;
+pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 12;
 const _: () = assert!(BASE_SAMPLED_TEXTURE_COUNT <= 16);
 const _: () = assert!(REFLECTION_SAMPLED_TEXTURE_COUNT <= 16);
 
@@ -102,7 +102,10 @@ struct DeferredGlobals {
     /// (`ShadowSettings::sun_mode`): a pixel whose sun visibility holds the
     /// sun's direction takes it as the sun's shadow and reads no cascade.
     sun_traced: u32,
-    _pad: [u32; 2],
+    /// 1: a crown's light through its leaves is the broad lobe
+    /// (`ShadowSettings::leaf_transmission_lobe`).
+    leaf_transmission_lobe: u32,
+    _pad: u32,
 }
 
 pub struct DeferredLightPass {
@@ -113,6 +116,7 @@ pub struct DeferredLightPass {
     shadow_config_buf: wgpu::Buffer,
     contact_reach: f32,
     sun_traced: bool,
+    leaf_transmission_lobe: bool,
     bgl_0: wgpu::BindGroupLayout,
     fallback_shadow_caster_counts: wgpu::Buffer,
     /// A zeroed `SkyFrame`: no atmosphere, bound until one publishes.
@@ -737,6 +741,7 @@ impl DeferredLightPass {
             ies_sampler,
             contact_reach: helio_light_api::ShadowSettings::default().contact_distance,
             sun_traced: false,
+            leaf_transmission_lobe: helio_light_api::ShadowSettings::default().leaf_transmission_lobe,
             debug_mode: 0,
             unlit_debug_view: false,
             measured_lighting_ms: 0.0,
@@ -768,6 +773,11 @@ impl DeferredLightPass {
     /// none).
     /// Whether the primary sun's shadow is the traced sun visibility
     /// (`ShadowSettings::sun_mode`, built with the pass that traces it).
+    /// `ShadowSettings::leaf_transmission_lobe`.
+    pub fn set_leaf_transmission_lobe(&mut self, on: bool) {
+        self.leaf_transmission_lobe = on;
+    }
+
     pub fn set_sun_traced(&mut self, traced: bool) {
         self.sun_traced = traced;
     }
@@ -845,6 +855,7 @@ impl RenderPass for DeferredLightPass {
         builder.read_optional(helio_light_api::REMAPPED_TILE_LIGHTS);
         builder.read_optional(SKY_RADIANCE);
         builder.read_optional(helio_frame_api::lighting::indirect_occlusion::TEXTURE);
+        builder.read_optional(helio_frame_api::lighting::indirect_occlusion::FAR);
         builder.write_color_raw(
             helio_frame_api::color::SCENE_COLOR,
             self.pre_aa_format,
@@ -899,7 +910,8 @@ impl RenderPass for DeferredLightPass {
             contact_reach: self.contact_reach,
             unlit_albedo: u32::from(self.unlit_debug_view),
             sun_traced: u32::from(self.sun_traced),
-            _pad: [0; 2],
+            leaf_transmission_lobe: u32::from(self.leaf_transmission_lobe),
+            _pad: 0,
         };
         ctx.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         Ok(())
@@ -981,6 +993,11 @@ impl RenderPass for DeferredLightPass {
             .registry
             .texture_binding(helio_frame_api::lighting::indirect_occlusion::TEXTURE)
             .unwrap_or(&self.fallback_ssr_view);
+        // The far occlusion; the 1x1 stand-in reads as the sky open.
+        let far_occlusion_view = ctx
+            .registry
+            .texture_binding(helio_frame_api::lighting::indirect_occlusion::FAR)
+            .unwrap_or(&self.fallback_ssr_view);
 
         let gbuffer_key: Vec<wgpu::TextureView> = [
             gbuffer.views[0],
@@ -993,6 +1010,7 @@ impl RenderPass for DeferredLightPass {
             extra_view,
             directional_visibility_view,
             occlusion_view,
+            far_occlusion_view,
         ]
         .into_iter()
         .cloned()
@@ -1018,6 +1036,7 @@ impl RenderPass for DeferredLightPass {
                     texture_view_entry(9, extra_view),
                     texture_view_entry(10, directional_visibility_view),
                     texture_view_entry(11, occlusion_view),
+                    texture_view_entry(12, far_occlusion_view),
                 ],
             }));
             self.bind_group_1_key = Some(gbuffer_key);
@@ -1030,6 +1049,7 @@ impl RenderPass for DeferredLightPass {
             ctx.depth,
             surface_view,
             occlusion_view,
+            far_occlusion_view,
         ]
         .into_iter()
         .cloned()
@@ -1049,6 +1069,7 @@ impl RenderPass for DeferredLightPass {
                         },
                         texture_view_entry(7, surface_view),
                         texture_view_entry(11, occlusion_view),
+                        texture_view_entry(12, far_occlusion_view),
                     ],
                 }));
             self.reflection_bind_group_1_key = Some(reflection_gbuffer_key);
@@ -1772,8 +1793,9 @@ fn base_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
         // Extra surface data: roughness_aniso_x, roughness_aniso_y, aniso_rotation, bitcast<f32>(flags) (Rgba16Float)
         texture_entry(9, wgpu::TextureSampleType::Float { filterable: false }),
         texture_entry(10, wgpu::TextureSampleType::Float { filterable: false }),
-        // The frame's indirect occlusion (binding 11)
+        // The frame's indirect occlusion (binding 11) and far occlusion (12)
         texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(12, wgpu::TextureSampleType::Float { filterable: false }),
     ]
 }
 
@@ -1880,6 +1902,7 @@ fn reflection_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
         },
         texture_entry(7, wgpu::TextureSampleType::Float { filterable: false }),
         texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(12, wgpu::TextureSampleType::Float { filterable: false }),
     ]
 }
 
