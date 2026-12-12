@@ -120,6 +120,43 @@ pub static SHADOWS: Group = Group {
             16,
             "Leaves, grass and fences a sun ray tests for holes before it counts as blocked: fewer is cheaper in foliage and darker under dense canopies; 0 shadows every cut-out as a solid card",
         ),
+        number(
+            "sun_ray_range",
+            "Sun Ray Range (m)",
+            "Shadows",
+            (0.0, 20000.0, 100.0),
+            2000.0,
+            "Trace the ray-traced sun only within this distance of the eye (0: every pixel, every ray to the horizon): past it a pixel takes the far canopy stand-in or is lit unshadowed (fading in over the last fifth) and a ray is no longer than the range, so coarse far terrain does not throw large hard-edged shadows onto the near scene, and far pixels cost no rays",
+        ),
+        toggle(
+            "sun_far_cover",
+            "Far Sun From Canopy Cover",
+            "Shadows",
+            true,
+            "Dim the sun by the canopy's cover where a surface lies under it (1 - 0.8 x cover x depth into the canopy: the ground fully, the crown tops not at all), from the cover grid, at any distance; past the traced range it is all the sun's shadow: a forest's floor stays shaded. Needs the canopy cover grid (ray tracing: canopy cover radius)",
+        ),
+        number(
+            "sun_far_cover_from",
+            "Canopy Cover From (m)",
+            "Shadows",
+            (0.0, 20000.0, 100.0),
+            1800.0,
+            "Distance from the eye past which the canopy cover dims the sun (fading in over the fifth before it); 0: at every distance. Nearer, the traced impostor shadows (Mesh Impostors: Traced Sun Shadows, stored plants included) shade the canopy and the ground under it tree by tree, out to about 1.8 km, so the cover would shade them twice",
+        ),
+        toggle(
+            "sun_volume_shadows",
+            "Sun Meets Canopy Boxes",
+            "Shadows",
+            false,
+            "The ray-traced sun also meets the coarse canopy boxes: a box is a cell's axis-aligned bounds, so on a slope it holds air above the crowns and throws large straight-edged shadows. Off: the canopy cover grid dims the ground under the canopy instead",
+        ),
+        toggle(
+            "leaf_transmission_lobe",
+            "Crown Back-Light Lobe",
+            "Shadows",
+            true,
+            "Light through a crown of leaves (an impostor texel) is a broad lobe of the sun's angle to the crown's normal, as a crown of leaves facing every way returns it, instead of one leaf's cosine, which lit a crown's far side in hot patches and left its near side without back-light. A few more shader instructions on impostor pixels, no memory",
+        ),
         toggle(
             "page_invalidation",
             "Shadow Page Invalidation",
@@ -163,6 +200,11 @@ impl ShadowSettings {
         };
         shadows.sun_ray_samples = (settings.number("sun_ray_samples") as u32).clamp(1, SunMode::MAX_SAMPLES);
         shadows.sun_ray_cut_outs = (settings.number("sun_ray_cut_outs") as u32).min(SunMode::MAX_CUT_OUTS);
+        shadows.leaf_transmission_lobe = settings.bool("leaf_transmission_lobe");
+        shadows.sun_ray_range = (settings.number("sun_ray_range") as f32).max(0.0);
+        shadows.sun_far_cover = settings.bool("sun_far_cover");
+        shadows.sun_far_cover_from = (settings.number("sun_far_cover_from") as f32).max(0.0);
+        shadows.sun_volume_shadows = settings.bool("sun_volume_shadows");
         shadows
     }
 }

@@ -146,6 +146,27 @@ pub struct ShadowSettings {
     /// cheaper in foliage and darker under dense canopies; 0 takes every
     /// cut-out as solid.
     pub sun_ray_cut_outs: u32,
+    /// Light through a crown of leaves (an impostor texel) is a broad lobe of
+    /// the sun's angle to the crown's normal, as a crown of leaves facing
+    /// every way returns it, not one leaf's cosine (which lights a crown's
+    /// far side in hot patches). Off: the cosine.
+    pub leaf_transmission_lobe: bool,
+    /// [`SunMode::Rays`] traces the sun only within this many metres of the eye (0: every pixel, every ray to the
+    /// horizon). Past it a pixel takes the far stand-in ([`Self::sun_far_cover`]) or is lit unshadowed, fading in over
+    /// the last fifth, and a ray is no longer than it: coarse far terrain a long way off does not throw large
+    /// hard-edged shadows onto the near scene, and far pixels cost no rays.
+    pub sun_ray_range: f32,
+    /// Past the traced range the sun is dimmed by the canopy's cover where the ground lies under it (the meshes'
+    /// canopy cover grid, `ray_tracing.canopy_cover_radius`): `1 - 0.8 x cover` at the ground, 1 at the tops.
+    pub sun_far_cover: bool,
+    /// Metres from the eye past which the canopy cover stand-in dims the sun (fading in over the fifth before
+    /// it); 0: at every distance. Nearer, the traced impostor casters (crowns, stored plants) are the canopy's
+    /// shadow, so the stand-in would count it twice: the default is the impostor tracer's reach.
+    pub sun_far_cover_from: f32,
+    /// The ray-traced sun also meets the meshes' coarse canopy boxes (`CanopyVolumes`). Off by default: a box is
+    /// the cell's axis-aligned bounds, so on a slope it holds air above the crowns and throws large straight-edged
+    /// shadows; the canopy cover grid ([`Self::sun_far_cover`]) dims the ground under the canopy instead.
+    pub sun_volume_shadows: bool,
 }
 
 /// What decides the primary sun's shadow.
@@ -189,6 +210,11 @@ impl Default for ShadowSettings {
             sun_mode: SunMode::default(),
             sun_ray_samples: 4,
             sun_ray_cut_outs: SunMode::MAX_CUT_OUTS,
+            leaf_transmission_lobe: true,
+            sun_ray_range: 2000.0,
+            sun_far_cover: true,
+            sun_far_cover_from: 1800.0,
+            sun_volume_shadows: false,
         }
     }
 }

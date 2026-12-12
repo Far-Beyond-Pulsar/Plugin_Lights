@@ -97,3 +97,13 @@ pub const CONTACT_SHADOW_SNIPPET: helio_core::shader::ShaderSnippet =
 /// (`shadow_csm_select`) and projection into a face (`shadow_project`).
 pub const SHADOW_LOOKUP_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use shadow_lookup", "shaders/shadow_lookup.wgsl");
+
+/// A light's visibility at a point in mid-air, for a medium without a surface
+/// (`//!use shadow_visibility`, over the prelude, [`LIGHT_LIST_SNIPPET`],
+/// [`SHADOW_ATLAS_SNIPPET`] and [`SHADOW_LOOKUP_SNIPPET`]): `shadow_map_face`
+/// (the face of a light's maps that holds the point), `shadow_map_query_point`
+/// (the point slid toward the light by texels of that face) and
+/// `shadow_map_lit` (one comparison against the dynamic and the static
+/// atlases). Ray fog reads the maps through it.
+pub const SHADOW_VISIBILITY_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use shadow_visibility", "shaders/shadow_visibility.wgsl");

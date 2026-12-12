@@ -66,7 +66,9 @@ struct Globals {
     // (`ShadowSettings::sun_mode`): where `sun_visibility` holds the sun's
     // direction it is the sun's whole shadow, and no cascade is read.
     sun_traced: u32,
-    _pad1: u32,
+    // 1: a crown's light through its leaves is the broad lobe
+    // (`SURFACE_FLAG_BROAD_TRANSMISSION`); 0: one leaf's cosine.
+    leaf_transmission_lobe: u32,
     _pad2: u32,
 }
 
@@ -172,6 +174,10 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 // normal, the indirect diffuse's and the indirect specular's multiplier.
 // 1x1 where no pass writes it (nothing occluded).
 @group(1) @binding(11) var indirect_occlusion: texture_2d<f32>;
+// The frame's far occlusion (`indirect_occlusion::FAR`): the sky beyond the
+// screen-space reach (a forest's crowns) and the light those occluders return.
+// 1x1 where no pass writes it (the sky open, nothing returned).
+@group(1) @binding(12) var indirect_occlusion_far: texture_2d<f32>;
 
 // Group 2 – lights, shadows, environment (same as forward geometry pass)
 @group(2) @binding(0) var <storage, read> lights:          array<GpuLight>;
@@ -604,9 +610,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     // occlusion included: `gbuffer_own_occlusion`). The occlusion nearer
     // than the frame's indirect diffuse resolves is its publisher's
     // (`helio_frame_api::lighting::indirect_occlusion`), in the indirect
-    // diffuse itself.
-    let ao_combined  = ao * indirect_occlusion_diffuse(
+    // diffuse itself. The far occlusion (`indirect_occlusion::FAR`: a
+    // canopy's crowns) hides the sky beyond that and returns its own light,
+    // which only the near term occludes (`ao_returned`); the multi-bounce
+    // estimate stands for near occluders, so the far visibility is not
+    // multi-bounced.
+    let far          = indirect_occlusion_far_load(indirect_occlusion_far, pix);
+    let ao_returned  = ao * indirect_occlusion_diffuse(
         indirect_occlusion_load(indirect_occlusion, pix, N_host), albedo);
+    let ao_combined  = ao_returned * far.visibility;
     if globals.debug_mode == 38u {
         let tile_x = u32(pix.x) / TILE_SIZE;
         let tile_y = u32(pix.y) / TILE_SIZE;
@@ -836,6 +848,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     var lit_surface = surface;
     lit_surface.normal = N;
     lit_surface.specular_f0 = F0;
+    if globals.leaf_transmission_lobe == 0u {
+        lit_surface.flags &= ~SURFACE_FLAG_BROAD_TRANSMISSION;
+    }
     // Its frame once, not a light (`bsdf_prepare`).
     let lit = bsdf_prepare(lit_surface);
     if ENABLE_LIGHTING {
@@ -884,7 +899,16 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
                 sun_is_traced = dot(normalize(sun_seen.yzw), -normalize(light.direction_outer.xyz)) > 0.99999;
             }
             if sun_is_traced {
+                // The traced visibility marches the casters' atlases from a few centimetres off the surface, so
+                // what stands within a blade's height of a receiver (grass on the ground, a leaf on its twig, a
+                // post on a floor) is below its scale: the screen's contact march holds it, as it does under
+                // the shadow maps. The nearer occluder wins, never both (no double shadow). A thin two-sided
+                // receiver (a blade, a leaf) keeps the traced term alone: the depth has no thickness, so its
+                // neighbours in front of it on screen read as occluders and a lit sward goes dark.
                 sf = clamp(sun_seen.x, 0.0, 1.0);
+                if !two_sided {
+                    sf = min(sf, contact_visibility(light, world_pos, N_receiver));
+                }
             } else if !remapped {
                 sf = shadow_factor(light_idx, world_pos, N_receiver, in.clip_pos.xy, globals.frame);
             } else if content_space == 0u && light.light_type != 0u {
@@ -1041,7 +1065,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         coat_extra = coat_light * fc * ao_combined;
     }
     let lo_final  = Lo * sheen_keep + Lo_sheen + Lo_coat;
-    let indirect  = ambient_final * ao_combined * sheen_keep;
+    // The far occluders' returned light reflects by the diffuse lobe as the
+    // sky's does (`far`, above; zero where nothing far is published).
+    let indirect  = (ambient_final * ao_combined + far.returned * diffuse * ao_returned) * sheen_keep;
     var color     = lo_final + indirect;
     if globals.debug_mode == 22u {
         return vec4<f32>(lo_final, 1.0);
@@ -1165,7 +1191,9 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         spec_ind = spec_ind * (1.0 - planar_hit.a) + planar_hit.rgb * lobe;
     }
 
-    let occlusion = indirect_occlusion_load(indirect_occlusion, pix, N_host);
+    // The far occluders hide the sky the probes reflect, too.
+    var occlusion = indirect_occlusion_load(indirect_occlusion, pix, N_host);
+    occlusion.visibility *= indirect_occlusion_far_load(indirect_occlusion_far, pix).visibility;
     let R_host = reflect(-normalize(cameras[0].position_near.xyz - world_pos_host), N_host);
     let contribution = spec_ind * ao_combined * indirect_specular_occlusion(occlusion, R_host, roughness);
     var added = vec3<f32>(0.0);
