@@ -53,6 +53,7 @@ impl Feature for ShadowViewsFeature {
 
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
+        registrar.node(crate::sun_rays::node());
         // Hot reload swaps the matrix pass with every pass that holds the
         // dirty flags it creates (a caster drawer declares the same handle).
         registrar.swap_shares::<LightDirtyFlags, ShadowMatrixPass>();
@@ -89,11 +90,12 @@ impl Feature for ShadowViewsFeature {
                     let dirty = LightDirtyFlags::new(device);
                     let hashes = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("Shadow Hashes"),
-                        size: MAX_SHADOW_CASTERS as u64 * 4,
+                        // A hash a face.
+                        size: MAX_SHADOW_CASTERS as u64 * 6 * 4,
                         usage: wgpu::BufferUsages::STORAGE,
                         mapped_at_creation: false,
                     });
-                    let (_, ih) = build.env.internal_size();
+                    let traced = build.env.shared(crate::SunTraced::default).clone();
                     build.graph.add_pass(Box::new(
                         ShadowMatrixPass::new(
                             device,
@@ -104,7 +106,8 @@ impl Feature for ShadowViewsFeature {
                             &hashes,
                             atlas_size,
                         )
-                        .with_budget(budget, ih),
+                        .with_budget(budget)
+                        .with_sun_traced(traced),
                     ));
                     build.env.shared(|| dirty);
                     Ok(())

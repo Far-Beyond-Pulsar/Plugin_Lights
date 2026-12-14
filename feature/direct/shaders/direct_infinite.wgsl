@@ -219,7 +219,7 @@ fn direct_infinite_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let row = slot * (traced.x * traced.y) + id.y * traced.x + id.x;
     let light_meta = inf_meta[row];
     let b = vec2<i32>(id.xy);
-    if light_meta.w < 0.5 {
+    if inf.budget.z == 0u || light_meta.w < 0.5 {
         textureStore(vis_signals, b, i32(slot), vec4<f32>(0.0, 0.0, DENOISE_VISIBILITY_MISS, 1.0));
         return;
     }

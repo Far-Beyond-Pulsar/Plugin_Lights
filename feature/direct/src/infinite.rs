@@ -179,6 +179,9 @@ struct InfiniteState {
     buffers: Option<InfiniteBuffers>,
     packed: Option<PackedOutput>,
     frame_buf: wgpu::Buffer,
+    resolve_frame_buf: wgpu::Buffer,
+    frame_data: GpuInfiniteFrame,
+    answers: Arc<stream::Answers>,
     selection: wgpu::Buffer,
     dir_vis_lights: wgpu::Buffer,
     no_dir_lights: wgpu::Buffer,
@@ -314,6 +317,7 @@ impl InfiniteState {
         signals: Vec<Signal>,
         lights_sampler_id: u32,
         stream: Stream,
+        answers: Arc<stream::Answers>,
         evaluation: LightEvaluation,
     ) -> Result<Self, String> {
         let budget = config
@@ -440,6 +444,14 @@ impl InfiniteState {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
+            resolve_frame_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Direct infinite resolve frame"),
+                size: INF_FRAME_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            frame_data: GpuInfiniteFrame::default(),
+            answers,
             selection: storage_buffer(device, "Direct infinite selection", SELECTION_BYTES),
             dir_vis_lights: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Directional visibility lights"),
@@ -553,6 +565,7 @@ impl InfiniteState {
             ],
             eye: [eye[0], eye[1], eye[2], 0.0],
         };
+        self.frame_data = frame;
         helio_core::upload::write_buffer(ctx.queue, &self.frame_buf, 0, bytemuck::bytes_of(&frame));
     }
 
@@ -560,6 +573,7 @@ impl InfiniteState {
         &mut self,
         ctx: &PassContext,
         with_eval: bool,
+        frame_buf: &wgpu::Buffer,
     ) -> Option<(wgpu::BindGroup, Option<wgpu::BindGroup>)> {
         let buffers = self.buffers.as_ref()?;
         let group = ctx
@@ -583,7 +597,7 @@ impl InfiniteState {
             resource: wgpu::BindingResource::TextureView(view),
         };
         let entries = [
-            entry(0, &self.frame_buf),
+            entry(0, frame_buf),
             entry(1, ctx.camera),
             tex_entry(2, ctx.depth),
             tex_entry(3, group.views[0]),
@@ -705,6 +719,7 @@ impl RenderPass for DirectInfinitePass {
         let mut state = self.state.lock().unwrap();
         match self.stage {
             InfiniteStage::Prepare => {
+                state.answers.begin();
                 state.cache.end_frame();
                 let active = state.active_slots;
                 if active == 0 {
@@ -713,7 +728,8 @@ impl RenderPass for DirectInfinitePass {
                     cmds.clear_buffer(&state.selection, 0, Some(16));
                     return Ok(());
                 }
-                let Some((g0, g1)) = state.bind_main(ctx, true) else {
+                let frame_buf = state.frame_buf.clone();
+                let Some((g0, g1)) = state.bind_main(ctx, true, &frame_buf) else {
                     return Ok(());
                 };
                 let Some(buffers) = state.buffers.as_ref() else {
@@ -762,7 +778,16 @@ impl RenderPass for DirectInfinitePass {
                 if active == 0 {
                     return Ok(());
                 }
-                let Some((g0, _)) = state.bind_main(ctx, false) else {
+                let mut resolve_frame = state.frame_data;
+                resolve_frame.budget[2] = u32::from(state.answers.complete());
+                helio_core::upload::write_buffer(
+                    ctx.queue,
+                    &state.resolve_frame_buf,
+                    0,
+                    bytemuck::bytes_of(&resolve_frame),
+                );
+                let frame_buf = state.resolve_frame_buf.clone();
+                let Some((g0, _)) = state.bind_main(ctx, false, &frame_buf) else {
                     return Ok(());
                 };
                 let Some(buffers) = state.buffers.as_ref() else {
@@ -954,12 +979,14 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     if !eval_scene_buffers.contains(&DIRECTIONAL_LIGHTS) {
         eval_scene_buffers.push(DIRECTIONAL_LIGHTS);
     }
+    let answers = stream::answers(build.env, &stream);
     let state = Arc::new(Mutex::new(InfiniteState::new(
         build.env,
         config,
         signals.clone(),
         lights_sampler_id,
         stream,
+        answers,
         evaluation,
     )?));
     if budget == 0 {

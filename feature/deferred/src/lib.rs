@@ -5,7 +5,9 @@ use helio_core::{
     RenderPass, Result as HelioResult,
 };
 use helio_frame_api::lighting::sky::{
-    SKY_FRAME, SKY_FRAME_BYTES, SKY_SNIPPET, SKY_TABLE, SKY_TABLE_BYTES, SKY_TABLE_SNIPPET,
+    sky_radiance_sampler as make_sky_radiance_sampler, sky_radiance_stand_in, SKY_FRAME,
+    SKY_FRAME_BYTES, SKY_RADIANCE, SKY_RADIANCE_SNIPPET, SKY_SNIPPET, SKY_TABLE, SKY_TABLE_BYTES,
+    SKY_TABLE_SNIPPET,
 };
 use helio_frame_api::lighting::{
     DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS, DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
@@ -30,15 +32,19 @@ pub use gpu_types::*;
 /// Sampled textures visible to each deferred-light fragment entry point
 /// (their pipeline layouts; a test counts them).
 ///
-/// Base lighting uses ten G-buffer/visibility inputs (the depth, sun's
-/// cloud-combined visibility and directional visibility array included) and
-/// five scene textures (the dynamic and static shadow atlases, the IES profiles,
-/// the shadow transmittance, the shaped lights' closed-form table). Reflection
-/// composition uses five G-buffer inputs, the environment cubes, two
-/// indirect-specular layers and the transmission.
-pub const BASE_SAMPLED_TEXTURE_COUNT: u32 = 15;
-pub const COMPOSITE_SAMPLED_TEXTURE_COUNT: u32 = 13;
-pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 9;
+/// Base lighting uses eleven G-buffer/occlusion inputs (the depth, sun's
+/// visibility and the indirect occlusion, near and far, included) and five
+/// scene textures (the dynamic and static shadow atlases, the IES profiles,
+/// the shadow transmittance, the shaped lights' closed-form table).
+/// Composite lighting uses the same eleven group-1 inputs and four direct
+/// textures (the denoised diffuse/specular signals and the directional
+/// visibility array). Reflection composition uses nine G-buffer/occlusion
+/// inputs (SSS and extra surface flags included for clearcoat sky
+/// reflection), the environment cubes, two indirect-specular layers,
+/// the transmission and the sky's radiance table.
+pub const BASE_SAMPLED_TEXTURE_COUNT: u32 = 16;
+pub const COMPOSITE_SAMPLED_TEXTURE_COUNT: u32 = 15;
+pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 14;
 const _: () = assert!(BASE_SAMPLED_TEXTURE_COUNT <= 16);
 const _: () = assert!(COMPOSITE_SAMPLED_TEXTURE_COUNT <= 16);
 const _: () = assert!(REFLECTION_SAMPLED_TEXTURE_COUNT <= 16);
@@ -56,9 +62,15 @@ const SHADER_SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_light_api::LIGHT_LTC_SNIPPET,
     SKY_SNIPPET,
     SKY_TABLE_SNIPPET,
+    SKY_RADIANCE_SNIPPET,
+    helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
     helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
+    helio_frame_api::lighting::indirect_occlusion::SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
     helio_light_api::SHADOW_ATLAS_SNIPPET,
+    helio_light_api::SHADOW_LOOKUP_SNIPPET,
+    helio_light_api::SHADOW_FILTER_SNIPPET,
+    helio_light_api::CONTACT_SHADOW_SNIPPET,
 ];
 
 #[repr(C)]
@@ -91,6 +103,17 @@ struct DeferredGlobals {
     /// Pads the struct to a 16-byte multiple, as WGSL requires of a uniform.
     measured_lighting_ms: f32,
     pixel_count: u32,
+    /// How far contact shadows march (m; 0: none).
+    contact_reach: f32,
+    /// 1 while another pass paints the debug mode into the G-buffer albedo.
+    unlit_albedo: u32,
+    /// 1 when the primary sun's shadow is the traced visibility
+    /// (`ShadowSettings::sun_mode`): a pixel whose sun visibility holds the
+    /// sun's direction takes it as the sun's shadow and reads no cascade.
+    sun_traced: u32,
+    /// 1: a crown's light through its leaves is the broad lobe
+    /// (`ShadowSettings::leaf_transmission_lobe`).
+    leaf_transmission_lobe: u32,
     _pad: u32,
 }
 
@@ -101,6 +124,9 @@ pub struct DeferredLightPass {
     reflection_debug_pipeline: helio_core::shader::DeferredRender,
     globals_buf: wgpu::Buffer,
     shadow_config_buf: wgpu::Buffer,
+    contact_reach: f32,
+    sun_traced: bool,
+    leaf_transmission_lobe: bool,
     bgl_0: wgpu::BindGroupLayout,
     fallback_shadow_caster_counts: wgpu::Buffer,
     /// A zeroed `SkyFrame`: no atmosphere, bound until one publishes.
@@ -134,10 +160,10 @@ pub struct DeferredLightPass {
         [wgpu::Sampler; 3],
         wgpu::Buffer,
     )>,
-    composite_bind_group_2_key: Option<(usize, [wgpu::TextureView; 3])>,
+    composite_bind_group_2_key: Option<(usize, [wgpu::TextureView; 4])>,
     bind_group_3_key: Option<[wgpu::Buffer; 7]>,
     reflection_bind_group_1_key: Option<Vec<wgpu::TextureView>>,
-    reflection_bind_group_2_key: Option<([wgpu::TextureView; 4], wgpu::Sampler, wgpu::Buffer)>,
+    reflection_bind_group_2_key: Option<([wgpu::TextureView; 5], wgpu::Sampler, wgpu::Buffer)>,
     fallback_tile_counts: wgpu::Buffer,
     fallback_tile_offsets: wgpu::Buffer,
     fallback_binned_tile_lights: wgpu::Buffer,
@@ -155,6 +181,8 @@ pub struct DeferredLightPass {
     shadow_depth_sampler: wgpu::Sampler,
     fallback_env_view: wgpu::TextureView,
     fallback_env_sampler: wgpu::Sampler,
+    no_sky_radiance: wgpu::TextureView,
+    sky_radiance_sampler: wgpu::Sampler,
     /// 1×1 black Rgba16Float: nothing adds transmission.
     fallback_transmission_view: wgpu::TextureView,
     /// Bound in place of `"environment_probes"` when no
@@ -177,6 +205,8 @@ pub struct DeferredLightPass {
     ies_profiles: Option<wgpu::TextureView>,
     ies_sampler: wgpu::Sampler,
     pub debug_mode: u32,
+    /// [`RenderPass::set_unlit_debug_view`].
+    unlit_debug_view: bool,
     /// Most recently completed GPU duration for this pass.
     measured_lighting_ms: f32,
     /// Whether the environment cubemap contributes indirect specular.
@@ -590,6 +620,7 @@ impl DeferredLightPass {
                     Some(&bgl_0),
                     Some(&reflection_bgl_1),
                     Some(&reflection_bgl_2),
+                    Some(&bgl_3),
                 ],
                 immediate_size: 0,
             });
@@ -691,6 +722,8 @@ impl DeferredLightPass {
             compare: None, // No comparison - returns actual depth values for PCSS blocker search
             ..Default::default()
         });
+        let no_sky_radiance = sky_radiance_stand_in(device);
+        let sky_radiance_sampler = make_sky_radiance_sampler(device);
         let (_fallback_env_texture, fallback_env_view) = black_cube_texture(device, queue);
         let fallback_env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Deferred Env Sampler"),
@@ -814,6 +847,8 @@ impl DeferredLightPass {
             shadow_depth_sampler,
             fallback_env_view,
             fallback_env_sampler,
+            no_sky_radiance,
+            sky_radiance_sampler,
             fallback_transmission_view,
             fallback_reflection_captures,
             fallback_surface_view,
@@ -824,7 +859,11 @@ impl DeferredLightPass {
             ltc_table,
             ies_profiles: None,
             ies_sampler,
+            contact_reach: helio_light_api::ShadowSettings::default().contact_distance,
+            sun_traced: false,
+            leaf_transmission_lobe: helio_light_api::ShadowSettings::default().leaf_transmission_lobe,
             debug_mode: 0,
+            unlit_debug_view: false,
             measured_lighting_ms: 0.0,
             enable_env_reflections: false,
         }
@@ -850,6 +889,23 @@ impl DeferredLightPass {
     }
 
     /// Set shadow quality at runtime (zero CPU cost per frame, one-time buffer write).
+    /// How far the contact shadows of lights that cast them march (m; 0:
+    /// none).
+    /// Whether the primary sun's shadow is the traced sun visibility
+    /// (`ShadowSettings::sun_mode`, built with the pass that traces it).
+    /// `ShadowSettings::leaf_transmission_lobe`.
+    pub fn set_leaf_transmission_lobe(&mut self, on: bool) {
+        self.leaf_transmission_lobe = on;
+    }
+
+    pub fn set_sun_traced(&mut self, traced: bool) {
+        self.sun_traced = traced;
+    }
+
+    pub fn set_contact_reach(&mut self, metres: f32) {
+        self.contact_reach = metres.max(0.0);
+    }
+
     pub fn set_shadow_quality(
         &mut self,
         quality: helio_light_api::ShadowQuality,
@@ -861,6 +917,17 @@ impl DeferredLightPass {
 }
 
 impl RenderPass for DeferredLightPass {
+    fn declare_frame_demands(
+        &mut self,
+        _ctx: &helio_core::PrepareContext,
+        demands: &mut helio_core::FrameDemands,
+    ) {
+        // A view whose sun is not traced is shadowed by the maps.
+        if !self.sun_traced {
+            demands.demand(helio_light_api::SUN_SHADOW_MAPS);
+        }
+    }
+
     fn scene_buffers(&self) -> &'static [&'static str] {
         &[ENVIRONMENT_PROBES, LIGHT_LIST]
     }
@@ -911,6 +978,9 @@ impl RenderPass for DeferredLightPass {
         builder.read_optional("direct_diffuse_denoised0");
         builder.read_optional("direct_diffuse_denoised1");
         builder.read_optional("direct_specular_denoised0");
+        builder.read_optional(SKY_RADIANCE);
+        builder.read_optional(helio_frame_api::lighting::indirect_occlusion::TEXTURE);
+        builder.read_optional(helio_frame_api::lighting::indirect_occlusion::FAR);
         builder.write_color_raw(
             helio_frame_api::color::SCENE_COLOR,
             self.pre_aa_format,
@@ -962,6 +1032,10 @@ impl RenderPass for DeferredLightPass {
             enable_env_reflections: self.enable_env_reflections as u32,
             measured_lighting_ms: self.measured_lighting_ms,
             pixel_count: ctx.width.saturating_mul(ctx.height).max(1),
+            contact_reach: self.contact_reach,
+            unlit_albedo: u32::from(self.unlit_debug_view),
+            sun_traced: u32::from(self.sun_traced),
+            leaf_transmission_lobe: u32::from(self.leaf_transmission_lobe),
             _pad: 0,
         };
         ctx.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
@@ -1042,6 +1116,16 @@ impl RenderPass for DeferredLightPass {
             .registry
             .texture_binding(DIRECTIONAL_VISIBILITY)
             .unwrap_or(&self.fallback_dir_vis_view);
+        // The frame's indirect occlusion; the 1x1 stand-in reads as nothing occluded.
+        let occlusion_view = ctx
+            .registry
+            .texture_binding(helio_frame_api::lighting::indirect_occlusion::TEXTURE)
+            .unwrap_or(&self.fallback_ssr_view);
+        // The far occlusion; the 1x1 stand-in reads as the sky open.
+        let far_occlusion_view = ctx
+            .registry
+            .texture_binding(helio_frame_api::lighting::indirect_occlusion::FAR)
+            .unwrap_or(&self.fallback_ssr_view);
 
         let gbuffer_key: Vec<wgpu::TextureView> = [
             gbuffer.views[0],
@@ -1053,7 +1137,8 @@ impl RenderPass for DeferredLightPass {
             sss_view,
             extra_view,
             sun_visibility_view,
-            directional_visibility_view,
+            occlusion_view,
+            far_occlusion_view,
         ]
         .into_iter()
         .cloned()
@@ -1078,7 +1163,8 @@ impl RenderPass for DeferredLightPass {
                     // Extra surface data (binding 9)
                     texture_view_entry(9, extra_view),
                     texture_view_entry(10, sun_visibility_view),
-                    texture_view_entry(11, directional_visibility_view),
+                    texture_view_entry(11, occlusion_view),
+                    texture_view_entry(12, far_occlusion_view),
                 ],
             }));
             self.bind_group_1_key = Some(gbuffer_key);
@@ -1090,6 +1176,10 @@ impl RenderPass for DeferredLightPass {
             gbuffer.views[3],
             ctx.depth,
             surface_view,
+            sss_view,
+            extra_view,
+            occlusion_view,
+            far_occlusion_view,
         ]
         .into_iter()
         .cloned()
@@ -1108,6 +1198,10 @@ impl RenderPass for DeferredLightPass {
                             resource: wgpu::BindingResource::TextureView(ctx.depth),
                         },
                         texture_view_entry(7, surface_view),
+                        texture_view_entry(8, sss_view),
+                        texture_view_entry(9, extra_view),
+                        texture_view_entry(11, occlusion_view),
+                        texture_view_entry(12, far_occlusion_view),
                     ],
                 }));
             self.reflection_bind_group_1_key = Some(reflection_gbuffer_key);
@@ -1147,6 +1241,13 @@ impl RenderPass for DeferredLightPass {
             .get(helio_core::ResourceKey::new(ENVIRONMENT_CUBES_SAMPLER))
             .unwrap_or(&self.fallback_env_sampler);
 
+        // The sky's radiance table (the atmosphere's sky along a direction):
+        // one texel, and no atmosphere to read, while nothing publishes it.
+        let sky_view = ctx
+            .registry
+            .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(SKY_RADIANCE))
+            .unwrap_or(&self.no_sky_radiance);
+
         // Radiance media add (the frame's `transmission`).
         let transmission_view = ctx
             .registry
@@ -1176,8 +1277,12 @@ impl RenderPass for DeferredLightPass {
 
         let use_composite = ctx
             .registry
-            .texture_view(helio_core::ResourceKey::new(DIRECTIONAL_VISIBILITY))
+            .texture_view(helio_core::ResourceKey::new("direct_diffuse_denoised0"))
             .is_some()
+            && ctx
+                .registry
+                .texture_view(helio_core::ResourceKey::new(DIRECTIONAL_VISIBILITY))
+                .is_some()
             && !matches!(self.debug_mode, 10 | 11 | 38 | 50 | 51 | 52);
 
         let lights_handle = ctx.scene_buffers.get(BufferKey::of(LIGHT_LIST));
@@ -1200,7 +1305,12 @@ impl RenderPass for DeferredLightPass {
                 .unwrap_or(&self.fallback_direct_view);
             let composite_key = (
                 lights_epoch,
-                [dd0_view.clone(), dd1_view.clone(), ds0_view.clone()],
+                [
+                    dd0_view.clone(),
+                    dd1_view.clone(),
+                    ds0_view.clone(),
+                    directional_visibility_view.clone(),
+                ],
             );
             if self.composite_bind_group_2_key.as_ref() != Some(&composite_key) {
                 self.composite_bind_group_2 =
@@ -1212,9 +1322,10 @@ impl RenderPass for DeferredLightPass {
                                 binding: 0,
                                 resource: lights_buf.as_entire_binding(),
                             },
-                            texture_view_entry(23, dd0_view),
-                            texture_view_entry(24, dd1_view),
-                            texture_view_entry(25, ds0_view),
+                            texture_view_entry(24, dd0_view),
+                            texture_view_entry(25, dd1_view),
+                            texture_view_entry(26, ds0_view),
+                            texture_view_entry(27, directional_visibility_view),
                         ],
                     }));
                 self.composite_bind_group_2_key = Some(composite_key);
@@ -1291,7 +1402,7 @@ impl RenderPass for DeferredLightPass {
                                     &self.fallback_env_sampler,
                                 ),
                             },
-                            texture_view_entry(22, &self.ltc_table),
+                            texture_view_entry(28, &self.ltc_table),
                         ],
                     }));
                 self.bind_group_2_key = Some(scene_key);
@@ -1304,6 +1415,7 @@ impl RenderPass for DeferredLightPass {
                 ssr_view.clone(),
                 planar_view.clone(),
                 transmission_view.clone(),
+                sky_view.clone(),
             ],
             env_sampler.clone(),
             reflection_captures_buf.clone(),
@@ -1326,6 +1438,11 @@ impl RenderPass for DeferredLightPass {
                         },
                         texture_view_entry(16, planar_view),
                         texture_view_entry(8, transmission_view),
+                        texture_view_entry(22, sky_view),
+                        wgpu::BindGroupEntry {
+                            binding: 23,
+                            resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
+                        },
                     ],
                 }));
             self.reflection_bind_group_2_key = Some(reflection_scene_key);
@@ -1531,12 +1648,17 @@ impl RenderPass for DeferredLightPass {
         rp.set_bind_group(0, &self.bind_group_0, &[]);
         rp.set_bind_group(1, self.reflection_bind_group_1.as_ref().unwrap(), &[]);
         rp.set_bind_group(2, self.reflection_bind_group_2.as_ref().unwrap(), &[]);
+        rp.set_bind_group(3, self.bind_group_3.as_ref().unwrap(), &[]);
         rp.draw(0..3, 0..1);
         Ok(())
     }
 
     fn set_debug_mode(&mut self, mode: u32) {
         self.debug_mode = mode;
+    }
+
+    fn set_unlit_debug_view(&mut self, unlit: bool) {
+        self.unlit_debug_view = unlit;
     }
 
     fn debug_views(&self) -> &'static [DebugViewDescriptor] {
@@ -1874,8 +1996,23 @@ fn base_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
         // Extra surface data: roughness_aniso_x, roughness_aniso_y, aniso_rotation, bitcast<f32>(flags) (Rgba16Float)
         texture_entry(9, wgpu::TextureSampleType::Float { filterable: false }),
         texture_entry(10, wgpu::TextureSampleType::Float { filterable: false }),
+        // The frame's indirect occlusion (binding 11) and far occlusion (12)
+        texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(12, wgpu::TextureSampleType::Float { filterable: false }),
+    ]
+}
+
+/// Composite lighting, group 2: lights, the direct pass's denoised
+/// diffuse (YCoCg + directional gradients) and demodulated specular outputs,
+/// and the budgeted infinite lights' visibility array.
+fn composite_group_2_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
+    vec![
+        storage_entry(0),
+        texture_entry(24, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(25, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(26, wgpu::TextureSampleType::Float { filterable: false }),
         wgpu::BindGroupLayoutEntry {
-            binding: 11,
+            binding: 27,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -1884,17 +2021,6 @@ fn base_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
             },
             count: None,
         },
-    ]
-}
-
-/// Composite lighting, group 2: lights and the direct pass's denoised
-/// diffuse (YCoCg + directional gradients) and demodulated specular outputs.
-fn composite_group_2_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
-    vec![
-        storage_entry(0),
-        texture_entry(23, wgpu::TextureSampleType::Float { filterable: false }),
-        texture_entry(24, wgpu::TextureSampleType::Float { filterable: false }),
-        texture_entry(25, wgpu::TextureSampleType::Float { filterable: false }),
     ]
 }
 
@@ -1971,8 +2097,8 @@ fn base_group_2_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         },
-        // The shaped lights' closed-form table (binding 22).
-        helio_light_api::ltc_table_layout_entry(22, wgpu::ShaderStages::FRAGMENT),
+        // The shaped lights' closed-form table (binding 28).
+        helio_light_api::ltc_table_layout_entry(28, wgpu::ShaderStages::FRAGMENT),
     ]
 }
 
@@ -1993,6 +2119,10 @@ fn reflection_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
             count: None,
         },
         texture_entry(7, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(8, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(9, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(12, wgpu::TextureSampleType::Float { filterable: false }),
     ]
 }
 
@@ -2021,7 +2151,29 @@ fn reflection_group_2_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
         texture_entry(16, wgpu::TextureSampleType::Float { filterable: true }),
         // The frame's transmission (radiance media add).
         texture_entry(8, wgpu::TextureSampleType::Float { filterable: false }),
+        // The sky's radiance table and its sampler: the sky specular where no
+        // cube holds the sky.
+        sky_radiance_entry(22),
+        wgpu::BindGroupLayoutEntry {
+            binding: 23,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
     ]
+}
+
+fn sky_radiance_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D3,
+            multisampled: false,
+        },
+        count: None,
+    }
 }
 
 fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {

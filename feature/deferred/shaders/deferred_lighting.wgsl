@@ -5,12 +5,18 @@
 //!use frame_denoise_irradiance
 //!use frame_sky
 //!use sky_table
+//!use sky_radiance
+//!use surface_ambient
 //!use frame_indirect_specular
+//!use frame_indirect_occlusion
 //!use light_list
 //!use light_incidence
 //!use light_shapes
 //!use light_ltc
 //!use shadow_atlas
+//!use shadow_lookup
+//!use shadow_filter
+//!use contact_shadow
 
 //! Deferred lighting pass.
 //!
@@ -55,24 +61,19 @@ struct Globals {
     enable_env_reflections: u32,
     measured_lighting_ms: f32,
     pixel_count: u32,
-    _pad_0: u32,
-}
-
-/// Per-cascade shadow configuration (16 bytes, matches libhelio::CascadeConfig)
-struct CascadeConfig {
-    split_distance:   f32,  // Far plane distance (meters)
-    depth_bias:       f32,  // Base depth bias
-    filter_radius:    f32,  // PCF filter radius (texels)
-    pcss_light_size:  f32,  // PCSS light size (meters, 0.0 = disable)
-}
-
-/// Global shadow configuration (96 bytes, matches libhelio::ShadowConfig)
-struct ShadowConfig {
-    cascades:             array<CascadeConfig, 4>,  // 64 bytes
-    enable_pcss:          u32,                      // Global PCSS toggle
-    pcss_blocker_samples: u32,                      // Blocker search samples
-    pcss_filter_samples:  u32,                      // PCSS filter samples
-    pcf_sample_count:     u32,                      // Standard PCF sample count (4/8/12/16)
+    // How far contact shadows march (m; 0: none).
+    contact_reach: f32,
+    // 1 while another pass paints the debug mode into the G-buffer albedo
+    // (`RenderPass::debug_view_unlit`): the albedo is shown as it is.
+    unlit_albedo: u32,
+    // 1 when the primary sun's shadow is its traced visibility
+    // (`ShadowSettings::sun_mode`): where `sun_visibility` holds the sun's
+    // direction it is the sun's whole shadow, and no cascade is read.
+    sun_traced: u32,
+    // 1: a crown's light through its leaves is the broad lobe
+    // (`SURFACE_FLAG_BROAD_TRANSMISSION`); 0: one leaf's cosine.
+    leaf_transmission_lobe: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -175,7 +176,15 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 // visibility and yzw the sun's direction it holds for; zero where none is
 // published.
 @group(1) @binding(10) var sun_visibility: texture_2d<f32>;
-@group(1) @binding(11) var directional_visibility: texture_2d_array<f32>;
+// The frame's indirect occlusion (`helio_frame_api::lighting::indirect_occlusion::
+// TEXTURE`): the screen-space visibility of the hemisphere and its bent
+// normal, the indirect diffuse's and the indirect specular's multiplier.
+// 1x1 where no pass writes it (nothing occluded).
+@group(1) @binding(11) var indirect_occlusion: texture_2d<f32>;
+// The frame's far occlusion (`indirect_occlusion::FAR`): the sky beyond the
+// screen-space reach (a forest's crowns) and the light those occluders return.
+// 1x1 where no pass writes it (the sky open, nothing returned).
+@group(1) @binding(12) var indirect_occlusion_far: texture_2d<f32>;
 
 // Group 2 – lights, shadows, environment (same as forward geometry pass)
 @group(2) @binding(0) var <storage, read> lights:          array<GpuLight>;
@@ -188,6 +197,10 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 @group(2) @binding(3) var env_cube:       texture_cube_array<f32>;
 @group(2) @binding(4) var <storage, read> shadow_matrices: array<LightMatrix>;
 @group(2) @binding(6) var env_sampler:    sampler;
+// The sky's radiance table (the atmosphere's sky along a direction) and its
+// sampler, for `sky_radiance_eval`.
+@group(2) @binding(22) var sky_radiance: texture_3d<f32>;
+@group(2) @binding(23) var sky_radiance_sampler: sampler;
 @group(2) @binding(7) var shadow_depth_sampler: sampler;  // Non-comparison sampler for PCSS blocker search
 // Radiance media add at each pixel (`helio_frame_api::lighting::TRANSMISSION`:
 // light water focuses, say), added to the indirect term. 1x1 black without.
@@ -202,7 +215,7 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 @group(2) @binding(18) var ies_textures: texture_2d_array<f32>;
 // The closed form's table (`helio_light_api::ltc_table`): a shaped light's
 // linearly transformed cosines (`light_ltc`).
-@group(2) @binding(22) var ltc_table: texture_2d<f32>;
+@group(2) @binding(28) var ltc_table: texture_2d<f32>;
 @group(2) @binding(19) var ies_sampler: sampler;
 // Coloured transmittance of translucent shadow casters (stained glass), stored
 // as complements: rgb = 1 - T, a = 1 - light-space depth of the nearest pane.
@@ -210,10 +223,11 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 @group(2) @binding(20) var shadow_transmittance: texture_2d_array<f32>;
 @group(2) @binding(21) var transmittance_sampler: sampler;
 
-// Direct light denoised outputs (bound in `composite_bgl_2` for `fs_composite`).
-@group(2) @binding(23) var direct_diffuse_0: texture_2d<f32>;
-@group(2) @binding(24) var direct_diffuse_1: texture_2d<f32>;
-@group(2) @binding(25) var direct_specular_0: texture_2d<f32>;
+// Direct light denoised outputs & directional visibility (bound in `composite_bgl_2` for `fs_composite`).
+@group(2) @binding(24) var direct_diffuse_0: texture_2d<f32>;
+@group(2) @binding(25) var direct_diffuse_1: texture_2d<f32>;
+@group(2) @binding(26) var direct_specular_0: texture_2d<f32>;
+@group(2) @binding(27) var directional_visibility: texture_2d_array<f32>;
 
 // Reflection captures, uploaded sorted by influence volume, largest first.
 // The blend below runs front-to-back and saturates, so ordering is what lets a
@@ -327,358 +341,94 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VSOut {
 
 // ── Shadow helpers ────────────────────────────────────────────────────────────
 
-const ATLAS_SIZE: f32 = 1024.0;
-
-// Vogel disk sampling - blue-noise-like spiral pattern for high-quality PCF
-fn vogel_disk_sample(sample_idx: u32, sample_count: u32, theta: f32) -> vec2<f32> {
-    let GOLDEN_ANGLE = 2.39996323;  // 2π / φ² (golden angle in radians)
-    let r = sqrt(f32(sample_idx) + 0.5) / sqrt(f32(sample_count));
-    let angle = f32(sample_idx) * GOLDEN_ANGLE + theta;
-    return vec2<f32>(cos(angle), sin(angle)) * r;
+// The plane of the surface a pixel shows, from the depth of its right and
+// lower neighbours: the geometric normal the G-buffer does not hold (it stores
+// the normal-mapped one). A shadow lookup takes the receiver plane from this:
+// a normal map's per-pixel tilt would otherwise change the depth bias from
+// pixel to pixel and shade a lit face with its own relief. Across a depth edge
+// (a neighbour far off the footprint of a pixel, or sky) the shading normal
+// stands in.
+// ── Sheen (SURFACE_FLAG_SHEEN) ───────────────────────────────────────────────
+// A cloth's fibres scatter light toward grazing angles. Charlie distribution
+// (Estevez and Kulla) with the Neubelt visibility, times the sheen colour.
+fn sheen_lobe(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32) -> f32 {
+    let NdL = max(dot(N, L), 0.0);
+    let NdV = max(dot(N, V), 1e-3);
+    let H = normalize(L + V);
+    let NdH = clamp(dot(N, H), 0.0, 1.0);
+    let alpha = max(roughness * roughness, 0.07);
+    let inv = 1.0 / alpha;
+    let sin2 = max(1.0 - NdH * NdH, 0.0078125);
+    let d = (2.0 + inv) * pow(sin2, inv * 0.5) / (2.0 * 3.14159265);
+    let v = 1.0 / (4.0 * (NdL + NdV - NdL * NdV));
+    return d * v * NdL;
+}
+// ── Clear coat (SURFACE_FLAG_CLEARCOAT) ──────────────────────────────────────
+// A dielectric layer (F0 0.04) over the base: GGX with Schlick Fresnel and the
+// Smith visibility, times its strength.
+fn coat_fresnel(cos_theta: f32) -> f32 {
+    let o = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let o2 = o * o;
+    return 0.04 + 0.96 * o2 * o2 * o;
+}
+fn coat_lobe(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32) -> f32 {
+    let NdL = max(dot(N, L), 0.0);
+    let NdV = max(dot(N, V), 1e-3);
+    let H = normalize(L + V);
+    let NdH = clamp(dot(N, H), 0.0, 1.0);
+    let a = max(roughness * roughness, 0.002);
+    let a2 = a * a;
+    let e = NdH * NdH * (a2 - 1.0) + 1.0;
+    let d = a2 / (3.14159265 * e * e);
+    let vis = 0.5 / (NdL * sqrt(NdV * NdV * (1.0 - a2) + a2) + NdV * sqrt(NdL * NdL * (1.0 - a2) + a2) + 1e-4);
+    return d * vis * coat_fresnel(clamp(dot(V, H), 0.0, 1.0)) * NdL;
+}
+// What the sheen layer reflects of light from every direction above (an
+// irradiance's factor): a fit to the Charlie lobe's directional albedo, low
+// head-on and rising toward the silhouette, lower for the sharper lobes.
+fn sheen_albedo(NdV: f32, roughness: f32) -> f32 {
+    let o = clamp(1.0 - NdV, 0.0, 1.0);
+    return mix(0.3, 0.9, o * o * o) * (0.5 + 0.5 * roughness);
 }
 
-// Per-pixel hash for PCF rotation (reduces banding artifacts)
-fn hash22(p: vec2<f32>) -> f32 {
-    let p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
-    let d = dot(p3, vec3<f32>(p3.y + 33.33, p3.z + 33.33, p3.x + 33.33));
-    return fract((p3.x + p3.y) * d);
+fn surface_plane_normal(pix: vec2<i32>, world_pos: vec3<f32>, eye: vec3<f32>, fallback: vec3<f32>, screen_size: vec2<f32>) -> vec3<f32> {
+    let limit = 0.02 * length(world_pos - eye);
+    let max_pix = vec2<i32>(screen_size) - vec2<i32>(1);
+    let qx = min(pix + vec2<i32>(1, 0), max_pix);
+    let qy = min(pix + vec2<i32>(0, 1), max_pix);
+    let dx = textureLoad(gbuf_depth, qx, 0);
+    let dy = textureLoad(gbuf_depth, qy, 0);
+    if helio_is_sky(dx) || helio_is_sky(dy) { return fallback; }
+    let ux = (vec2<f32>(qx) + 0.5) / screen_size;
+    let uy = (vec2<f32>(qy) + 0.5) / screen_size;
+    let hx = cameras[0].view_proj_inv * vec4<f32>(ux.x * 2.0 - 1.0, 1.0 - ux.y * 2.0, dx, 1.0);
+    let hy = cameras[0].view_proj_inv * vec4<f32>(uy.x * 2.0 - 1.0, 1.0 - uy.y * 2.0, dy, 1.0);
+    let step_x = hx.xyz / hx.w - world_pos;
+    let step_y = hy.xyz / hy.w - world_pos;
+    if length(step_x) > limit || length(step_y) > limit { return fallback; }
+    let n = cross(step_y, step_x);
+    let n_len = length(n);
+    if n_len < 1e-12 { return fallback; }
+    // Facing the side the shading normal faces.
+    return select(-n, n, dot(n, fallback) >= 0.0) / n_len;
 }
 
-// Normal-offset bias constant (world-space units).
-// Shifts the shadow query point along the surface normal before projecting into
-// light space, eliminating self-shadowing without any visible surface gap.
-// This is the same technique used by UE4 ("Normal Shadow Bias") and Unity HDRP.
-const NORMAL_OFFSET_SCALE: f32 = 0.01;
-
-// High-quality PCF shadow sampling with Vogel disk pattern.
-// world_pos must already have normal-offset applied (call shadow_factor, not this directly).
-// Adaptive sample count: cascade_idx determines quality (distant cascades use fewer samples).
-fn sample_cascade_shadow(
-    layer: u32,
-    cascade_idx: u32,
-    cascade_scale: f32,
-    world_pos: vec3<f32>,
-    frag_coord: vec2<f32>,
-    frame: u32
-) -> f32 {
-    let light_clip = shadow_matrices[layer].mat * vec4<f32>(world_pos, 1.0);
-    if light_clip.w <= 0.0 { return 1.0; }
-
-    let ndc       = light_clip.xyz / light_clip.w;
-    let shadow_uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
-
-    if any(shadow_uv < vec2<f32>(0.0)) || any(shadow_uv > vec2<f32>(1.0))
-       || ndc.z < 0.0 || ndc.z > 1.0 {
-        return 1.0;
-    }
-
-    let receiver_depth = shadow_receiver_depth(layer, world_pos, ndc.z, shadow_config.cascades[cascade_idx].depth_bias);
-
-    let filter_radius = (2.0 / budget_resolution(layer)) * cascade_scale;
-
-    // Per-pixel rotation to break up banding (stable hash — no frame counter)
-    let theta = hash22(frag_coord) * 6.28318530718;
-
-    // OPTIMIZATION: Adaptive PCF sample count based on cascade distance
-    // Distant cascades are naturally blurrier and need fewer samples for good quality.
-    // This provides 20-40% shadow performance improvement with minimal visual impact.
-    let base_count = shadow_config.pcf_sample_count;
-    var pcf_count: u32;
-    switch cascade_idx {
-        case 0u: { pcf_count = base_count; }                           // Closest: full quality
-        case 1u: { pcf_count = max(base_count * 3u / 4u, 4u); }       // 75% samples
-        case 2u: { pcf_count = max(base_count / 2u, 4u); }            // 50% samples
-        default: { pcf_count = max(base_count / 4u, 4u); }            // Farthest: 25% samples (min 4)
-    }
-
-    var lit_sum = 0.0;
-    for (var i = 0u; i < pcf_count; i++) {
-        let offset = vogel_disk_sample(i, pcf_count, theta) * filter_radius;
-        // Minimum of both atlases — pixel is lit only if neither occludes it.
-        // This is the Unreal-style static/dynamic shadow combine for mixed mobility scenes.
-        lit_sum += compare_shadow_atlases(shadow_uv + offset, layer, receiver_depth);
-    }
-
-    return lit_sum / f32(pcf_count);
+// The lights' filtering (`//!use shadow_filter`) from this view's eye and cascades.
+fn shadow_light(light_idx: u32) -> ShadowLight {
+    let light = lights[light_idx];
+    return ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type, sun_penumbra(light.light_type, light.inner_angle));
 }
-
-// ── PCSS (Contact-Hardening Shadows) ─────────────────────────────────────────
-
-// Step 1: Blocker search - find average occluder depth in light-space
-fn pcss_blocker_search(
-    layer: u32,
-    shadow_uv: vec2<f32>,
-    receiver_depth: f32,
-    search_radius: f32,
-    blocker_samples: u32,
-    theta: f32
-) -> vec2<f32> {  // Returns (avg_blocker_depth, num_blockers)
-    var blocker_sum = 0.0;
-    var blocker_count = 0.0;
-
-    for (var i = 0u; i < blocker_samples; i++) {
-        let offset = vogel_disk_sample(i, blocker_samples, theta) * search_radius;
-        let sample_uv = shadow_uv + offset;
-
-        // Convert UV to pixel coordinates for textureLoad (no filtering needed for blocker search)
-        let pixel_coord = vec2<i32>(sample_uv * budget_resolution(layer));
-
-        // Bounds check to prevent out-of-range access
-        if any(pixel_coord < vec2<i32>(0)) || any(pixel_coord >= vec2<i32>(i32(budget_resolution(layer)))) {
-            continue;
-        }
-
-        // Sample actual depth value (not comparison) for blocker detection.
-        // Use min of dynamic and static atlases — the closer occluder is the true blocker.
-        let occluder_depth = load_shadow_occluder_depth(pixel_coord, layer);
-
-        if occluder_depth < receiver_depth - 0.0001 {  // Is blocker
-            blocker_sum += occluder_depth;
-            blocker_count += 1.0;
-        }
-    }
-
-    if blocker_count < 0.5 {
-        return vec2<f32>(0.0, 0.0);  // Fully lit (no blockers found)
-    }
-
-    return vec2<f32>(blocker_sum / blocker_count, blocker_count);
-}
-
-// Step 2: Compute penumbra size based on blocker-receiver distance
-fn pcss_penumbra_size(
-    receiver_depth: f32,
-    avg_blocker_depth: f32,
-    light_size: f32
-) -> f32 {
-    // Classic PCSS formula: penumbra_width = (d_receiver - d_blocker) / d_blocker * light_width
-    // Contact shadows (blocker_depth ≈ receiver_depth) → small penumbra (sharp)
-    // Distant shadows (receiver_depth >> blocker_depth) → large penumbra (soft)
-    return (receiver_depth - avg_blocker_depth) / max(avg_blocker_depth, 0.001) * light_size;
-}
-
-// Step 3: Full PCSS shadow sampling (blocker search + variable-kernel PCF).
-// world_pos must already have normal-offset applied (call shadow_factor, not this directly).
-fn sample_cascade_shadow_pcss(
-    layer: u32,
-    cascade_idx: u32,
-    world_pos: vec3<f32>,
-    frag_coord: vec2<f32>,
-    frame: u32
-) -> f32 {
-    let config = shadow_config.cascades[cascade_idx];
-    let light_clip = shadow_matrices[layer].mat * vec4<f32>(world_pos, 1.0);
-    if light_clip.w <= 0.0 { return 1.0; }
-
-    let ndc = light_clip.xyz / light_clip.w;
-    let shadow_uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
-
-    if any(shadow_uv < vec2<f32>(0.0)) || any(shadow_uv > vec2<f32>(1.0))
-       || ndc.z < 0.0 || ndc.z > 1.0 {
-        return 1.0;
-    }
-
-    // Keep blocker detection and the penumbra estimate unbiased; apply the
-    // per-cascade depth bias only to the final visibility comparisons.
-    let blocker_receiver_depth = ndc.z;
-    let compare_depth = max(0.0, ndc.z - config.depth_bias);
-    let theta = hash22(frag_coord) * 6.28318530718;
-
-    // Step 1: Blocker search (average occluder depth)
-    // Uses unbiased depth so nearby occluders are correctly identified.
-    let search_radius = config.pcss_light_size / budget_resolution(layer);
-    let blocker = pcss_blocker_search(layer, shadow_uv, blocker_receiver_depth, search_radius,
-                                       shadow_config.pcss_blocker_samples, theta);
-
-    if blocker.y < 0.5 {
-        return 1.0;  // No blockers - fully lit (early exit optimization)
-    }
-
-    // Step 2: Compute penumbra size (distance-based filter width)
-    let penumbra = pcss_penumbra_size(blocker_receiver_depth, blocker.x, config.pcss_light_size);
-    let filter_radius = clamp(penumbra / budget_resolution(layer),
-                                config.filter_radius / budget_resolution(layer),
-                                config.filter_radius * 3.0 / budget_resolution(layer));
-
-    // Step 3: Variable-kernel PCF (filter size scales with penumbra)
-    var lit_sum = 0.0;
-    for (var i = 0u; i < shadow_config.pcss_filter_samples; i++) {
-        let offset = vogel_disk_sample(i, shadow_config.pcss_filter_samples, theta) * filter_radius;
-        // Combine dynamic and static atlases: shadowed by either
-        lit_sum += compare_shadow_atlases(shadow_uv + offset, layer, compare_depth);
-    }
-
-    return lit_sum / f32(shadow_config.pcss_filter_samples);
-}
-
-// Colour a light by the translucent casters between it and the receiver.
-// Uses the same face and normal offset as `shadow_factor`; directional lights
-// take the nearest cascade (the tint is low-frequency, so no cascade blend).
-// Tint of the stained-glass panes a receiver lies behind. Each of the four
-// nearest texels is depth-tested on its own, then the results are weighted
-// bilinearly. Bilinearly filtering the pane depth (alpha) first and testing
-// once failed the test along every pane edge wherever a neighbouring texel
-// held no pane: an untinted rim and stair-stepped edges, most visible in the
-// coarse cascades, where a half-resolution texel covers several centimetres.
-fn glass_tint(uv:vec2f, layer:i32, receiver:f32)->vec3f {
-    return budget_glass_tint(shadow_transmittance,uv,layer,receiver);
-}
-
 fn light_transmittance(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     if !ENABLE_SHADOWS { return vec3<f32>(1.0); }
-    let light = lights[light_idx];
-    if light.shadow_index == 4294967295u { return vec3<f32>(1.0); }
-    if light.shadow_index >= arrayLength(&shadow_matrices) { return vec3<f32>(1.0); }
-
-    var light_dir: vec3<f32>;
-    if light.light_type == 0u {
-        light_dir = normalize(-light.direction_outer.xyz);
-    } else {
-        light_dir = normalize(light.position_range.xyz - world_pos);
-    }
-    let NdotL      = max(dot(N, light_dir), 0.0);
-    let biased_pos = world_pos + N * NORMAL_OFFSET_SCALE * (1.0 - NdotL);
-
-    var layer = light.shadow_index;
-    if light_shadow_is_cube(light) {
-        layer = light.shadow_index + point_light_face(biased_pos - light.position_range.xyz);
-    } else if light.light_type == 0u {
-        let dist   = length(world_pos - cameras[0].position_near.xyz);
-        let splits = globals.csm_splits;
-        var cascade = 3u;
-        if dist < splits.x { cascade = 0u; }
-        else if dist < splits.y { cascade = 1u; }
-        else if dist < splits.z { cascade = 2u; }
-        layer = light.shadow_index + cascade;
-    }
-
-    let light_clip = shadow_matrices[layer].mat * vec4<f32>(biased_pos, 1.0);
-    if light_clip.w <= 0.0 { return vec3<f32>(1.0); }
-    let ndc = light_clip.xyz / light_clip.w;
-    let uv  = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
-    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || ndc.z < 0.0 || ndc.z > 1.0 {
-        return vec3<f32>(1.0);
-    }
-    // Only receivers behind the nearest pane are filtered.
-    return glass_tint(uv, i32(layer), 1.0 - ndc.z);
+    return shadow_map_tint(shadow_light(light_idx), world_pos, N, cameras[0].position_near.xyz, globals.csm_splits);
 }
 
-fn raster_shadow_factor(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>, frag_coord: vec2<f32>, frame: u32) -> f32 {
+// MAX_SHADOW_LIGHTS bounds the atlas caster slot (shadow_index / 6), not the
+// light's row. SceneDB rows are entity indices, so a row bound silently
+// dropped shadows for every light spawned after the 42nd entity.
+fn raster_shadow_factor(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>, frag_coord: vec2<f32>) -> f32 {
     if !ENABLE_SHADOWS { return 1.0; }
-    // MAX_SHADOW_LIGHTS bounds the atlas caster slot (shadow_index / 6), not
-    // the light's row. SceneDB rows are entity indices, so a row bound silently
-    // dropped shadows for every light spawned after the 42nd entity.
-
-    let light = lights[light_idx];
-
-    // Check if this light actually casts shadows (shadow_index != u32::MAX)
-    if light.shadow_index == 4294967295u { return 1.0; }
-    if light.shadow_index >= arrayLength(&shadow_matrices) { return 1.0; }
-
-    // Normal-offset: shift the world-space query point along the surface normal
-    // toward the light before projecting.  This eliminates self-shadowing caused
-    // by floating-point depth quantization, without the visible gap from a
-    // constant depth-offset.  Scale by (1 - NdotL) so face-on surfaces (no
-    // self-shadow risk) get near-zero offset while grazing surfaces get the full
-    // amount — exactly matching the UE4 / Unity HDRP normal-bias approach.
-    var light_dir: vec3<f32>;
-    if light.light_type == 0u {
-        light_dir = normalize(-light.direction_outer.xyz);
-    } else {
-        light_dir = normalize(light.position_range.xyz - world_pos);
-    }
-    let NdotL         = max(dot(N, light_dir), 0.0);
-    let normal_offset = N * NORMAL_OFFSET_SCALE * (1.0 - NdotL);
-    let biased_pos    = world_pos + normal_offset;
-
-    var layer: u32;
-    if light_shadow_is_cube(light) {  // A point or area light: six faces
-        let to_frag = biased_pos - light.position_range.xyz;
-        layer = light.shadow_index + point_light_face(to_frag);
-        return sample_cascade_shadow(layer, 0u, 1.0, biased_pos, frag_coord, frame);
-    } else if light.light_type == 0u {  // Directional light (type 0)
-        let dist = length(world_pos - cameras[0].position_near.xyz);
-        let splits = globals.csm_splits;
-        
-        // Determine cascades and blend factor
-        var cascade_a = 3u;
-        var cascade_b = 3u;
-        var blend = 0.0;
-        
-        const BLEND_ZONE = 0.1;  // 10% blend zone around boundaries
-        
-        if dist < splits.x * (1.0 - BLEND_ZONE / 2.0) {
-            cascade_a = 0u;
-        } else if dist < splits.x * (1.0 + BLEND_ZONE / 2.0) {
-            // Blend zone between cascade 0 and 1
-            cascade_a = 0u;
-            cascade_b = 1u;
-            blend = smoothstep(
-                splits.x * (1.0 - BLEND_ZONE / 2.0),
-                splits.x * (1.0 + BLEND_ZONE / 2.0),
-                dist
-            );
-        } else if dist < splits.y * (1.0 - BLEND_ZONE / 2.0) {
-            cascade_a = 1u;
-        } else if dist < splits.y * (1.0 + BLEND_ZONE / 2.0) {
-            // Blend zone between cascade 1 and 2
-            cascade_a = 1u;
-            cascade_b = 2u;
-            blend = smoothstep(
-                splits.y * (1.0 - BLEND_ZONE / 2.0),
-                splits.y * (1.0 + BLEND_ZONE / 2.0),
-                dist
-            );
-        } else if dist < splits.z * (1.0 - BLEND_ZONE / 2.0) {
-            cascade_a = 2u;
-        } else if dist < splits.z * (1.0 + BLEND_ZONE / 2.0) {
-            // Blend zone between cascade 2 and 3
-            cascade_a = 2u;
-            cascade_b = 3u;
-            blend = smoothstep(
-                splits.z * (1.0 - BLEND_ZONE / 2.0),
-                splits.z * (1.0 + BLEND_ZONE / 2.0),
-                dist
-            );
-        } else {
-            cascade_a = 3u;
-        }
-        
-        // Use PCSS if enabled and light size is non-zero for this cascade
-        let use_pcss = shadow_config.enable_pcss != 0u && shadow_config.cascades[cascade_a].pcss_light_size > 0.0;
-
-        let layer_a = light.shadow_index + cascade_a;
-        var shadow_a: f32;
-        if use_pcss {
-            shadow_a = sample_cascade_shadow_pcss(layer_a, cascade_a, biased_pos, frag_coord, frame);
-        } else {
-            let cascade_scale_a = 1.0 + f32(cascade_a) * 1.5;
-            shadow_a = sample_cascade_shadow(layer_a, cascade_a, cascade_scale_a, biased_pos, frag_coord, frame);
-        }
-
-        // If no blending needed, return immediately
-        if blend <= 0.001 { return shadow_a; }
-
-        // Blend between cascades if needed
-        if cascade_b != cascade_a && blend > 0.001 {
-            let use_pcss_b = shadow_config.enable_pcss != 0u && shadow_config.cascades[cascade_b].pcss_light_size > 0.0;
-            let layer_b = light.shadow_index + cascade_b;
-            var shadow_b: f32;
-            if use_pcss_b {
-                shadow_b = sample_cascade_shadow_pcss(layer_b, cascade_b, biased_pos, frag_coord, frame);
-            } else {
-                let cascade_scale_b = 1.0 + f32(cascade_b) * 1.5;
-                shadow_b = sample_cascade_shadow(layer_b, cascade_b, cascade_scale_b, biased_pos, frag_coord, frame);
-            }
-            return mix(shadow_a, shadow_b, blend);
-        }
-
-        return shadow_a;
-    } else {
-        // Spot light (type 2)
-        layer = light.shadow_index;
-        return sample_cascade_shadow(layer, 0u, 1.0, biased_pos, frag_coord, frame);
-    }
+    return shadow_map_factor(shadow_light(light_idx), world_pos, N, cameras[0].position_near.xyz, globals.csm_splits, frag_coord);
 }
 
 // ── Surface flags (read from gbuf_extra.a) ──────────────────────────────────
@@ -797,7 +547,13 @@ fn sample_reflection_environment(P: vec3<f32>, R: vec3<f32>, lod: f32) -> vec3<f
     if accum_a < 0.999 {
         // Layer 0 stands in as the skylight: an un-parallaxed lookup for points
         // no capture reaches.
-        let sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
+        var sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
+        if !any(sky > vec3<f32>(0.0)) {
+            // No cube holds the sky: the atmosphere's own radiance along R
+            // (km from the eye), so a rough dielectric's F0 and the coat
+            // reflect the sky as the BSDF's lobe says.
+            sky = sky_radiance_eval((P - cameras[0].position_near.xyz) * 0.001, R);
+        }
         accum = accum + sky * (1.0 - accum_a);
     }
     return accum;
@@ -818,6 +574,8 @@ struct DeferredGeometry {
     screen_size: vec2<f32>,
     world_pos: vec3<f32>,
     N: vec3<f32>,
+    N_plane: vec3<f32>,
+    coat_n: vec3<f32>,
     eye: vec3<f32>,
     V: vec3<f32>,
     NdV: f32,
@@ -827,7 +585,12 @@ struct DeferredGeometry {
     remapped: bool,
     has_subsurface: bool,
     two_sided: bool,
+    has_sheen: bool,
+    has_coat: bool,
     sss_color: vec3<f32>,
+    ao_returned: f32,
+    ao_combined: f32,
+    far: IndirectOcclusionFar,
 }
 
 fn load_deferred_surface(pix: vec2<i32>) -> SurfaceData {
@@ -845,6 +608,7 @@ fn try_gbuffer_debug_before_geometry(
     pix: vec2<i32>,
     surface: SurfaceData,
     surface_tag: vec2<f32>,
+    ao_combined: f32,
 ) -> DeferredDebug {
     let none = DeferredDebug(false, vec4<f32>(0.0));
     let is_traced = gbuffer_tagged(surface_tag, GBUFFER_TAG_TRACED);
@@ -881,7 +645,7 @@ fn try_gbuffer_debug_before_geometry(
         return DeferredDebug(true, vec4<f32>(readable_emissive, 1.0));
     }
     if globals.debug_mode == 12u {
-        return DeferredDebug(true, vec4<f32>(vec3<f32>(surface.ao), 1.0));
+        return DeferredDebug(true, vec4<f32>(vec3<f32>(ao_combined), 1.0));
     }
     if globals.debug_mode == 13u {
         return DeferredDebug(true, vec4<f32>(clamp(surface.specular_f0, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
@@ -893,6 +657,7 @@ fn try_gbuffer_debug_before_geometry(
         return DeferredDebug(true, vec4<f32>(fract(surface_tag), 0.0, 1.0));
     }
     if globals.debug_mode == 1u || globals.debug_mode == 2u || globals.debug_mode == 4u
+        || globals.unlit_albedo != 0u
         || globals.debug_mode == 20u || globals.debug_mode == 21u
         || (globals.debug_mode >= 100u && globals.debug_mode < 128u)
     {
@@ -905,10 +670,14 @@ fn try_gbuffer_debug_before_geometry(
 }
 
 fn decode_deferred_geometry(
+    pix: vec2<i32>,
     clip_xy: vec2<f32>,
     depth: f32,
     surface: SurfaceData,
     surface_tag: vec2<f32>,
+    far: IndirectOcclusionFar,
+    ao_returned: f32,
+    ao_combined: f32,
 ) -> DeferredGeometry {
     let screen_size = vec2<f32>(textureDimensions(gbuf_albedo));
     let uv_01 = clip_xy / screen_size;
@@ -931,21 +700,34 @@ fn decode_deferred_geometry(
         eye = (unmap * vec4<f32>(eye, 1.0)).xyz;
     }
 
+    var N_plane = N;
+    if !remapped {
+        N_plane = surface_plane_normal(pix, world_pos, eye, N, screen_size);
+    }
+
     let F0 = clamp(surface.specular_f0, vec3<f32>(0.0), vec3<f32>(0.999));
     let V = normalize(eye - world_pos);
     let NdV = max(dot(N, V), 0.0);
     var lit_surface = surface;
     lit_surface.normal = N;
     lit_surface.specular_f0 = F0;
+    if globals.leaf_transmission_lobe == 0u {
+        lit_surface.flags &= ~SURFACE_FLAG_BROAD_TRANSMISSION;
+    }
 
     let surface_flags = surface.flags;
     let has_subsurface = (surface_flags & SURFACE_FLAG_SUBSURFACE) != 0u;
     let two_sided = (surface_flags & SURFACE_FLAG_TWO_SIDED) != 0u;
+    let has_sheen = (surface_flags & SURFACE_FLAG_SHEEN) != 0u;
+    let has_coat = (surface_flags & SURFACE_FLAG_CLEARCOAT) != 0u;
+    let coat_n = select(N, N_plane, dot(N_plane, N) > 0.5);
 
     return DeferredGeometry(
         screen_size,
         world_pos,
         N,
+        N_plane,
+        coat_n,
         eye,
         V,
         NdV,
@@ -955,7 +737,12 @@ fn decode_deferred_geometry(
         remapped,
         has_subsurface,
         two_sided,
+        has_sheen,
+        has_coat,
         surface.subsurface_color,
+        ao_returned,
+        ao_combined,
+        far,
     );
 }
 
@@ -1005,6 +792,8 @@ fn finish_deferred_lighting(
     g: DeferredGeometry,
     diffuse_ref: vec3<f32>,
     Lo: vec3<f32>,
+    Lo_sheen: vec3<f32>,
+    Lo_coat: vec3<f32>,
 ) -> vec4<f32> {
     var sss_transmission = vec3<f32>(0.0);
     if g.has_subsurface {
@@ -1012,15 +801,8 @@ fn finish_deferred_lighting(
         sss_transmission = g.sss_color * rim * 1.2;
     }
 
-    var hemi: vec3<f32>;
-    if sky_frame.planet.w > 0.5 && g.content_space == 0u {
-        hemi = sky_table_eval((g.world_pos - g.eye) * 0.001, g.N) * diffuse_ref;
-    } else {
-        let sky_color    = globals.ambient_color.rgb * globals.ambient_intensity;
-        let ground_color = sky_color * 0.15;
-        let hemi_t       = g.N.y * 0.5 + 0.5;
-        hemi             = mix(ground_color, sky_color, hemi_t) * diffuse_ref;
-    }
+    let sky_scale = globals.ambient_color.rgb * globals.ambient_intensity;
+    var hemi = surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u) * diffuse_ref;
 
     let gi_word = u32(clip_xy.y) * u32(g.screen_size.x) + u32(clip_xy.x);
     var gi_weight = 0.0;
@@ -1047,10 +829,40 @@ fn finish_deferred_lighting(
         return vec4<f32>(gi_weight, 0.0, 0.0, 1.0);
     }
 
-    let indirect = hemi * g.lit_surface.ao;
-    var color = Lo + indirect;
+    var sheen_extra = vec3<f32>(0.0);
+    if g.has_sheen {
+        let sheen_irradiance = mix(
+            surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u),
+            gi,
+            gi_weight,
+        );
+        sheen_extra = g.sss_color * sheen_albedo(g.NdV, g.lit_surface.subsurface_radius) * sheen_irradiance * g.ao_combined;
+    }
+
+    var through_ambient = vec3<f32>(0.0);
+    if g.two_sided {
+        let behind = surface_ambient(g.world_pos - g.eye, -g.N, sky_scale, g.content_space == 0u);
+        let l = vec3<f32>(0.2126, 0.7152, 0.0722);
+        let open = max(dot(surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u), l), 1e-6);
+        let seen = mix(1.0, clamp(dot(gi, l) / open, 0.0, 1.0), gi_weight);
+        through_ambient = behind * g.sss_color * seen;
+    }
+
+    let ambient_final = hemi + through_ambient;
+    var sheen_keep = 1.0;
+    if g.has_sheen {
+        sheen_keep = 1.0 - max(g.sss_color.r, max(g.sss_color.g, g.sss_color.b)) * sheen_albedo(g.NdV, g.lit_surface.subsurface_radius);
+    }
+    if g.has_coat {
+        let fc = coat_fresnel(max(dot(g.coat_n, g.V), 0.0)) * g.sss_color.x;
+        sheen_keep = 1.0 - fc;
+    }
+
+    let lo_final = Lo * sheen_keep + Lo_sheen + Lo_coat;
+    let indirect = (ambient_final * g.ao_combined + g.far.returned * diffuse_ref * g.ao_returned) * sheen_keep;
+    var color = lo_final + indirect;
     if globals.debug_mode == 22u {
-        return vec4<f32>(Lo, 1.0);
+        return vec4<f32>(lo_final, 1.0);
     }
     if globals.debug_mode == 23u {
         return vec4<f32>(indirect, 1.0);
@@ -1062,6 +874,7 @@ fn finish_deferred_lighting(
         return vec4<f32>(g.lit_surface.emissive + sss_transmission, 1.0);
     }
     color += g.lit_surface.emissive;
+    color += sheen_extra;
     color += sss_transmission;
     return vec4<f32>(color, g.lit_surface.alpha);
 }
@@ -1076,6 +889,13 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let surface = load_deferred_surface(pix);
     let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
 
+    let far = indirect_occlusion_far_load(indirect_occlusion_far, pix);
+    let ao_returned = surface.ao * indirect_occlusion_diffuse(
+        indirect_occlusion_load(indirect_occlusion, pix, surface.normal),
+        surface.albedo.rgb,
+    );
+    let ao_combined = ao_returned * far.visibility;
+
     if globals.debug_mode == 38u {
         let tile_x = u32(pix.x) / TILE_SIZE;
         let tile_y = u32(pix.y) / TILE_SIZE;
@@ -1084,18 +904,23 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         return vec4<f32>(complexity_color(f32(count) / f32(MAX_LIGHTS_PER_TILE)), 1.0);
     }
 
-    let pre_dbg = try_gbuffer_debug_before_geometry(pix, surface, surface_tag);
+    let pre_dbg = try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined);
     if pre_dbg.hit { return pre_dbg.color; }
 
-    let g = decode_deferred_geometry(in.clip_pos.xy, depth, surface, surface_tag);
+    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined);
     let world_pos = g.world_pos;
     let N = g.N;
+    let N_plane = g.N_plane;
+    let coat_n = g.coat_n;
     let eye = g.eye;
     let V = g.V;
     let remapped = g.remapped;
     let content_space = g.content_space;
     let two_sided = g.two_sided;
     let has_subsurface = g.has_subsurface;
+    let has_sheen = g.has_sheen;
+    let has_coat = g.has_coat;
+    let sss_color = g.sss_color;
     let surface_flags = surface.flags;
 
     if globals.debug_mode == 10u {
@@ -1170,6 +995,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(clamp(sun_seen.x, 0.0, 1.0)), 1.0);
     }
     var Lo = vec3<f32>(0.0);
+    var Lo_sheen = vec3<f32>(0.0);
+    var Lo_coat = vec3<f32>(0.0);
     let lit = bsdf_prepare(g.lit_surface, V);
     if ENABLE_LIGHTING {
         let tile_x = u32(in.clip_pos.x) / TILE_SIZE;
@@ -1198,12 +1025,23 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             let back = dot(N, to_light_dir) < -1e-4;
             if back && !two_sided && !shaped { continue; }
             let N_lit = select(N, -N, back && two_sided);
+            let N_receiver = select(N_plane, -N_plane, back && two_sided);
             var sf = 1.0;
             var transmit = vec3<f32>(1.0);
-            if !remapped {
-                sf = shadow_factor(light_idx, world_pos, N_lit, in.clip_pos.xy, globals.frame);
+            var sun_is_traced = false;
+            if !remapped && light.light_type == 0u && globals.sun_traced != 0u
+                && dot(sun_seen.yzw, sun_seen.yzw) > 0.5 {
+                sun_is_traced = dot(normalize(sun_seen.yzw), -normalize(light.direction_outer.xyz)) > 0.99999;
+            }
+            if sun_is_traced {
+                sf = clamp(sun_seen.x, 0.0, 1.0);
+                if !two_sided {
+                    sf = min(sf, contact_visibility(light, world_pos, N_receiver));
+                }
+            } else if !remapped {
+                sf = shadow_factor(light_idx, world_pos, N_receiver, in.clip_pos.xy, globals.frame);
             } else if content_space == 0u && light.light_type != 0u {
-                sf = raster_shadow_factor(light_idx, world_pos, N_lit, in.clip_pos.xy, globals.frame);
+                sf = raster_shadow_factor(light_idx, world_pos, N_lit, in.clip_pos.xy);
             }
             if sf > 0.0 && (!remapped || (content_space == 0u && light.light_type != 0u)) {
                 transmit = light_transmittance(light_idx, world_pos, N_lit);
@@ -1211,35 +1049,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             if !remapped && light.light_type != 0u && i < 32u {
                 if tile_lights.source == LIGHT_LIST_BINNED { sf *= terrain_light_visibility(local_words, i); }
             }
-            if !remapped && light.light_type == 0u && i < MAX_LIGHTS_PER_TILE {
-                let sun_hit = sun_visibility_at(pix, light_idx, sun_seen);
-                if sun_hit.x > 0.5 {
-                    sf *= sun_hit.y;
-                } else {
-                    let vis_count = min(
-                        directional_visibility_lights[0].x,
-                        min(textureNumLayers(directional_visibility), 32u),
-                    );
-                    for (var layer = 0u; layer < vis_count; layer++) {
-                        let v = directional_visibility_lights[1u + (layer >> 2u)];
-                        let c = layer & 3u;
-                        let light_id = select(
-                            select(v.z, v.w, c == 3u),
-                            select(v.x, v.y, c == 1u),
-                            c < 2u,
-                        );
-                        if light_id != 0u && (light_id & 0x0fffffffu) == light_idx {
-                            let vis_size = vec2<i32>(textureDimensions(directional_visibility));
-                            let dvis = textureLoad(
-                                directional_visibility,
-                                min(pix, vis_size - 1),
-                                i32(layer),
-                                0,
-                            );
-                            sf *= clamp(dvis.x, 0.0, 1.0);
-                            break;
-                        }
-                    }
+            if !sun_is_traced && !remapped && light.light_type == 0u && i < MAX_LIGHTS_PER_TILE && dot(sun_seen.yzw, sun_seen.yzw) > 0.5 {
+                let light_direction = -normalize(light.direction_outer.xyz);
+                if dot(normalize(sun_seen.yzw), light_direction) > 0.99999 {
+                    sf *= clamp(sun_seen.x, 0.0, 1.0);
                 }
             }
             let visible = select(sf, mix(sf, 1.0, 0.3), has_subsurface && !back);
@@ -1250,11 +1063,17 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             let incidence = light_incidence(light, world_pos, eye);
             if !back && all(incidence.radiance < vec3<f32>(0.002)) { continue; }
             Lo += transmit * bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * visible;
+            if has_sheen {
+                Lo_sheen += transmit * sss_color * sheen_lobe(N, V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
+            }
+            if has_coat {
+                Lo_coat += transmit * sss_color.x * coat_lobe(coat_n, V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
+            }
         }
     }
 
-    let diffuse_ref = bsdf_diffuse_reflectance(surface, g.NdV);
-    return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, Lo);
+    let diffuse_ref = bsdf_diffuse_reflectance(g.lit_surface, g.NdV);
+    return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, Lo, Lo_sheen, Lo_coat);
 }
 
 // Piece 5 composite entry point: combines the denoised ReSTIR DI diffuse and
@@ -1271,10 +1090,17 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
     let surface = load_deferred_surface(pix);
     let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
 
-    let pre_dbg = try_gbuffer_debug_before_geometry(pix, surface, surface_tag);
+    let far = indirect_occlusion_far_load(indirect_occlusion_far, pix);
+    let ao_returned = surface.ao * indirect_occlusion_diffuse(
+        indirect_occlusion_load(indirect_occlusion, pix, surface.normal),
+        surface.albedo.rgb,
+    );
+    let ao_combined = ao_returned * far.visibility;
+
+    let pre_dbg = try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined);
     if pre_dbg.hit { return pre_dbg.color; }
 
-    let g = decode_deferred_geometry(in.clip_pos.xy, depth, surface, surface_tag);
+    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined);
     let surf_dbg = try_surface_debug(g);
     if surf_dbg.hit { return surf_dbg.color; }
 
@@ -1288,6 +1114,8 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
     let diffuse_ref = bsdf_diffuse_albedo(g.lit_surface) * (1.0 - spec_albedo);
 
     var Lo = vec3<f32>(0.0);
+    var Lo_sheen = vec3<f32>(0.0);
+    var Lo_coat = vec3<f32>(0.0);
     if ENABLE_LIGHTING {
         let dd_pix = min(pix, vec2<i32>(textureDimensions(direct_diffuse_0)) - 1);
         let ds_pix = min(pix, vec2<i32>(textureDimensions(direct_specular_0)) - 1);
@@ -1339,11 +1167,17 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
                 let incidence = light_directional_incidence(light, g.world_pos, g.eye);
                 if !back && all(incidence.radiance < vec3<f32>(0.002)) { continue; }
                 Lo += bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * visible;
+                if g.has_sheen {
+                    Lo_sheen += g.sss_color * sheen_lobe(g.N, g.V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
+                }
+                if g.has_coat {
+                    Lo_coat += g.sss_color.x * coat_lobe(g.coat_n, g.V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
+                }
             }
         }
     }
 
-    return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, Lo);
+    return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, Lo, Lo_sheen, Lo_coat);
 }
 
 // Reflection composition (and the added transmission) is deliberately
@@ -1369,7 +1203,7 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
     }
 
     // These modes replace lighting with another diagnostic in fs_main.
-    if globals.debug_mode == 1u || globals.debug_mode == 2u
+    if globals.unlit_albedo != 0u
         || globals.debug_mode == 4u || globals.debug_mode == 5u
         || globals.debug_mode == 6u || globals.debug_mode == 7u
         || globals.debug_mode == 8u || globals.debug_mode == 9u
@@ -1385,8 +1219,6 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         || globals.debug_mode == 37u || globals.debug_mode == 38u
         || globals.debug_mode == 34u || globals.debug_mode == 35u
         || globals.debug_mode == 36u || globals.debug_mode == 39u
-        || (globals.debug_mode >= 100u && globals.debug_mode < 128u)
-        || globals.debug_mode == 20u || globals.debug_mode == 21u
         || globals.debug_mode == 32u || globals.debug_mode == 33u
         || globals.debug_mode == 50u || globals.debug_mode == 51u
         || globals.debug_mode == 52u {
@@ -1419,8 +1251,11 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
     var world_pos = world_pos_host;
     var N = N_host;
     var eye = cameras[0].position_near.xyz;
+    var content_space = 0u;
     if remapped {
         let unmap = view_remaps[remap_chain];
+        let r = u32(remap_chain);
+        content_space = remap_spaces[r / 4u][r % 4u];
         world_pos = (unmap * vec4<f32>(world_pos_host, 1.0)).xyz;
         N = normalize((unmap * vec4<f32>(N_host, 0.0)).xyz);
         eye = (unmap * vec4<f32>(eye, 1.0)).xyz;
@@ -1450,12 +1285,50 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         spec_ind = spec_ind * (1.0 - planar_hit.a) + planar_hit.rgb * lobe;
     }
 
-    let contribution = spec_ind * ao_combined;
+    // The far occluders hide the sky the probes reflect, too.
+    var occlusion = indirect_occlusion_load(indirect_occlusion, pix, N_host);
+    occlusion.visibility *= indirect_occlusion_far_load(indirect_occlusion_far, pix).visibility;
+    let R_host = reflect(-normalize(cameras[0].position_near.xyz - world_pos_host), N_host);
+    let contribution = spec_ind * ao_combined * indirect_specular_occlusion(occlusion, R_host, roughness);
+
+    // Clearcoat's sky reflection (moved here so `sky_radiance` stays owned by
+    // `fs_reflection` and `fs_main` / `fs_composite` stay <= 16 textures).
+    var coat_extra = vec3<f32>(0.0);
+    let extra_r = textureLoad(gbuf_extra, pix, 0);
+    let surface_flags = u32(round(max(extra_r.a, 0.0)));
+    if (surface_flags & SURFACE_FLAG_CLEARCOAT) != 0u {
+        let sss_r = textureLoad(gbuf_sss, pix, 0);
+        var N_plane = N;
+        if !remapped {
+            N_plane = surface_plane_normal(pix, world_pos, eye, N, screen_size);
+        }
+        let coat_n = select(N, N_plane, dot(N_plane, N) > 0.5);
+        let fc = coat_fresnel(max(dot(coat_n, V), 0.0)) * sss_r.x;
+        let coat_r = reflect(-V, coat_n);
+        let coat_sky = sky_radiance_eval((world_pos - eye) * 0.001, coat_r);
+        let gi_word = u32(in.clip_pos.y) * u32(screen_size.x) + u32(in.clip_pos.x);
+        var gi_weight = 0.0;
+        var gi = vec3<f32>(0.0);
+        if arrayLength(&gi_irradiance) > 1u && gi_word < arrayLength(&gi_irradiance) {
+            let g_val = gi_irradiance[gi_word];
+            let ba = unpack2x16float(g_val.y);
+            gi = vec3<f32>(unpack2x16float(g_val.x), ba.x);
+            gi_weight = clamp(ba.y, 0.0, 1.0);
+        }
+        let coat_ambient = mix(
+            surface_ambient(world_pos - eye, coat_r, globals.ambient_color.rgb * globals.ambient_intensity, content_space == 0u),
+            gi,
+            gi_weight,
+        );
+        let coat_light = select(coat_ambient, coat_sky, any(coat_sky > vec3<f32>(0.0)));
+        coat_extra = coat_light * fc * ao_combined * occlusion.visibility;
+    }
+
     var added = vec3<f32>(0.0);
     if all(vec2<u32>(pix) < textureDimensions(transmission)) {
         added = textureLoad(transmission, pix, 0).rgb;
     }
-    return vec4<f32>(contribution + added, 0.0);
+    return vec4<f32>(contribution + added + coat_extra, 0.0);
 }
 
 // One comparison against the dynamic or the static casters' atlas, and an
@@ -1474,36 +1347,34 @@ fn budget_depth_static(pixel:vec2i,layer:u32)->f32 {
     return budget_depth(static_shadow_atlas,pixel,layer,16u);
 }
 
-// Bounded screen-space fallback, shared by resident and nonresident lights so
-// transitions across the atlas budget do not toggle contact visibility.
+// The contact shadows' march (`//!use contact_shadow`) over this view's
+// depth, without a pyramid.
+fn contact_position(pixel: vec2<f32>, depth: f32) -> vec3<f32> {
+    let ndc = pixel / vec2<f32>(textureDimensions(gbuf_depth)) * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let h = cameras[0].view_proj_inv * vec4<f32>(ndc, depth, 1.0);
+    return h.xyz / h.w;
+}
+fn contact_pyramid_levels() -> i32 { return 0; }
+fn contact_pyramid_cell() -> f32 { return 1.0; }
+fn contact_pyramid_nearest(cell: vec2<i32>, level: i32) -> f32 { return 0.0; }
+
+// Traced for resident and nonresident lights alike, so a move across the
+// atlas budget does not toggle contact visibility.
 fn contact_visibility(light:GpuLight,position:vec3f,normal:vec3f)->f32 {
-    if (light._pad&64u)!=0u {return 1.0;}
-    let direction=select(normalize(light.position_range.xyz-position),normalize(-light.direction_outer.xyz),light.light_type==0u);
-    let origin=position+normal*0.02;
-    let reach=select(min(length(light.position_range.xyz-origin),0.5),0.5,light.light_type==0u);
-    let dims=vec2i(textureDimensions(gbuf_depth));
-    for(var i=1u;i<=16u;i++) {
-        let p=origin+direction*(reach*f32(i)/16.0);
-        let clip=cameras[0].view_proj*vec4f(p,1);
-        if clip.w<=0.0 {break;}
-        let ndc=clip.xyz/clip.w;let uv=vec2f(ndc.x*0.5+0.5,0.5-ndc.y*0.5);
-        if any(uv<=vec2f(0)) || any(uv>=vec2f(1)) {break;}
-        let depth=textureLoad(gbuf_depth,vec2i(uv*vec2f(dims)),0);
-        if helio_is_sky(depth) {continue;}
-        let h=cameras[0].view_proj_inv*vec4f(ndc.xy,depth,1);
-        let hit=h.xyz/h.w;
-        let delta=length(p-cameras[0].position_near.xyz)-length(hit-cameras[0].position_near.xyz);
-        if delta>0.015 && delta<0.08 {
-            let edge=min(min(uv.x,1.0-uv.x),min(uv.y,1.0-uv.y));
-            return 1.0-smoothstep(0.0,0.05,edge)*(1.0-f32(i)/17.0);
-        }
+    if (light._pad&64u)!=0u || globals.contact_reach<=0.0 {return 1.0;}
+    var direction=normalize(-light.direction_outer.xyz);
+    var reach=globals.contact_reach;
+    if light.light_type!=0u {
+        let to_light=light.position_range.xyz-position;
+        let distance=length(to_light);
+        direction=to_light/max(distance,1e-6);
+        reach=min(reach,distance);
     }
-    return 1.0;
+    return contact_shadow(position,normal,direction,reach,vec2f(textureDimensions(gbuf_depth)));
 }
 fn shadow_factor(light_idx:u32,position:vec3f,normal:vec3f,pixel:vec2f,frame:u32)->f32 {
     if !ENABLE_SHADOWS {return 1.0;}
     let light=lights[light_idx];
-    let requested=select(light.shadow_index!=0xffffffffu,(light._pad&4u)!=0u,(light._pad&8u)!=0u);
-    if !requested || (light._pad&48u)==48u {return 1.0;}
-    return min(raster_shadow_factor(light_idx,position,normal,pixel,frame),contact_visibility(light,position,normal));
+    if !light_casts_shadows(light) {return 1.0;}
+    return min(raster_shadow_factor(light_idx,position,normal,pixel),contact_visibility(light,position,normal));
 }

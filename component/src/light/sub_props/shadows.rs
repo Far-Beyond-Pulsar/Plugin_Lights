@@ -50,6 +50,9 @@ pub struct ShadowLightProps {
     pub shadow_slope_bias: f32,
     #[property(min = 0.0, max = 10.0, step = 0.05, category = "Shadows")]
     pub shadow_filter_sharpen: f32,
+    /// A directional light's penumbra scale over its disk's size
+    /// (`source_radius`, the real sun's when 0): 1 is the physical penumbra, 0 a hard edge. Nothing
+    /// else reads it.
     #[property(min = 0.0, max = 10.0, step = 0.05, category = "Shadows")]
     pub shadow_softness: f32,
     #[property(min = 0.25, max = 4.0, step = 0.05, category = "Shadows")]

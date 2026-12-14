@@ -893,6 +893,10 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
         denoise::filter(build, &names.diffuse)?;
         denoise::filter(build, &names.specular)?;
         infinite::build(build, &config)?;
+        build
+            .env
+            .shared(helio_light_api::DirectInfiniteActive::default)
+            .set(true);
         Ok::<(), String>(())
     })();
     build.graph.set_member_gate(outer);

@@ -63,6 +63,12 @@ impl Feature for DeferredLightingFeature {
                         build.env.scene_format(),
                     );
                     pass.set_shadow_quality(shadows.quality, queue);
+                    pass.set_contact_reach(shadows.contact_distance);
+                    pass.set_leaf_transmission_lobe(shadows.leaf_transmission_lobe);
+                    pass.set_sun_traced(
+                        shadows.sun_mode.traces(build.env.device)
+                            && helio_frame_api::view::view_of(build.env).is_primary(),
+                    );
                     pass.set_ies_profiles(
                         build
                             .env

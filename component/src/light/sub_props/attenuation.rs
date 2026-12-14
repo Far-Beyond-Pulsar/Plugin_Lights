@@ -15,9 +15,12 @@ pub struct AttenuationLightProps {
     pub falloff_start: f32,
     #[property(min = 0.1, max = 16.0, step = 0.1, category = "Attenuation")]
     pub attenuation_exponent: f32,
-    /// The radius of what emits (m): a point or spot light's sphere (with
-    /// `source_length`, its tube), an area light's disk, sphere or tube. 0:
-    /// a point.
+    /// The emitter's size. A point or spot light: its radius in metres (the
+    /// selection guide; with `source_length`, its tube). A directional light:
+    /// the angular radius of its disk in degrees (the sun is 0.27), which sizes
+    /// its shadow's penumbra (widening with the distance from the caster,
+    /// `shadow_softness` scales it); 0 is the real sun's 0.27 degrees
+    /// (`shadow_softness` 0 is a hard edge).
     #[property(min = 0.0, max = 100.0, step = 0.01, category = "Attenuation")]
     #[gpu]
     pub source_radius: f32,

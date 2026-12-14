@@ -554,14 +554,27 @@ fn infinite_lights_order_brightest_first_and_write_disc_visibility_array() {
         return;
     };
     let start = Instant::now();
+    let mut frames = 0u32;
     let (ids, layers) = loop {
         assert!(
             start.elapsed() < GUARD,
             "the direct infinite pass never wrote directional visibility"
         );
         run.frame();
+        frames += 1;
         if let Some((ids, layers)) = run.directional_visibility() {
-            if ids[0] == 2 && layers.len() == 2 {
+            let lit0 = layers
+                .first()
+                .map_or(0, |l| l.chunks(4).filter(|t| t[0] > 0.9).count());
+            let shadowed0 = layers
+                .first()
+                .map_or(0, |l| l.chunks(4).filter(|t| t[0] < 0.2).count());
+            eprintln!(
+                "infinite_lights frame={frames} ids0={} layers={} lit0={lit0} shadowed0={shadowed0}",
+                ids[0],
+                layers.len()
+            );
+            if ids[0] == 2 && layers.len() == 2 && lit0 > 100 && shadowed0 > 10 {
                 break (ids, layers);
             }
         }

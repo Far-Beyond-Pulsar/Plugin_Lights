@@ -1,0 +1,223 @@
+//! Shadows for drawers that light what they draw (the forward and transparent
+//! phases): [`ForwardShadows`] is their bind group 3, the shadow views'
+//! resources with the quality's filtering, and
+//! [`FORWARD_SHADOWS_SNIPPET`] its WGSL. A device whose per-stage limits
+//! leave no room beside a drawer's own bindings (WebGPU's defaults) draws
+//! with [`LIGHT_UNSHADOWED_SNIPPET`] and no group 3 instead.
+
+use helio_core::graph::ResourceBuilder;
+use helio_core::{PassContext, ResourceKey};
+
+use crate::{
+    ShadowConfig, ShadowMatricesFrameData, ShadowQuality, SHADOW_ATLAS, SHADOW_MATRICES,
+    SHADOW_SAMPLER, SHADOW_TRANSMITTANCE, STATIC_SHADOW_ATLAS,
+};
+
+/// `light_visibility` reading the shadow maps through [`ForwardShadows`]'
+/// bind group (`//!use light_visibility`).
+pub const FORWARD_SHADOWS_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use light_visibility", "shaders/forward_shadows.wgsl");
+
+/// `light_visibility` of a drawer without shadows: every light unoccluded
+/// (`//!use light_visibility`).
+pub const LIGHT_UNSHADOWED_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use light_visibility", "shaders/light_unshadowed.wgsl");
+
+/// The bind group index [`FORWARD_SHADOWS_SNIPPET`] declares.
+pub const FORWARD_SHADOWS_GROUP: u32 = 3;
+
+/// The resources a shadowed forward drawer binds ([`FORWARD_SHADOWS_GROUP`]),
+/// read from what the shadow features publish each frame; without them every
+/// light is unoccluded.
+pub struct ForwardShadows {
+    layout: wgpu::BindGroupLayout,
+    config: wgpu::Buffer,
+    no_matrices: wgpu::Buffer,
+    no_atlas: wgpu::TextureView,
+    no_transmittance: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    bound: Option<(Bound, wgpu::BindGroup)>,
+}
+
+#[derive(PartialEq)]
+struct Bound {
+    matrices: wgpu::Buffer,
+    textures: [wgpu::TextureView; 3],
+    sampler: wgpu::Sampler,
+}
+
+impl ForwardShadows {
+    /// Storage buffers the group adds to a fragment stage.
+    pub const STORAGE_BUFFERS: u32 = 1;
+    /// Sampled textures the group adds to a fragment stage.
+    pub const SAMPLED_TEXTURES: u32 = 3;
+
+    /// Whether `limits` hold the group beside a fragment stage that already
+    /// binds `storage_buffers` storage buffers and `sampled_textures` sampled
+    /// textures.
+    pub fn fits(limits: &wgpu::Limits, storage_buffers: u32, sampled_textures: u32) -> bool {
+        limits.max_bind_groups > FORWARD_SHADOWS_GROUP
+            && limits.max_storage_buffers_per_shader_stage
+                >= storage_buffers + Self::STORAGE_BUFFERS
+            && limits.max_sampled_textures_per_shader_stage
+                >= sampled_textures + Self::SAMPLED_TEXTURES
+    }
+
+    pub fn new(device: &wgpu::Device, quality: ShadowQuality) -> Self {
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let buffer = |ty| wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let texture = |sample_type| wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        };
+        let depth = texture(wgpu::TextureSampleType::Depth);
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Forward shadows BGL"),
+            entries: &[
+                entry(0, buffer(wgpu::BufferBindingType::Uniform)),
+                entry(1, buffer(wgpu::BufferBindingType::Storage { read_only: true })),
+                entry(2, depth),
+                entry(3, depth),
+                entry(4, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
+                entry(5, texture(wgpu::TextureSampleType::Float { filterable: true })),
+            ],
+        });
+        let config = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("Forward shadow config"),
+                contents: bytemuck::bytes_of(&ShadowConfig::from_quality(quality)),
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
+        // One zeroed row: its matrix projects nothing, so every point is lit.
+        let no_matrices = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Forward shadows: no views"),
+            size: std::mem::size_of::<crate::GpuShadowMatrix>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let empty = |format, label| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    ..Default::default()
+                })
+        };
+        Self {
+            layout,
+            config,
+            no_matrices,
+            no_atlas: empty(wgpu::TextureFormat::Depth32Float, "Forward shadows: no atlas"),
+            // Zero: no translucent caster filters any light.
+            no_transmittance: empty(
+                wgpu::TextureFormat::Rgba16Float,
+                "Forward shadows: no transmittance",
+            ),
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("Forward shadows: stand-in comparison"),
+                compare: Some(wgpu::CompareFunction::LessEqual),
+                ..Default::default()
+            }),
+            bound: None,
+        }
+    }
+
+    pub fn layout(&self) -> &wgpu::BindGroupLayout {
+        &self.layout
+    }
+
+    /// The graph resources [`Self::bind_group`] reads.
+    pub fn declare(builder: &mut ResourceBuilder) {
+        for name in [
+            SHADOW_ATLAS,
+            STATIC_SHADOW_ATLAS,
+            SHADOW_SAMPLER,
+            SHADOW_TRANSMITTANCE,
+            SHADOW_MATRICES,
+        ] {
+            builder.read_optional(name);
+        }
+    }
+
+    /// The group for this frame's shadow views, rebuilt when what they
+    /// publish changes.
+    pub fn bind_group(&mut self, ctx: &PassContext) -> &wgpu::BindGroup {
+        let view = |name, absent: &wgpu::TextureView| {
+            ctx.registry
+                .get::<&wgpu::TextureView>(ResourceKey::new(name))
+                .unwrap_or(absent)
+                .clone()
+        };
+        let bound = Bound {
+            matrices: ctx
+                .registry
+                .get::<ShadowMatricesFrameData<'_>>(crate::shadow_matrices())
+                .map_or(&self.no_matrices, |views| views.shadow_matrices)
+                .clone(),
+            textures: [
+                view(SHADOW_ATLAS, &self.no_atlas),
+                view(STATIC_SHADOW_ATLAS, &self.no_atlas),
+                view(SHADOW_TRANSMITTANCE, &self.no_transmittance),
+            ],
+            sampler: ctx
+                .registry
+                .get::<&wgpu::Sampler>(ResourceKey::new(SHADOW_SAMPLER))
+                .unwrap_or(&self.sampler)
+                .clone(),
+        };
+        if self.bound.as_ref().is_none_or(|(last, _)| *last != bound) {
+            let texture = |binding, at: usize| wgpu::BindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::TextureView(&bound.textures[at]),
+            };
+            let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Forward shadows BG"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.config.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: bound.matrices.as_entire_binding(),
+                    },
+                    texture(2, 0),
+                    texture(3, 1),
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&bound.sampler),
+                    },
+                    texture(5, 2),
+                ],
+            });
+            self.bound = Some((bound, group));
+        }
+        &self.bound.as_ref().expect("just bound").1
+    }
+}

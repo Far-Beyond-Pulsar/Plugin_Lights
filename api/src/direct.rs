@@ -5,6 +5,22 @@
 
 use helio_settings::{choice, integer, pick, toggle, Group, Resolved};
 
+/// Whether `DirectInfinite` built into the active render graph, shared via
+/// `BuildEnv::shared` so `SunRayPass` skips building when `DirectInfinite`
+/// already owns `DIRECTIONAL_VISIBILITY`.
+#[derive(Clone, Default)]
+pub struct DirectInfiniteActive(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl DirectInfiniteActive {
+    pub fn set(&self, active: bool) {
+        self.0.store(active, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// How the direct pass estimates direct light at a pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectSettings {

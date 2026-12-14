@@ -7,7 +7,7 @@ struct Params {
     rows:u32, capacity:u32, nonce:u32, atlas_size:u32,
     view_proj:mat4x4f, inv_view_proj:mat4x4f,
     camera:vec4f, // xyz position, w max shadow distance
-    tuning:vec4f, // viewport height, max resolution, hysteresis, unused
+    tuning:vec4f, // viewport height, max resolution, hysteresis, traced sun
 }
 struct Candidate { key:u32, resolution:u32, mask:u32, fade:f32 }
 struct Resident {
@@ -21,6 +21,8 @@ struct Table { header:vec4u, slots:array<Resident,256> }
 @group(0) @binding(2) var<storage,read_write> proposed:Table;
 @group(0) @binding(3) var<storage,read> committed:Table;
 @group(0) @binding(4) var<storage,read_write> candidates:array<Candidate>;
+// `DIRECTIONAL_LIGHTS`: its first words are the primary sun's direction (w 1).
+@group(0) @binding(5) var<storage,read> primary_sun:array<vec4f>;
 const NONE:u32=0xffffffffu;
 fn plane_outside(p:vec4f,c:vec3f,r:f32)->bool { return dot(p,vec4f(c,1.0)) < -r*length(p.xyz); }
 // Shadow lights are chosen for a view slightly wider than the screen, so a light
@@ -76,6 +78,10 @@ fn score_lights(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocati
     candidates[i]=Candidate(0u,0u,0u,0.0);
     let l=lights[i];
     if !(l.color_intensity.w>0.0)||!light_shadow_requested(l)||(l._pad&48u)==48u { return; }
+    // Rays shadow the primary sun and nobody samples its maps: it gets none
+    // (the same direction test the lighting takes the traced term by).
+    if params.tuning.w>0.5 && l.light_type==LIGHT_DIRECTIONAL && primary_sun[0].w>0.5
+        && dot(-normalize(l.direction_outer.xyz),primary_sun[0].xyz)>0.99999 { return; }
     let incumbent=(l._pad&8u)!=0u && l.shadow_index!=LIGHT_NO_SHADOW && l.shadow_index/6u<params.capacity;
     // An incumbent that left the (widened) view keeps its tiles at the lowest priority
     // while the pool has room, instead of being dropped and re-rendered on return.
@@ -94,13 +100,21 @@ fn score_lights(@builtin(global_invocation_id) gid:vec3u,@builtin(local_invocati
     score*=select(1.0,1.0+params.tuning.z,incumbent);
     let max_log=(l._pad>>16u)&15u;
     let limit=min(u32(params.tuning.y),select(2048u,1u<<max_log,max_log!=0u));
-    let pixels=sqrt(coverage)*params.tuning.x;
     var res=128u;
-    for(var t=0u;t<4u;t++) { if f32(res)<pixels && res*2u<=limit { res*=2u; } }
-    // Schmitt thresholds around the incumbent tier prevent camera jitter from resizing.
-    if incumbent {
-        let old=committed.slots[l.shadow_index/6u].resolution;
-        if old>=128u && old<=limit && pixels<=f32(old)*(1.0+params.tuning.z) && pixels>=f32(old/2u)*(1.0-params.tuning.z) {res=old;}
+    if l.light_type==LIGHT_DIRECTIONAL {
+        // A directional light's cascades each cover their slice of any view,
+        // however few pixels it has: the configured maximum, as engines size
+        // cascades (a view-height tier left the near cascade coarser than
+        // the casters it must hold).
+        for(var t=0u;t<4u;t++) { if res*2u<=limit { res*=2u; } }
+    } else {
+        let pixels=sqrt(coverage)*params.tuning.x;
+        for(var t=0u;t<4u;t++) { if f32(res)<pixels && res*2u<=limit { res*=2u; } }
+        // Schmitt thresholds around the incumbent tier prevent camera jitter from resizing.
+        if incumbent {
+            let old=committed.slots[l.shadow_index/6u].resolution;
+            if old>=128u && old<=limit && pixels<=f32(old)*(1.0+params.tuning.z) && pixels>=f32(old/2u)*(1.0-params.tuning.z) {res=old;}
+        }
     }
     var mask=1u;
     if l.light_type==0u { mask=15u; }

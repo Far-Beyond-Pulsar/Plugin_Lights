@@ -15,18 +15,49 @@ fn validate(label: &str, source: &str) {
 const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
+    helio_frame_api::denoise::IRRADIANCE_SNIPPET,
     helio_light_api::LIGHT_INCIDENCE_SNIPPET,
     helio_frame_api::rays::stream::SNIPPET,
     helio_light_api::LIGHT_SHAPES_SNIPPET,
     helio_light_api::LIGHT_LTC_SNIPPET,
     helio_frame_api::lighting::sky::SKY_SNIPPET,
     helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
+    helio_frame_api::lighting::sky::SKY_RADIANCE_SNIPPET,
     helio_frame_api::lighting::sun_transmittance::SNIPPET,
     helio_light_api::SUN_OCCLUSION_SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
     helio_light_api::SHADOW_ATLAS_SNIPPET,
+    helio_light_api::SHADOW_LOOKUP_SNIPPET,
+    helio_light_api::SHADOW_FILTER_SNIPPET,
+    helio_light_api::CONTACT_SHADOW_SNIPPET,
+    helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
     helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
+    helio_frame_api::lighting::indirect_occlusion::SNIPPET,
+    helio_frame_api::rays::RAY_TRANSMISSION_SNIPPET,
 ];
+
+/// The sun's rays as the pass composes them (`sun_rays::shader_source`): the
+/// cut-outs' alpha in front, the meshes' cut-out test, both texture binding
+/// tiers.
+#[test]
+fn the_sun_rays_shader_validates_as_composed() {
+    for mode in [
+        helio_mats::MaterialBindingMode::BindingArray,
+        helio_mats::MaterialBindingMode::Expanded,
+    ] {
+        let binding = helio_mats::MaterialBindingConfig {
+            mode,
+            max_textures: 4,
+        };
+        validate(
+            &format!("sun rays ({mode:?})"),
+            &helio_core::shader::resolve_with(
+                &crate::sun_rays::shader_source(binding),
+                &crate::sun_rays::SNIPPETS,
+            ),
+        );
+    }
+}
 
 /// The lights' shadow shaders as their passes build them. (What casts into
 /// the views, the meshes' shadow passes, and what samples them, fog,
@@ -39,6 +70,7 @@ fn production_shadow_shaders_validate() {
     for path in [
         "shadows/shaders/shadow_casters.wgsl",
         "shadows/shaders/shadow_matrices.wgsl",
+        "cull/shaders/directional_lights.wgsl",
         "deferred/shaders/deferred_lighting.wgsl",
         "cull/shaders/light_cull.wgsl",
     ] {
@@ -48,6 +80,36 @@ fn production_shadow_shaders_validate() {
             .replace("__PP_TAIL_VEC4__", "64");
         validate(path, &helio_core::shader::resolve_with(&source, SNIPPETS));
     }
+}
+
+/// Every reader that builds a `ShadowLight` takes the disk's size from the
+/// one rule (`sun_penumbra`), so the deferred and forward lookups agree.
+#[test]
+fn every_shadow_light_takes_its_penumbra_from_one_rule() {
+    let lights = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut seen = 0;
+    for path in [
+        "deferred/shaders/deferred_lighting.wgsl",
+        "../api/src/shaders/forward_shadows.wgsl",
+    ] {
+        let source = std::fs::read_to_string(lights.join(path)).unwrap();
+        for line in source.lines().filter(|l| l.contains("ShadowLight(")) {
+            if line.contains("fn ") {
+                continue;
+            }
+            seen += 1;
+            assert!(
+                line.contains("sun_penumbra(light.light_type, light.inner_angle)"),
+                "{path}: {line}"
+            );
+        }
+    }
+    assert_eq!(seen, 2);
+    let filter = include_str!("../../../api/src/shaders/shadow_filter.wgsl");
+    assert!(filter.contains("fn sun_penumbra(light_type: u32, inner_angle: f32)"));
+    // The disk path is the quality's own taps, not its own constants.
+    assert!(filter.contains("shadow_config.pcss_blocker_samples"));
+    assert!(filter.contains("shadow_config.pcss_filter_samples"));
 }
 
 #[test]
@@ -694,4 +756,48 @@ fn gpu_residency_keeps_lights_that_leave_the_view() {
             .any(|r| r.owner == 1 && r.tiles.iter().any(|t| t.size > 0)),
         "a light behind the camera keeps its tiles while capacity is free"
     );
+}
+
+/// A sun that rays shadow and nobody samples takes no map faces; a second sun
+/// in another direction, and a local light, keep theirs. Asking again gives
+/// the faces back.
+#[test]
+fn gpu_a_traced_sun_nobody_samples_takes_no_faces() {
+    let mut gpu = Gpu::new(64, 8);
+    // Tiles small enough that every light fits the test atlas.
+    gpu.params.tuning[1] = 512.;
+    let primary = buffer(
+        &gpu.device,
+        "primary sun",
+        16,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    );
+    gpu.queue
+        .write_buffer(&primary, 0, bytemuck::cast_slice(&[0f32, 1., 0., 1.]));
+    gpu.pass.bound_sun = primary;
+    gpu.pass.caster_bind_group = gpu.pass.allocation_bindings(&gpu.device);
+
+    let mut rows = vec![[0u32; ROW_WORDS]; 64];
+    rows[0] = light(0., 1., 0); // down: toward the light is up, the traced sun
+    rows[1] = light(0., 1., 0);
+    rows[1][4] = 1f32.to_bits(); // another direction
+    rows[2] = light(0., 0.5, 2); // a spot
+    let owners = |table: &ResidencyTable| {
+        let mut owners: Vec<u32> = table
+            .residents
+            .iter()
+            .filter(|r| r.owner != 0 && r.tiles.iter().any(|t| t.size > 0))
+            .map(|r| r.owner - 1)
+            .collect();
+        owners.sort_unstable();
+        owners
+    };
+
+    let drawn = gpu.run(&rows, &ResidencyTable::default());
+    assert_eq!(owners(&drawn), [0, 1, 2]);
+    gpu.params.tuning[3] = 1.;
+    let skipped = gpu.run(&rows, &ResidencyTable::default());
+    assert_eq!(owners(&skipped), [1, 2]);
+    gpu.params.tuning[3] = 0.;
+    assert_eq!(owners(&gpu.run(&rows, &skipped)), [0, 1, 2]);
 }

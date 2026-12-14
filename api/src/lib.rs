@@ -21,13 +21,14 @@
 //!   [`LIGHT_LTC_SNIPPET`] (`//!use light_ltc`, its closed form),
 //!   [`LIGHT_FORWARD_SNIPPET`] (`//!use light_forward`, the forward light
 //!   function), [`SHADOW_ATLAS_SNIPPET`] (`//!use shadow_atlas`),
-//!   [`SHADOW_LOOKUP_SNIPPET`] (`//!use shadow_lookup`) and
+//!   [`SHADOW_LOOKUP_SNIPPET`] (`//!use shadow_lookup`),
+//!   [`CONTACT_SHADOW_SNIPPET`] (`//!use contact_shadow`) and
 //!   [`SUN_OCCLUSION_SNIPPET`] (`//!use sun_occlusion`).
 //!
 //! No passes: a kind that reads lights depends on this crate, never on the
 //! lights' feature crates. How others draw the line: Bevy's `bevy_pbr`
 //! exports its light and cluster structs and `#import`able WGSL to any
-//! crate shading against them; Unreal's light data is one renderer-owned
+//! crate shading against them; another engine's light data is one renderer-owned
 //! definition (`LightData.ush`) every shader includes. Here the owner is
 //! the lights plugin and the import is its snippet, so a change to a row
 //! lands in one file and every reader compiles against it. With
@@ -44,7 +45,7 @@ pub mod shadows;
 pub mod sun_occlusion;
 
 pub use binning::*;
-pub use direct::{DirectSettings, DIRECT};
+pub use direct::{DirectInfiniteActive, DirectSettings, DIRECT};
 pub use ies::{ies_sampler, ies_stand_in, IesProfiles};
 pub use light::*;
 pub use ltc::{ltc_table, ltc_table_layout_entry, LTC_SIZE, LTC_TABLE};
@@ -54,6 +55,9 @@ pub use sun_occlusion::*;
 
 #[cfg(feature = "host-rows")]
 pub mod host_rows;
+
+mod forward_shadows;
+pub use forward_shadows::*;
 
 /// The light list's row in WGSL (`//!use light_list`): `GpuLight`, the
 /// `LIGHT_*` kinds, `LIGHT_NO_SHADOW`, the binning's `LIGHT_TILE_SIZE` /
@@ -104,8 +108,30 @@ pub const LIGHT_FORWARD_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const SHADOW_ATLAS_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use shadow_atlas", "shaders/shadow_atlas.wgsl");
 
+/// How a surface reads the shadow maps (`//!use shadow_filter`, over
+/// [`SHADOW_ATLAS_SNIPPET`] and
+/// [`SHADOW_LOOKUP_SNIPPET`]): the quality's filtering (`shadow_map_factor`)
+/// and the translucent casters' tint (`shadow_map_tint`).
+pub const SHADOW_FILTER_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use shadow_filter", "shaders/shadow_filter.wgsl");
+
+/// Screen-space contact shadows (`//!use contact_shadow`, over the prelude):
+/// `contact_shadow`, the one march every lighting pass traces them with.
+pub const CONTACT_SHADOW_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use contact_shadow", "shaders/contact_shadow.wgsl");
+
 /// A shadow lookup outside the lights' passes (`//!use shadow_lookup`, over
 /// the prelude and [`SHADOW_ATLAS_SNIPPET`]): cascade selection
 /// (`shadow_csm_select`) and projection into a face (`shadow_project`).
 pub const SHADOW_LOOKUP_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use shadow_lookup", "shaders/shadow_lookup.wgsl");
+
+/// A light's visibility at a point in mid-air, for a medium without a surface
+/// (`//!use shadow_visibility`, over the prelude, [`LIGHT_LIST_SNIPPET`],
+/// [`SHADOW_ATLAS_SNIPPET`] and [`SHADOW_LOOKUP_SNIPPET`]): `shadow_map_face`
+/// (the face of a light's maps that holds the point), `shadow_map_query_point`
+/// (the point slid toward the light by texels of that face) and
+/// `shadow_map_lit` (one comparison against the dynamic and the static
+/// atlases). Ray fog reads the maps through it.
+pub const SHADOW_VISIBILITY_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use shadow_visibility", "shaders/shadow_visibility.wgsl");
