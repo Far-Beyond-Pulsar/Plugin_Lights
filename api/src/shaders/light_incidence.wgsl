@@ -22,14 +22,18 @@ fn light_directional_incidence(light: GpuLight, p: vec3<f32>, eye: vec3<f32>) ->
     return r;
 }
 
-fn light_incidence(light: GpuLight, p: vec3<f32>, eye: vec3<f32>) -> LightIncidence {
+fn light_incidence_at(light: GpuLight, p: vec3<f32>, eye: vec3<f32>, width: f32) -> LightIncidence {
     if light.light_type == LIGHT_DIRECTIONAL {
         return light_directional_incidence(light, p, eye);
     }
-    var r = light_arrival(light, p);
+    var r = light_arrival_at(light, p, width);
     if all(r.radiance <= vec3<f32>(0.0)) { return r; }
     r.radiance *= light_profile(light, -r.L, p);
     return r;
+}
+
+fn light_incidence(light: GpuLight, p: vec3<f32>, eye: vec3<f32>) -> LightIncidence {
+    return light_incidence_at(light, p, eye, 0.0);
 }
 
 // The air a directional light crosses to reach frame point `p` toward unit
