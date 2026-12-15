@@ -1,18 +1,19 @@
 //! GPU shadow-matrix and shadow-quality-configuration types.
 //!
-//! Shadow matrices are this pass's own per-frame output; shadow quality/CSM
+//! Shadow matrices are this pass's own per-frame output; shadow quality
 //! configuration is consumed by every pass that shades against shadows
-//! (gbuffer, deferred-light, volumetric-fog) but this pass is the one
-//! that actually computes the cascades, so it owns the shape.
+//! (deferred-light, forward-lit, transparent) while view-depth cascade splits
+//! live inside the directional light's shadow-matrix block (`shadow_index + 4`).
 
 use bytemuck::{Pod, Zeroable};
 
 /// Per-light shadow matrix for the shadow map atlas.
 /// Layout: a 64-byte matrix plus 32 bytes of atlas metadata, matching WGSL.
 /// 6 consecutive entries per light (indices light_idx*6 .. light_idx*6+5):
-///   - Point lights: 6 cube-face view-projection matrices (+X/-X/+Y/-Y/+Z/-Z)
-///   - Spot lights:  face 0 = perspective view-proj, faces 1-5 = identity (unused)
-///   - Directional:  faces 0-3 = cascades, faces 4-5 = identity (unused)
+/// - Point / Area lights: 6 cube-face view-projection matrices (+X/-X/+Y/-Y/+Z/-Z)
+/// - Spot lights: face 0 = perspective view-proj, faces 1-5 = identity (unused)
+/// - Directional: faces 0-3 = view-depth PSSM cascades, face 4 `mat[0]` = live
+///   `[split0, split1, split2, split3]` (m), face 5 = identity (unused)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct GpuShadowMatrix {
@@ -24,23 +25,35 @@ pub struct GpuShadowMatrix {
     pub policy: [u32; 4],
 }
 
-/// Cascade far-plane distances (metres) shared by all passes that read or
-/// write CSM data (GBuffer, DeferredLight).
-///
-/// **Must stay in sync** with the WGSL constant `CSM_SPLITS` in
-/// `helio-pass-shadow-matrix/shaders/shadow_matrices.wgsl`.
-pub const CSM_SPLITS: [f32; 4] = [16.0, 80.0, 300.0, 1400.0];
+/// Default fallback depth range `(near, far)` in metres used for PSSM cascade
+/// splits when no Hi-Z depth pyramid is available yet (first frame, captures,
+/// or CPU-side proxy bounds).
+pub const DEFAULT_CASCADE_RANGE: (f32, f32) = (0.5, 1400.0);
+
+/// Practical Split Scheme blend factor (`lambda = 0.92`: 92% logarithmic, 8% uniform),
+/// keeping the near cascade sharp on kilometre-scale outdoor views while smoothly
+/// adapting down to metre-scale indoor rooms from the live Hi-Z depth range.
+pub const CSM_PSSM_LAMBDA: f32 = 0.92;
+
+/// Fallback PSSM cascade split distances computed from [`DEFAULT_CASCADE_RANGE`].
+pub fn default_pssm_splits() -> [f32; 4] {
+    ShadowConfig::pssm_splits(
+        DEFAULT_CASCADE_RANGE.0,
+        DEFAULT_CASCADE_RANGE.1,
+        CSM_PSSM_LAMBDA,
+    )
+}
 
 /// Fraction of a split distance over which receivers cross-fade between
 /// adjacent cascades (`SHADOW_CSM_BLEND_ZONE` of the lookup).
 pub const CSM_BLEND_ZONE: f32 = 0.1;
 
 /// The nearest distance from the eye at which a receiver reads sun cascade
-/// `cascade` (`shadow_csm_select`): 0 for the first. What is drawn into the
-/// cascade is never read by a receiver nearer than this.
-pub fn csm_nearest_receiver(cascade: usize) -> f32 {
+/// `cascade` (`shadow_csm_select`) for the given cascade split distances:
+/// `0.0` for cascade 0.
+pub fn csm_nearest_receiver(cascade: usize, splits: [f32; 4]) -> f32 {
     match cascade {
-        1..=3 => CSM_SPLITS[cascade - 1] * (1.0 - 0.5 * CSM_BLEND_ZONE),
+        1..=3 => splits[cascade - 1] * (1.0 - 0.5 * CSM_BLEND_ZONE),
         _ => 0.0,
     }
 }
@@ -50,8 +63,23 @@ mod csm_tests {
     #[test]
     fn the_lookup_blends_over_the_same_zone() {
         let lookup = include_str!("../shaders/shadow_lookup.wgsl");
-        let line = format!("const SHADOW_CSM_BLEND_ZONE: f32 = {:?};", super::CSM_BLEND_ZONE);
+        let line = format!(
+            "const SHADOW_CSM_BLEND_ZONE: f32 = {:?};",
+            super::CSM_BLEND_ZONE
+        );
         assert!(lookup.contains(&line));
+    }
+
+    #[test]
+    fn default_pssm_splits_are_strictly_ascending() {
+        let s = super::default_pssm_splits();
+        assert!(s[0] > 0.0 && s[1] > s[0] && s[2] > s[1] && s[3] > s[2]);
+        assert!((s[3] - super::DEFAULT_CASCADE_RANGE.1).abs() < 1e-3);
+    }
+
+    #[test]
+    fn shadow_config_is_16_bytes() {
+        assert_eq!(std::mem::size_of::<super::ShadowConfig>(), 16);
     }
 }
 
@@ -61,44 +89,30 @@ mod csm_tests {
 /// frames and TAA can accumulate it effectively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowQuality {
-    /// 8-sample PCF for local lights, 4 blocker / 4 filter taps for the sun: low-end / mobile
+    /// 8-sample PCF for delta local lights, 4 blocker / 4 filter taps for PCSS.
     Low,
-    /// 12-sample PCF, 8 blocker / 8 filter taps: mid-tier default
+    /// 12-sample PCF, 8 blocker / 8 filter taps: mid-tier default.
     Medium,
-    /// 12-sample PCF, 8 blocker / 16 filter taps: high-end PC
+    /// 12-sample PCF, 8 blocker / 16 filter taps: high-end PC.
     High,
-    /// 16-sample PCF, 16 blocker / 32 filter taps: cinematic
+    /// 16-sample PCF, 16 blocker / 32 filter taps: cinematic.
     Ultra,
 }
 
-/// Per-cascade configuration (16 bytes, GPU-aligned).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct CascadeConfig {
-    /// Far plane distance for this cascade (meters)
-    pub split_distance: f32,
-    /// PCF filter radius (texels in shadow atlas)
-    pub filter_radius: f32,
-    pub _pad: [f32; 2],
-}
-
-/// Global shadow configuration (96 bytes, GPU uniform).
+/// Global shadow filtering configuration (16 bytes, GPU uniform).
 ///
-/// Uploaded to GPU as a uniform buffer for runtime shadow quality control.
-/// Changes to this config require a single buffer write (delta upload).
+/// Penumbra widths and blocker search radii come physically from each light's
+/// `GpuLight::shape` and analytical texel size; only quality tap counts live here.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct ShadowConfig {
-    /// Per-cascade settings (4 cascades × 16 bytes = 64 bytes)
-    pub cascades: [CascadeConfig; 4],
-    pub _pad: u32,
-    /// The sun's blocker search sample count (8-16 recommended)
+    /// PCSS blocker search sample count (4-16).
     pub pcss_blocker_samples: u32,
-    /// The sun's penumbra filter sample count (16-32 recommended)
+    /// PCSS penumbra filter sample count (4-32).
     pub pcss_filter_samples: u32,
-    /// Point and spot light PCF sample count. Quality-driven.
-    /// Low=4, Medium=8, High=12, Ultra=16
+    /// Delta point and spot light PCF sample count (8-16).
     pub pcf_sample_count: u32,
+    pub _pad: u32,
 }
 
 impl Default for ShadowConfig {
@@ -112,136 +126,42 @@ impl ShadowConfig {
     pub fn from_quality(quality: ShadowQuality) -> Self {
         match quality {
             ShadowQuality::Low => Self {
-                cascades: [
-                    CascadeConfig {
-                        split_distance: 16.0,
-                        filter_radius: 1.0,
-                        _pad: [0.0; 2],
-                    },
-                    CascadeConfig {
-                        split_distance: 80.0,
-                        filter_radius: 1.5,
-                        _pad: [0.0; 2],
-                    },
-                    CascadeConfig {
-                        split_distance: 300.0,
-                        filter_radius: 2.0,
-                        _pad: [0.0; 2],
-                    },
-                    CascadeConfig {
-                        split_distance: 1400.0,
-                        filter_radius: 3.0,
-                        _pad: [0.0; 2],
-                    },
-                ],
-                _pad: 0,
                 pcss_blocker_samples: 4,
                 pcss_filter_samples: 4,
                 pcf_sample_count: 8,
+                _pad: 0,
             },
             ShadowQuality::Medium => Self {
-                cascades: [
-                    CascadeConfig {
-                        split_distance: 16.0,
-                        filter_radius: 1.5,
-                        _pad: [0.0; 2],
-                    },
-                    CascadeConfig {
-                        split_distance: 80.0,
-                        filter_radius: 2.0,
-                        _pad: [0.0; 2],
-                    },
-                    CascadeConfig {
-                        split_distance: 300.0,
-                        filter_radius: 2.5,
-                        _pad: [0.0; 2],
-                    },
-                    CascadeConfig {
-                        split_distance: 1400.0,
-                        filter_radius: 3.5,
-                        _pad: [0.0; 2],
-                    },
-                ],
-                _pad: 0,
                 pcss_blocker_samples: 8,
                 pcss_filter_samples: 8,
                 pcf_sample_count: 12,
+                _pad: 0,
             },
             ShadowQuality::High => Self {
-                cascades: [
-                    CascadeConfig {
-                        split_distance: 16.0,
-                        filter_radius: 2.0,
-                        _pad: [0.0; 2],
-                    },
-                    CascadeConfig {
-                        split_distance: 80.0,
-                        filter_radius: 2.5,
-                        _pad: [0.0; 2],
-                    },
-                    CascadeConfig {
-                        split_distance: 300.0,
-                        filter_radius: 3.0,
-                        _pad: [0.0; 2],
-                    },
-                    CascadeConfig {
-                        split_distance: 1400.0,
-                        filter_radius: 4.0,
-                        _pad: [0.0; 2],
-                    },
-                ],
-                _pad: 0,
                 pcss_blocker_samples: 8,
                 pcss_filter_samples: 16,
                 pcf_sample_count: 12,
+                _pad: 0,
             },
             ShadowQuality::Ultra => Self {
-                cascades: [
-                    CascadeConfig {
-                        split_distance: 16.0,
-                        filter_radius: 2.5,
-                        _pad: [0.0; 2],
-                    },
-                    CascadeConfig {
-                        split_distance: 80.0,
-                        filter_radius: 3.0,
-                        _pad: [0.0; 2],
-                    },
-                    CascadeConfig {
-                        split_distance: 300.0,
-                        filter_radius: 3.5,
-                        _pad: [0.0; 2],
-                    },
-                    CascadeConfig {
-                        split_distance: 1400.0,
-                        filter_radius: 4.5,
-                        _pad: [0.0; 2],
-                    },
-                ],
-                _pad: 0,
                 pcss_blocker_samples: 16,
                 pcss_filter_samples: 32,
                 pcf_sample_count: 16,
+                _pad: 0,
             },
         }
     }
 
     /// PSSM (Practical Split Scheme) cascade distribution.
-    ///
-    /// Computes cascade split distances using a blend of uniform and logarithmic
-    /// distribution. `lambda = 0.5` is a good balance for most scenes.
-    ///
-    /// # Arguments
-    /// - `near`: Camera near plane (meters)
-    /// - `far`: Camera far plane (meters)
-    /// - `lambda`: Blend factor (0.0 = uniform, 1.0 = logarithmic)
     pub fn pssm_splits(near: f32, far: f32, lambda: f32) -> [f32; 4] {
+        let near = near.max(1e-3);
+        let far = far.max(near + 1.0);
         let mut splits = [0.0; 4];
-        for i in 0..4 {
+        for (i, slot) in splits.iter_mut().enumerate() {
             let ratio = (i as f32 + 1.0) / 4.0;
             let c_uniform = near + (far - near) * ratio;
             let c_log = near * (far / near).powf(ratio);
-            splits[i] = lambda * c_log + (1.0 - lambda) * c_uniform;
+            *slot = lambda * c_log + (1.0 - lambda) * c_uniform;
         }
         splits
     }
@@ -257,17 +177,11 @@ pub struct ShadowMatricesFrameData<'a> {
     pub budget: crate::ShadowBudget,
     /// Live shadow-face count this frame.
     pub shadow_count: u32,
-    /// Per-resident (256 max) dirty generation counters -- `ShadowPass`
-    /// compares against its own last-rendered gen to decide which faces to
-    /// re-render.
+    /// Per-resident (256 max) dirty generation counters.
     pub per_caster_dirty_gen: [u64; crate::MAX_SHADOW_CASTERS],
-    /// Increments whenever any movable object moves -- the O(1) CPU gate
-    /// `ShadowPass` checks before doing any per-face work.
+    /// Increments whenever any movable object moves.
     pub movable_objects_generation: u64,
-    /// Which atlas faces are actually in use, read back from the GPU caster
-    /// allocation. `None` until the readback for the current allocation
-    /// lands (at startup, and briefly after a light edit); consumers then
-    /// treat every face as in use.
+    /// Which atlas faces are actually in use, read back from the GPU caster allocation.
     pub caster_layout: Option<CasterLayout>,
 }
 
@@ -283,9 +197,6 @@ pub struct CasterLayout {
 }
 
 impl CasterLayout {
-    /// Faces of its six a caster renders and the lighting shaders sample:
-    /// four cascades for a directional light, one for a spot light, six
-    /// cube faces for a point light. Unknown types keep all six.
     pub fn faces_used(&self, slot: usize) -> usize {
         match self.light_types.get(slot).copied() {
             Some(0) => 4,
@@ -294,13 +205,10 @@ impl CasterLayout {
         }
     }
 
-    /// Whether the caster's matrices follow the camera (directional
-    /// cascades are fitted to the view; point and spot matrices are not).
     pub fn follows_camera(&self, slot: usize) -> bool {
         self.light_types.get(slot).copied() == Some(0)
     }
 
-    /// Atlas face indices in use, in ascending order.
     pub fn active_faces(&self, face_count: usize) -> impl Iterator<Item = usize> + '_ {
         (0..(self.caster_count as usize).min(crate::MAX_SHADOW_CASTERS)).flat_map(move |slot| {
             (0..self.faces_used(slot))

@@ -203,7 +203,7 @@ const _: () = assert!(std::mem::size_of::<GpuLight>() == GPU_LIGHT_BYTES);
 // WGSL rounds the array stride up to the struct's alignment, which is 16 here
 // (vec4<f32> members). If the Rust size were not a multiple of 16 the two sides
 // would stride differently even at identical field counts.
-const _: () = assert!(std::mem::size_of::<GpuLight>() % 16 == 0);
+const _: () = assert!(std::mem::size_of::<GpuLight>().is_multiple_of(16));
 
 impl GpuLight {
     /// Encode author policy in the shadow-intent word (`_pad`).

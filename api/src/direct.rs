@@ -21,11 +21,42 @@ impl DirectInfiniteActive {
     }
 }
 
+/// How direct light is evaluated on the primary view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DirectQuality {
+    /// Resampled Importance Sampling (ReSTIR DI) over the frame's light tree
+    /// and occlusion stream, plus denoised infinite-light visibility.
+    #[default]
+    Resampled,
+    /// Closed-form analytic evaluation over z-binned local lights (LTC for
+    /// shaped lights, shadow atlas for shadows) plus denoised infinite-light
+    /// visibility on the primary view.
+    Analytic,
+}
+
+impl DirectQuality {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resampled => "resampled",
+            Self::Analytic => "analytic",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "analytic" => Self::Analytic,
+            _ => Self::Resampled,
+        }
+    }
+}
+
 /// How the direct pass estimates direct light at a pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectSettings {
     /// Whether the pass builds.
     pub enabled: bool,
+    /// Direct lighting method (`Resampled` ReSTIR DI or `Analytic` closed form).
+    pub quality: DirectQuality,
     /// Light samples drawn a traced pixel a frame, resampled into one (4, 8
     /// or 16).
     pub candidates: u32,
@@ -65,6 +96,17 @@ pub static DIRECT: Group = Group {
             "Direct Light",
             true,
             "Estimate direct light from local lights, emitters, and directional discs via ReSTIR DI and denoised visibility",
+        ),
+        pick(
+            "quality",
+            "Direct Lighting Method",
+            "Direct Light",
+            &[
+                choice("resampled", "Resampled (ReSTIR DI)"),
+                choice("analytic", "Analytic (Closed Form)"),
+            ],
+            "resampled",
+            "Resample lights through the light tree (ReSTIR DI) or evaluate z-binned lights analytically with LTC and shadow maps",
         ),
         pick(
             "candidates",
@@ -127,6 +169,7 @@ impl DirectSettings {
         let int = |key: &str| settings.number(key) as u32;
         Self {
             enabled: settings.bool("enabled"),
+            quality: DirectQuality::parse(settings.text("quality")),
             candidates: settings.text("candidates").parse().unwrap_or(8),
             reuse: settings.bool("reuse"),
             neighbours: int("neighbours").min(4),
@@ -159,6 +202,11 @@ impl DirectSettings {
                 picked.enabled
             } else {
                 self.enabled
+            },
+            quality: if has("quality") {
+                picked.quality
+            } else {
+                self.quality
             },
             candidates: if has("candidates") {
                 picked.candidates
@@ -202,6 +250,11 @@ mod tests {
     fn every_choice_maps() {
         let defaults = DirectSettings::default();
         assert!(defaults.enabled && defaults.reuse);
+        assert_eq!(defaults.quality, DirectQuality::Resampled);
+        let analytic = defaults.with_choices(|k| (k == "quality").then(|| "analytic".into()));
+        assert_eq!(analytic.quality, DirectQuality::Analytic);
+        let resampled = analytic.with_choices(|k| (k == "quality").then(|| "resampled".into()));
+        assert_eq!(resampled.quality, DirectQuality::Resampled);
         assert_eq!(
             (
                 defaults.candidates,

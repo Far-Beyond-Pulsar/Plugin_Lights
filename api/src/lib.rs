@@ -3,7 +3,7 @@
 //!
 //! - the light list ([`LIGHT_LIST`], [`GpuLight`]) and the directional
 //!   lights published with it ([`DIRECTIONAL_LIGHTS`]);
-//! - the screen-tile binning ([`binning`]: [`ClusterLightGrid`]);
+//! - the z-binned light list and tile bitmasks ([`binning`]: [`LightZBinGrid`], [`LIGHT_ZBINS`]);
 //! - the shadow views ([`shadows`]): their per-face matrices, atlas budget,
 //!   settings ([`ShadowSettings`], host group [`SHADOWS`]) and the
 //!   per-caster dirty flags what casts into them reads;
@@ -45,7 +45,7 @@ pub mod shadows;
 pub mod sun_occlusion;
 
 pub use binning::*;
-pub use direct::{DirectInfiniteActive, DirectSettings, DIRECT};
+pub use direct::{DirectInfiniteActive, DirectQuality, DirectSettings, DIRECT};
 pub use ies::{ies_sampler, ies_stand_in, IesProfiles};
 pub use light::*;
 pub use ltc::{ltc_table, ltc_table_layout_entry, LTC_SIZE, LTC_TABLE};
@@ -60,11 +60,17 @@ mod forward_shadows;
 pub use forward_shadows::*;
 
 /// The light list's row in WGSL (`//!use light_list`): `GpuLight`, the
-/// `LIGHT_*` kinds, `LIGHT_NO_SHADOW`, the binning's `LIGHT_TILE_SIZE` /
-/// `LIGHT_MAX_PER_TILE`, `DirectionalLight`, `light_shadow_requested`,
-/// `light_is_sun`, `light_tile_index`.
+/// `LIGHT_*` kinds, `LIGHT_NO_SHADOW`, `LIGHT_TILE_SIZE`, `DirectionalLight`,
+/// `light_shadow_requested`, `light_is_sun`, `light_tile_index`.
 pub const LIGHT_LIST_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use light_list", "shaders/light_list.wgsl");
+
+/// Z-binned light list + screen-tile bitmask readers (`//!use light_zbins`):
+/// `LightZBinHeader`, `light_zbin_header`, `light_zbin_of`, `light_zbin_range`,
+/// `light_zbin_tile_word`, `light_zbin_sorted_light`, `light_zbin_remapped_light`.
+/// The reader binds `light_zbin_data: array<u32>`.
+pub const LIGHT_ZBINS_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use light_zbins", "shaders/light_zbins.wgsl");
 
 /// A light's full incidence at a point (`//!use light_incidence`, with
 /// `light_list` and the frame's `frame_sky`): `light_incidence(light, p,

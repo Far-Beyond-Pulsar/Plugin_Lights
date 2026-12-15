@@ -1,40 +1,63 @@
-//! The lights' screen-tile binning: what the light binning publishes for
-//! whatever lights per pixel from a tile's list (deferred lighting, the
-//! forward function's drawers, transparency, a terrain's local shadows).
-//! A pixel's tile is `(x / TILE_SIZE, y / TILE_SIZE)`, row-major over
-//! `num_tiles_x`; the legacy fixed-stride view is capped at
-//! `MAX_LIGHTS_PER_TILE`. The exact view is
-//! `binned_tile_lights[tile_light_offsets[tile] + i]` for every
-//! `i < tile_light_counts[tile]`.
+//! Z-binned light list + screen-tile bitmasks (`LIGHT_ZBINS`): what the light
+//! culling pass publishes for every closed-form lighting consumer (analytic
+//! deferred lighting, captures, forward-lit meshes, transparent meshes, water)
+//! and diagnostics (`TILE_LIGHT_COUNTS` for the perf overlay and cost view).
+//!
+//! Layout of [`LIGHT_ZBIN_DATA`] (`array<u32>`):
+//! - words `0..16`: header (`num_tiles_x`, `num_tiles_y`, `tile_shift`,
+//!   `words_per_tile`, `dir_count`, `local_count`, `remapped_count`,
+//!   `z_bin_count`, `z_near_bits`, `z_inv_log_span_bits`, `sorted_offset`,
+//!   `masks_offset`, `remapped_offset`, reserved[3]).
+//! - words `16..48`: up to 32 live directional light row indices.
+//! - words `48..176`: 64 z-bins, each `(min_sorted_idx, max_sorted_idx)`.
+//! - `sorted_offset..`: `local_count` frustum-visible local light row indices
+//!   sorted by minimum z-bin.
+//! - `masks_offset..`: `num_tiles_x * num_tiles_y * words_per_tile` bitmask
+//!   words (bit `s` set iff sorted local light `s` overlaps the tile).
+//! - `remapped_offset..`: `remapped_count` live local light row indices for
+//!   portal-remapped pixels whose world position lies in another space.
 
-/// Pixels a tile spans along each axis.
+/// Base screen-tile side in pixels (shift 4 = 16 px).
 pub const TILE_SIZE: u32 = 16;
-/// Legacy fixed-stride list size. Deferred lighting uses the exact variable-length list.
-pub const MAX_LIGHTS_PER_TILE: u32 = 64;
-/// Graph key of the tiles' light indices (a storage buffer of `u32`).
-pub const TILE_LIGHT_LISTS: &str = "tile_light_lists";
-/// Graph key of the tiles' light counts (a storage buffer of `u32`).
-pub const TILE_LIGHT_COUNTS: &str = "tile_light_counts";
-/// Graph key of per-tile offsets into the unbounded (variable-length) light list.
-pub const TILE_LIGHT_OFFSETS: &str = "tile_light_offsets";
-/// Graph key of the compact list of all tile/light intersections.
-pub const BINNED_TILE_LIGHTS: &str = "binned_tile_lights";
-/// Graph key of the compact live-light index buffer (`count`, then row indices).
-pub const ACTIVE_LIGHT_INDICES: &str = "active_light_indices";
-/// Conservative light candidates for pixels with G-buffer remaps. Each tile
-/// has a count followed by up to `MAX_LIGHTS_PER_TILE` sparse light indices.
-/// A larger count selects the exact compact live list.
-pub const REMAPPED_TILE_LIGHTS: &str = "remapped_tile_lights";
-/// Graph key of the binning's frame data ([`ClusterLightGrid`]).
-pub const CLUSTER_LIGHT_GRID: &str = "cluster_light_grid";
+/// Number of logarithmic depth bins along camera view Z.
+pub const LIGHT_ZBINS_COUNT: u32 = 64;
+/// Header words at the start of [`LIGHT_ZBIN_DATA`].
+pub const LIGHT_ZBIN_HEADER_WORDS: u32 = 16;
+/// Word offset of the directional light index table inside [`LIGHT_ZBIN_DATA`].
+pub const LIGHT_ZBIN_DIR_OFFSET: u32 = 16;
+/// Maximum directional lights stored in the z-bin header table.
+pub const LIGHT_ZBIN_DIR_CAPACITY: u32 = 32;
+/// Word offset of the 64 `(min, max)` z-bin pairs inside [`LIGHT_ZBIN_DATA`].
+pub const LIGHT_ZBIN_BINS_OFFSET: u32 = LIGHT_ZBIN_DIR_OFFSET + LIGHT_ZBIN_DIR_CAPACITY;
+/// Total fixed prefix words before the dynamic sorted/mask/remapped sections.
+pub const LIGHT_ZBIN_PREFIX_WORDS: u32 = LIGHT_ZBIN_BINS_OFFSET + LIGHT_ZBINS_COUNT * 2;
 
-/// The binning's frame data (under [`CLUSTER_LIGHT_GRID`]).
+/// Graph key of the z-binned light grid frame data ([`LightZBinGrid`]).
+pub const LIGHT_ZBINS: &str = "light_zbins";
+/// Graph key of the packed z-bin + tile bitmask storage buffer (`array<u32>`).
+pub const LIGHT_ZBIN_DATA: &str = "light_zbin_data";
+/// Graph key of per-16px-tile light counts (`array<u32>`, for diagnostics / perf overlay).
+pub const TILE_LIGHT_COUNTS: &str = "tile_light_counts";
+
+/// Frame data published under [`LIGHT_ZBINS`].
 #[derive(Clone, Copy)]
-pub struct ClusterLightGrid<'a> {
-    pub tile_light_lists: &'a wgpu::Buffer,
+pub struct LightZBinGrid<'a> {
+    /// Packed `array<u32>` storage buffer matching `//!use light_zbins`.
+    pub data: &'a wgpu::Buffer,
+    /// Per-16px-tile light counts (`array<u32>`), for perf overlay & cost view.
     pub tile_light_counts: &'a wgpu::Buffer,
-    pub tile_light_offsets: &'a wgpu::Buffer,
-    pub binned_tile_lights: &'a wgpu::Buffer,
     pub num_tiles_x: u32,
     pub num_tiles_y: u32,
+    pub tile_shift: u32,
+}
+
+/// Stand-in empty [`LIGHT_ZBIN_DATA`] buffer bound when no light culling pass
+/// is present in the graph (zero directional, local, and remapped lights).
+pub fn zbin_stand_in(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("LightZBin Stand-In"),
+        size: u64::from(LIGHT_ZBIN_PREFIX_WORDS) * 4,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }

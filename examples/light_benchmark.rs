@@ -177,6 +177,7 @@ impl ApplicationHandler for App {
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
         let capture = SurfaceCapture::from_env();
         let size = window.inner_size();
+        let hardware_ray_queries = !std::env::args().any(|a| a == "--no-ray-queries");
         let mut graphics = pollster::block_on(helio::HelioGraphicsContext::new(
             window.clone(),
             size.width.max(1),
@@ -185,6 +186,7 @@ impl ApplicationHandler for App {
                 vr_support: false,
                 application_name: "Light Benchmark".into(),
                 surface_usage: capture.usage(),
+                hardware_ray_queries,
                 ..Default::default()
             },
         ))
@@ -198,6 +200,7 @@ impl ApplicationHandler for App {
             std::env::var(format!("HELIO_DIRECT_{}", key.to_ascii_uppercase())).ok()
         });
         let config = RendererConfig::new(size.width, size.height, format)
+            .with_hardware_ray_queries(hardware_ray_queries)
             .with_feature(helio_capture::reference_settings(
                 helio_pass_reference::ReferenceSettings::default(),
             ))

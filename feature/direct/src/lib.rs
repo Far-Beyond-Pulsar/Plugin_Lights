@@ -807,12 +807,7 @@ fn stream_names(stream: &Stream) -> [&'static str; 3] {
 pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result<(), String> {
     if !settings.enabled
         || !view_of(build.env).is_primary()
-        || !build
-            .env
-            .device
-            .features()
-            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-        || build.env.device.limits().max_tlas_instance_count == 0
+        || stream::traced_occlusion(build.env) == 0
     {
         return Ok(());
     }
@@ -824,6 +819,14 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
         return Ok(());
     }
     let config = DirectConfig::of(settings);
+    if settings.quality == helio_light_api::DirectQuality::Analytic {
+        infinite::build(build, &config)?;
+        build
+            .env
+            .shared(helio_light_api::DirectInfiniteActive::default)
+            .set(true);
+        return Ok(());
+    }
     let frame = build.env.frame;
     let signal = diffuse_signal(config.block);
     let traced = signal.traced_size([frame.internal_width.max(1), frame.internal_height.max(1)]);

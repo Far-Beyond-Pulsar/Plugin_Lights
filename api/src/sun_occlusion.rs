@@ -68,6 +68,43 @@ pub const fn sun_occlusion_request_bit(level: usize, page: [u32; 2]) -> usize {
         + page[0] as usize
 }
 
+/// Stand-in `(maps, pages, frame)` bindings for passes that opt into
+/// `//!use sun_occlusion` when no terrain occlusion pass publishes them.
+/// The zeroed frame (`info.x = 0`) makes `sun_occlusion()` return 1.0.
+pub fn sun_occlusion_stand_in(
+    device: &wgpu::Device,
+) -> (wgpu::TextureView, wgpu::Buffer, wgpu::Buffer) {
+    let maps = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("Sun occlusion stand-in maps"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SUN_OCCLUSION_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let pages = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Sun occlusion stand-in pages"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let frame = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Sun occlusion stand-in frame"),
+        size: SUN_OCCLUSION_FRAME_BYTES,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    (maps, pages, frame)
+}
+
 /// Header carried at the start of the `sun_requests` buffer
 /// (`SunOcclusionRequests` in `sun_occlusion_requests.wgsl`): the epoch, frame
 /// and per-level eye pages the bitmap was stamped for. Writers check their

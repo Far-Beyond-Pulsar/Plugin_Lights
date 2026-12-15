@@ -26,6 +26,7 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::lighting::sun_transmittance::SNIPPET,
     helio_light_api::SUN_OCCLUSION_SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
+    helio_light_api::LIGHT_ZBINS_SNIPPET,
     helio_light_api::SHADOW_ATLAS_SNIPPET,
     helio_light_api::SHADOW_LOOKUP_SNIPPET,
     helio_light_api::SHADOW_FILTER_SNIPPET,
@@ -70,9 +71,11 @@ fn production_shadow_shaders_validate() {
     for path in [
         "shadows/shaders/shadow_casters.wgsl",
         "shadows/shaders/shadow_matrices.wgsl",
+        "shadows/shaders/view_depth_bounds.wgsl",
+        "shadows/shaders/atlas_occlusion.wgsl",
         "cull/shaders/directional_lights.wgsl",
         "deferred/shaders/deferred_lighting.wgsl",
-        "cull/shaders/light_cull.wgsl",
+        "cull/shaders/light_zbin.wgsl",
     ] {
         let source = std::fs::read_to_string(root.join(path))
             .unwrap()
@@ -99,14 +102,17 @@ fn every_shadow_light_takes_its_penumbra_from_one_rule() {
             }
             seen += 1;
             assert!(
-                line.contains("sun_penumbra(light.light_type, light.inner_angle)"),
+                line.contains(
+                    "shadow_light_size(light.light_type, light.inner_angle, light.shape)"
+                ),
                 "{path}: {line}"
             );
         }
     }
     assert_eq!(seen, 2);
     let filter = include_str!("../../../api/src/shaders/shadow_filter.wgsl");
-    assert!(filter.contains("fn sun_penumbra(light_type: u32, inner_angle: f32)"));
+    assert!(filter
+        .contains("fn shadow_light_size(light_type: u32, inner_angle: f32, shape: vec4<f32>)"));
     // The disk path is the quality's own taps, not its own constants.
     assert!(filter.contains("shadow_config.pcss_blocker_samples"));
     assert!(filter.contains("shadow_config.pcss_filter_samples"));

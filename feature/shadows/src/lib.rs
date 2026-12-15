@@ -1,10 +1,14 @@
 //! GPU shadow allocation with a bounded asynchronous residency commit.
 use bytemuck::{Pod, Zeroable};
 use helio_core::{CommandRecorder, PassContext, PrepareContext, RenderPass, Result as HelioResult};
+pub mod atlas;
+pub mod atlas_tracer;
 pub mod feature;
+mod material_refresh;
 pub mod sun_page_requests;
 pub mod sun_rays;
-pub use feature::ShadowViewsFeature;
+pub use atlas::{ShadowAtlasPass, ShadowAtlasRetirePass};
+pub use feature::{shadow_atlas_needed, ShadowViewsFeature};
 // The lights' contract (matrices, budget, settings, flags) is the api's.
 use helio_light_api::*;
 
@@ -64,6 +68,15 @@ pub struct ShadowMatrixPass {
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    depth_bounds_buf: wgpu::Buffer,
+    depth_bounds_pipeline: helio_core::shader::DeferredCompute,
+    depth_bounds_layout: wgpu::BindGroupLayout,
+    no_hiz_view: wgpu::TextureView,
+    depth_bounds_group: Option<(
+        Option<wgpu::Texture>,
+        Option<wgpu::Texture>,
+        wgpu::BindGroup,
+    )>,
     shadow_matrix_buf: wgpu::Buffer,
     desired_matrices: wgpu::Buffer,
     camera_buf: wgpu::Buffer,
@@ -174,7 +187,7 @@ fn pipeline(
         immediate_size: 0,
     });
     helio_core::shader::create_compute_pipeline_deferred(
-        &device,
+        device,
         wgpu::ComputePipelineDescriptor {
             label: Some(entry),
             layout: Some(&pl),
@@ -206,11 +219,104 @@ impl ShadowMatrixPass {
             matrices.size(),
             U::STORAGE | U::COPY_DST | U::COPY_SRC,
         );
-        let layout = bgl(device, "Shadow matrices", &[ro, rw, ro, Uniform, rw, rw]);
+        let depth_bounds_buf = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("Shadow view depth bounds"),
+                contents: bytemuck::bytes_of(&helio_light_api::default_pssm_splits()),
+                usage: U::STORAGE | U::COPY_DST,
+            },
+        );
+        let depth_bounds_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Shadow view depth bounds BGL"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: ro,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: rw,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let depth_bounds_shader = helio_core::shader::module(
+            device,
+            "Shadow view depth bounds",
+            helio_core::include_wgsl!("../shaders/view_depth_bounds.wgsl"),
+        );
+        let depth_bounds_pipeline = pipeline(
+            device,
+            &depth_bounds_layout,
+            &depth_bounds_shader,
+            "reduce_view_depth",
+        );
+        let no_hiz_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Shadow matrix no HiZ"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let layout = bgl(
+            device,
+            "Shadow matrices",
+            &[ro, rw, ro, Uniform, rw, rw, ro],
+        );
         let bindings = bind(
             device,
             &layout,
-            &[lights, &desired, camera, &uniform_buf, dirty, hashes],
+            &[
+                lights,
+                &desired,
+                camera,
+                &uniform_buf,
+                dirty,
+                hashes,
+                &depth_bounds_buf,
+            ],
         );
         let shader = helio_core::shader::module_with(
             device,
@@ -271,6 +377,11 @@ impl ShadowMatrixPass {
             bind_group_layout: layout,
             uniform_buf,
             bind_group: bindings,
+            depth_bounds_buf,
+            depth_bounds_pipeline,
+            depth_bounds_layout,
+            no_hiz_view,
+            depth_bounds_group: None,
             shadow_matrix_buf: matrices.clone(),
             desired_matrices: desired,
             camera_buf: camera.clone(),
@@ -319,7 +430,10 @@ impl ShadowMatrixPass {
         self
     }
     pub fn with_budget(mut self, budget: ShadowBudget) -> Self {
-        let wanted = budget.max_resolution.min(self.shadow_atlas_size).clamp(128, 2048);
+        let wanted = budget
+            .max_resolution
+            .min(self.shadow_atlas_size)
+            .clamp(128, 2048);
         let admitted = budget.largest_face(wanted);
         if admitted < wanted {
             log::warn!(
@@ -463,8 +577,19 @@ impl ShadowMatrixPass {
     }
 }
 impl RenderPass for ShadowMatrixPass {
+    fn declare_frame_demands(
+        &mut self,
+        _ctx: &PrepareContext,
+        demands: &mut helio_core::FrameDemands,
+    ) {
+        demands.demand(helio_frame_api::depth::HIZ_NEAREST);
+    }
+
     fn scene_buffers(&self) -> &'static [&'static str] {
-        &[helio_light_api::LIGHT_LIST, helio_light_api::DIRECTIONAL_LIGHTS]
+        &[
+            helio_light_api::LIGHT_LIST,
+            helio_light_api::DIRECTIONAL_LIGHTS,
+        ]
     }
 
     fn name(&self) -> &'static str {
@@ -513,7 +638,9 @@ impl RenderPass for ShadowMatrixPass {
         self.rows = lights.map_or(0, |l| l.row_capacity());
         let sun = ctx
             .scene_buffers
-            .get(helio_core::BufferKey::of(helio_light_api::DIRECTIONAL_LIGHTS))
+            .get(helio_core::BufferKey::of(
+                helio_light_api::DIRECTIONAL_LIGHTS,
+            ))
             .map(|handle| &handle.buffer);
         let new_sun = sun.filter(|buffer| **buffer != self.bound_sun);
         if let Some(buffer) = new_sun {
@@ -551,6 +678,7 @@ impl RenderPass for ShadowMatrixPass {
                     &self.uniform_buf,
                     &self.shadow_dirty_buf,
                     &self.shadow_hashes_buf,
+                    &self.depth_bounds_buf,
                 ],
             );
             self.caster_bind_group = self.allocation_bindings(ctx.device);
@@ -716,6 +844,76 @@ impl RenderPass for ShadowMatrixPass {
             self.readback = Readback::Copied(self.nonce);
             self.rebuild = false;
         }
+        // Reduce previous frame's HiZ/HiZ_NEAREST coarse mip (<= 16x16) to live
+        // view-depth PSSM cascade splits before computing light matrices.
+        let hiz_far = ctx
+            .resource_pool
+            .get_texture(helio_frame_api::depth::HIZ)
+            .cloned();
+        let hiz_near = ctx
+            .resource_pool
+            .get_texture(helio_frame_api::depth::HIZ_NEAREST)
+            .cloned();
+        let needs_rebuild = match self.depth_bounds_group.as_ref() {
+            Some((f, n, _)) => *f != hiz_far || *n != hiz_near,
+            None => true,
+        };
+        if needs_rebuild {
+            let coarse_view = |tex: Option<&wgpu::Texture>| -> wgpu::TextureView {
+                let Some(t) = tex else {
+                    return self.no_hiz_view.clone();
+                };
+                let size = t.size();
+                let mips = t.mip_level_count().max(1);
+                let mut mip = 0u32;
+                while (size.width >> mip).max(size.height >> mip) > 16 && mip + 1 < mips {
+                    mip += 1;
+                }
+                t.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("ShadowMatrix HiZ coarse mip"),
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            };
+            let far_view = coarse_view(hiz_far.as_ref());
+            let near_view = coarse_view(hiz_near.as_ref());
+            let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ShadowMatrix depth bounds BG"),
+                layout: &self.depth_bounds_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&far_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&near_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.camera_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.depth_bounds_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.depth_bounds_group = Some((hiz_far, hiz_near, bg));
+        }
+        ctx.begin_gpu_scope(&mut cmds, "Shadow Matrix: view depth bounds");
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Shadow view depth bounds"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.depth_bounds_pipeline);
+            pass.set_bind_group(0, &self.depth_bounds_group.as_ref().unwrap().2, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        ctx.end_gpu_scope(&mut cmds, "Shadow Matrix: view depth bounds");
+
         ctx.begin_gpu_scope(&mut cmds, "Shadow Matrix: build matrices");
         {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {

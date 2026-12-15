@@ -171,12 +171,14 @@ impl ShadowSettings {
     /// The settings `settings` (of [`SHADOWS`]) hold.
     pub fn from_settings(settings: &Resolved) -> Self {
         debug_assert!(std::ptr::eq(settings.group(), &SHADOWS));
-        let mut shadows = Self::default();
-        shadows.quality = match settings.text("quality") {
-            "low" => ShadowQuality::Low,
-            "high" => ShadowQuality::High,
-            "ultra" => ShadowQuality::Ultra,
-            _ => ShadowQuality::Medium,
+        let mut shadows = Self {
+            quality: match settings.text("quality") {
+                "low" => ShadowQuality::Low,
+                "high" => ShadowQuality::High,
+                "ultra" => ShadowQuality::Ultra,
+                _ => ShadowQuality::Medium,
+            },
+            ..Self::default()
         };
         let f = |key| settings.number(key) as f32;
         let budget = &mut shadows.budget;
@@ -198,8 +200,10 @@ impl ShadowSettings {
             "rays" => SunMode::Rays,
             _ => SunMode::Maps,
         };
-        shadows.sun_ray_samples = (settings.number("sun_ray_samples") as u32).clamp(1, SunMode::MAX_SAMPLES);
-        shadows.sun_ray_cut_outs = (settings.number("sun_ray_cut_outs") as u32).min(SunMode::MAX_CUT_OUTS);
+        shadows.sun_ray_samples =
+            (settings.number("sun_ray_samples") as u32).clamp(1, SunMode::MAX_SAMPLES);
+        shadows.sun_ray_cut_outs =
+            (settings.number("sun_ray_cut_outs") as u32).min(SunMode::MAX_CUT_OUTS);
         shadows.leaf_transmission_lobe = settings.bool("leaf_transmission_lobe");
         shadows.sun_ray_range = (settings.number("sun_ray_range") as f32).max(0.0);
         shadows.sun_far_cover = settings.bool("sun_far_cover");
@@ -269,7 +273,9 @@ mod tests {
     fn sun_rays_test_every_cut_out_unless_asked_for_fewer() {
         let cut_outs = |value: Option<f64>| {
             let settings = SHADOWS.resolve(|key| {
-                (key == "sun_ray_cut_outs").then_some(value.map(helio_settings::Value::Number)).flatten()
+                (key == "sun_ray_cut_outs")
+                    .then_some(value.map(helio_settings::Value::Number))
+                    .flatten()
             });
             ShadowSettings::from_settings(&settings).sun_ray_cut_outs
         };

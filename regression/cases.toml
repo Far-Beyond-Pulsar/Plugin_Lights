@@ -327,3 +327,49 @@ type = "log"
 id = "deferred_light_ms"
 prefix = "[timings] DeferredLight "
 report_only = true
+
+
+[[case]]
+name = "lights_many_1k_analytic"
+guards = """
+The 1,000-light night city with `DirectQuality::Analytic`
+(`HELIO_DIRECT_QUALITY=analytic`): Z-binned light list + tile bitmasks in the
+closed form, without the 64-light cap or the 0.002 faint-light cut, compared
+against `lights_many_path_traced_1k`."""
+exe = "light_benchmark"
+package = "lights-examples"
+timeout_s = 900
+env = { HELIO_LIGHT_COUNT = "1000", HELIO_DIRECT_QUALITY = "analytic", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "path_traced"
+id = "lit_pt"
+frames = "f_*.png"
+reference = "lights_many_path_traced_1k"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "light_cull_ms"
+prefix = "[timings] LightCull "
+report_only = true
+
+[[case.metric]]
+type = "log"
+id = "deferred_light_ms"
+prefix = "[timings] DeferredLight "
+report_only = true

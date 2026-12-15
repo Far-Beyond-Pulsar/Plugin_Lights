@@ -14,7 +14,6 @@
 // ── Constants matching shadow_math.rs ─────────────────────────────────────────
 
 const FACES_PER_LIGHT: u32 = 6u;
-const CSM_SPLITS: vec4f = vec4f(16.0, 80.0, 300.0, 1400.0);
 const SCENE_DEPTH: f32 = 4000.0;
 /// The step a cascade's eye moves in along the light's direction: far coarser
 /// than its lattice across it, since it decides only the depth a texel stores
@@ -45,6 +44,8 @@ struct ShadowMatrixParams {
 // A word a caster slot, a bit a face whose matrix changed (`LightDirtyFlags`).
 @group(0) @binding(4) var<storage, read_write> shadow_dirty:   array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> shadow_hashes:  array<u32>;  // FNV hash of every face's matrix
+// Live view-depth PSSM cascade splits (`reduce_view_depth`): `depth_bounds[0]`.
+@group(0) @binding(6) var<storage, read>       depth_bounds:   array<vec4<f32>>;
 
 // ── Matrix math helpers ───────────────────────────────────────────────────────
 
@@ -154,6 +155,7 @@ fn compute_directional_cascades(light_idx: u32, direction: vec3f) {
     let base = lights[light_idx].shadow_index;
     let dir = normalize(direction);
     let up = select(vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(dot(dir, vec3f(0.0, 1.0, 0.0))) > 0.99);
+    let splits = depth_bounds[0];
 
     // Unproject 8 NDC corners to world space: near plane first (reversed
     // depth 1), then the far end (depth 0, infinitely far).
@@ -164,18 +166,7 @@ fn compute_directional_cascades(light_idx: u32, direction: vec3f) {
         vec4f(-1.0,  1.0, 0.0, 1.0), vec4f(1.0,  1.0, 0.0, 1.0),
     );
 
-    // Near corners are finite. Far corners are only needed out to the last
-    // split: walk each corner ray (the homogeneous far point minus the eye,
-    // exact for any w) to that distance. The camera projection has no far
-    // plane, so its far corners are points at infinity (w == 0) and dividing
-    // by w would give inf/NaN. A finite far plane inside the last split, from
-    // a caller's own projection, is still honoured.
     let eye = cameras[0].position_near.xyz;
-    // The view's TAA jitter translates its projection by `jitter_frame.xy` in
-    // NDC, and `view_proj_inv` undoes the jittered projection. The cascades fit
-    // the unjittered frustum: a different sub-pixel offset every frame would
-    // move the fitted sphere, and with it every cascade's matrix, so a camera
-    // that stands still would redraw its cascades every frame.
     let jitter = cameras[0].jitter_frame.xy;
     var world: array<vec3f, 8>;
     for (var i = 0u; i < 8u; i++) {
@@ -184,13 +175,12 @@ fn compute_directional_cascades(light_idx: u32, direction: vec3f) {
             world[i] = v.xyz / v.w;
         } else {
             let far_point = v.xyz / v.w;
-            let capped = eye + normalize(v.xyz - v.w * eye) * CSM_SPLITS.w;
-            let finite_far = v.w > 0.0 && length(far_point - eye) < CSM_SPLITS.w;
+            let capped = eye + normalize(v.xyz - v.w * eye) * splits.w;
+            let finite_far = v.w > 0.0 && length(far_point - eye) < splits.w;
             world[i] = select(capped, far_point, finite_far);
         }
     }
 
-    // Compute camera distances for near/far planes
     var near_dist = 0.0;
     var far_dist = 0.0;
     for (var i = 0u; i < 4u; i++) {
@@ -201,12 +191,12 @@ fn compute_directional_cascades(light_idx: u32, direction: vec3f) {
     far_dist  /= 4.0;
     let depth = max(far_dist - near_dist, 1.0);
 
-    let prev_d = array<f32, 4>(0.0, CSM_SPLITS.x, CSM_SPLITS.y, CSM_SPLITS.z);
+    let prev_d = array<f32, 4>(0.0, splits.x, splits.y, splits.z);
 
     // Compute 4 cascade matrices
     for (var cascade_idx = 0u; cascade_idx < 4u; cascade_idx++) {
         let t0 = clamp((prev_d[cascade_idx] - near_dist) / depth, 0.0, 1.0);
-        let t1 = clamp((CSM_SPLITS[cascade_idx] - near_dist) / depth, 0.0, 1.0);
+        let t1 = clamp((splits[cascade_idx] - near_dist) / depth, 0.0, 1.0);
 
         // 8 world-space corners of this frustum slice
         var cc: array<vec3f, 8>;
@@ -271,15 +261,20 @@ fn compute_directional_cascades(light_idx: u32, direction: vec3f) {
         shadow_matrices[base + cascade_idx].mat = proj * light_view;
     }
 
-    // Fill slots 4-5 with identity (point light faces 4-5 unused for directional)
-    for (var i = 4u; i < 6u; i++) {
-        shadow_matrices[base + i].mat = mat4x4f(
-            vec4f(1.0, 0.0, 0.0, 0.0),
-            vec4f(0.0, 1.0, 0.0, 0.0),
-            vec4f(0.0, 0.0, 1.0, 0.0),
-            vec4f(0.0, 0.0, 0.0, 1.0),
-        );
-    }
+    // Slot 4 stores the four live view-depth cascade split distances in `mat[0]`
+    // so every reader binding `shadow_matrices` reads them with zero extra bindings.
+    shadow_matrices[base + 4u].mat = mat4x4f(
+        splits,
+        vec4f(0.0, 1.0, 0.0, 0.0),
+        vec4f(0.0, 0.0, 1.0, 0.0),
+        vec4f(0.0, 0.0, 0.0, 1.0),
+    );
+    shadow_matrices[base + 5u].mat = mat4x4f(
+        vec4f(1.0, 0.0, 0.0, 0.0),
+        vec4f(0.0, 1.0, 0.0, 0.0),
+        vec4f(0.0, 0.0, 1.0, 0.0),
+        vec4f(0.0, 0.0, 0.0, 1.0),
+    );
 }
 
 // ── FNV-1a hash for matrix change detection ───────────────────────────────────

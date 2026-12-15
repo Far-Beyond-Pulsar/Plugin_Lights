@@ -1,7 +1,8 @@
 // `light_visibility` for a forward drawer that shadows what it lights
-// (`helio_light_api::ForwardShadows`, which owns bind group 3 below; needs
-// `//!use shadow_atlas`, `//!use shadow_lookup` and `//!use shadow_filter`).
-// The drawer has its view's `cameras` and `globals.csm_splits`.
+// (`helio_light_api::ForwardShadows`, bind group 3 below; needs
+// `//!use shadow_atlas`, `//!use shadow_lookup`, and `//!use shadow_filter`).
+// The drawer has its view's `cameras`. Terrain sun occlusion is applied once
+// in `light_forward.wgsl` (`//!use sun_occlusion`) for all forward drawers.
 @group(3) @binding(0) var<uniform> shadow_config: ShadowConfig;
 @group(3) @binding(1) var<storage, read> shadow_matrices: array<LightMatrix>;
 @group(3) @binding(2) var shadow_atlas: texture_depth_2d_array;
@@ -21,8 +22,8 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 fn light_visibility(light: GpuLight, world_pos: vec3<f32>, N: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
     if !light_casts_shadows(light) { return vec3<f32>(1.0); }
     let eye = cameras[0].position_near.xyz;
-    let seen = ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type, sun_penumbra(light.light_type, light.inner_angle));
-    let factor = shadow_map_factor(seen, world_pos, N, eye, globals.csm_splits, frag_xy);
+    let seen = ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type, shadow_light_size(light.light_type, light.inner_angle, light.shape));
+    let factor = shadow_map_factor(seen, world_pos, N, eye, frag_xy);
     if factor <= 0.0 { return vec3<f32>(0.0); }
-    return factor * shadow_map_tint(seen, world_pos, N, eye, globals.csm_splits);
+    return vec3<f32>(factor) * shadow_map_tint(seen, world_pos, N, eye);
 }

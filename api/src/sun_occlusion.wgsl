@@ -119,7 +119,10 @@ fn sun_occlusion_read_level(p: vec3<f32>, n: vec3<f32>, e: u32, level: u32) -> v
     let depth = dot(p, forward);
     let side = sun_occlusion_frame.atlas.x;
     let page_side = 1 << SUN_OCCLUSION_PAGE_SHIFT;
-    var lit = vec4<f32>(0.0);
+    var lit0 = 0.0;
+    var lit1 = 0.0;
+    var lit2 = 0.0;
+    var lit3 = 0.0;
     var near = bitcast<f32>(sun_occlusion_pages[sun_occlusion_frame.atlas.y + physical]);
     for (var k = 0; k < 4; k++) {
         let tap = vec2<i32>(k & 1, k >> 1);
@@ -135,9 +138,18 @@ fn sun_occlusion_read_level(p: vec3<f32>, n: vec3<f32>, e: u32, level: u32) -> v
         let stored = textureLoad(sun_occlusion_maps, corner + (t & vec2<i32>(page_side - 1)), 0).r;
         // The receiver's plane at the tap's centre.
         let receiver = depth - near + dot((vec2<f32>(tap) - f) * texel, slope);
-        lit[k] = select(0.0, 1.0, stored <= 0.0 || receiver <= stored + bias);
+        let sample = select(0.0, 1.0, stored <= 0.0 || receiver <= stored + bias);
+        if k == 0 {
+            lit0 = sample;
+        } else if k == 1 {
+            lit1 = sample;
+        } else if k == 2 {
+            lit2 = sample;
+        } else {
+            lit3 = sample;
+        }
     }
-    return vec2<f32>(mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y), 1.0);
+    return vec2<f32>(mix(mix(lit0, lit1, f.x), mix(lit2, lit3, f.x), f.y), 1.0);
 }
 
 // The sun's share at camera-relative `p` (receiver normal `n`, zero for

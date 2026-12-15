@@ -725,7 +725,11 @@ fn deferred_composite_combines_direct_and_respects_view_gating() {
     }) else {
         return;
     };
-    assert!(run.shade().is_some(), "primary view must build DirectPass");
+    assert!(
+        run.shade().is_some(),
+        "primary view must build DirectPass (pipeline_status={:?})",
+        run.renderer.pipeline_status()
+    );
     assert!(
         run.infinite().is_some(),
         "primary view must build DirectInfinitePass"

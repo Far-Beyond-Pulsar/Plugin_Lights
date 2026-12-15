@@ -10,6 +10,7 @@
 //!use frame_indirect_specular
 //!use frame_indirect_occlusion
 //!use light_list
+//!use light_zbins
 //!use light_incidence
 //!use light_shapes
 //!use light_ltc
@@ -43,7 +44,6 @@ struct Globals {
     light_count:       u32,
     ambient_intensity: f32,
     ambient_color:     vec4<f32>,
-    csm_splits:        vec4<f32>,
     debug_mode:        u32,
     num_tiles_x:       u32,
     // Number of entries in reflection_captures. Zero skips capture blending
@@ -249,56 +249,14 @@ const CAPTURE_SHAPE_BOX:    u32 = 1u;
 // Highest mip of the prefiltered reflection cubes (roughness 1 maps here).
 const ENV_MAX_LOD: f32 = 8.0;
 
-// Group 3 – tiled light culling results (written by LightCullPass each frame)
-const TILE_SIZE:          u32 = 16u;
-const MAX_LIGHTS_PER_TILE: u32 = 64u;
-@group(3) @binding(0) var<storage, read> remapped_tile_lights: array<u32>;
+// Group 3 – Z-binned light culling results (written by LightCullPass each frame)
+const TILE_SIZE: u32 = 16u;
+@group(3) @binding(0) var<storage, read> light_zbin_data: array<u32>;
 @group(3) @binding(1) var<storage, read> tile_light_counts: array<u32>;
 // The frame's indirect diffuse / pi a pixel (`indirect_diffuse`): rgb and
 // how much its publisher holds the point, half floats. One entry (none
 // held): nothing publishes it.
 @group(3) @binding(3) var<storage, read> gi_irradiance: array<vec2<u32>>;
-@group(3) @binding(4) var<storage, read> tile_light_offsets: array<u32>;
-@group(3) @binding(5) var<storage, read> binned_tile_lights: array<u32>;
-@group(3) @binding(6) var<storage, read> active_light_indices: array<u32>;
-
-const LIGHT_LIST_BINNED: u32 = 0u;
-const LIGHT_LIST_ACTIVE: u32 = 1u;
-const LIGHT_LIST_REMAPPED: u32 = 2u;
-
-struct TileLights {
-    offset: u32,
-    count: u32,
-    source: u32,
-}
-
-fn tile_lights_for(tile: u32, remapped: bool) -> TileLights {
-    if remapped {
-        let base = tile * (LIGHT_MAX_PER_TILE + 1u);
-        if base + LIGHT_MAX_PER_TILE < arrayLength(&remapped_tile_lights) {
-            let count = remapped_tile_lights[base];
-            if count <= LIGHT_MAX_PER_TILE {
-                return TileLights(base + 1u, count, LIGHT_LIST_REMAPPED);
-            }
-        }
-    } else {
-        let offset = tile_light_offsets[tile];
-        if offset != 0xffffffffu {
-            return TileLights(offset, tile_light_counts[tile], LIGHT_LIST_BINNED);
-        }
-    }
-    return TileLights(1u, active_light_indices[0], LIGHT_LIST_ACTIVE);
-}
-
-fn candidate_light(list: TileLights, index: u32) -> u32 {
-    let at = list.offset + index;
-    if list.source == LIGHT_LIST_BINNED { return binned_tile_lights[at]; }
-    if list.source == LIGHT_LIST_REMAPPED { return remapped_tile_lights[at]; }
-    return active_light_indices[at];
-}
-// cluster bindings removed - GPU-driven architecture
-
-// Cluster constants removed - GPU-driven architecture
 
 // ── Fullscreen-triangle vertex shader ────────────────────────────────────────
 
@@ -397,11 +355,11 @@ fn surface_plane_normal(pix: vec2<i32>, world_pos: vec3<f32>, eye: vec3<f32>, fa
 // The lights' filtering (`//!use shadow_filter`) from this view's eye and cascades.
 fn shadow_light(light_idx: u32) -> ShadowLight {
     let light = lights[light_idx];
-    return ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type, sun_penumbra(light.light_type, light.inner_angle));
+    return ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type, shadow_light_size(light.light_type, light.inner_angle, light.shape));
 }
 fn light_transmittance(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     if !ENABLE_SHADOWS { return vec3<f32>(1.0); }
-    return shadow_map_tint(shadow_light(light_idx), world_pos, N, cameras[0].position_near.xyz, globals.csm_splits);
+    return shadow_map_tint(shadow_light(light_idx), world_pos, N, cameras[0].position_near.xyz);
 }
 
 // MAX_SHADOW_LIGHTS bounds the atlas caster slot (shadow_index / 6), not the
@@ -409,7 +367,7 @@ fn light_transmittance(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>) -> ve
 // dropped shadows for every light spawned after the 42nd entity.
 fn raster_shadow_factor(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>, frag_coord: vec2<f32>) -> f32 {
     if !ENABLE_SHADOWS { return 1.0; }
-    return shadow_map_factor(shadow_light(light_idx), world_pos, N, cameras[0].position_near.xyz, globals.csm_splits, frag_coord);
+    return shadow_map_factor(shadow_light(light_idx), world_pos, N, cameras[0].position_near.xyz, frag_coord);
 }
 
 // ── Surface flags (read from gbuf_extra.a) ──────────────────────────────────
@@ -860,6 +818,100 @@ fn finish_deferred_lighting(
     return vec4<f32>(color, g.lit_surface.alpha);
 }
 
+struct DeferredDirectAccum {
+    Lo:       vec3<f32>,
+    Lo_sheen: vec3<f32>,
+    Lo_coat:  vec3<f32>,
+}
+
+fn count_affecting_light(
+    light_idx: u32,
+    world_pos: vec3<f32>,
+    remapped: bool,
+    content_space: u32,
+) -> vec2<f32> {
+    let light = lights[light_idx];
+    if light.color_intensity.w <= 0.0 { return vec2<f32>(0.0); }
+    if select(!helio_camera_sees_space(cameras[0], light_space(light)),
+              light_space(light) != content_space, remapped) { return vec2<f32>(0.0); }
+    if light.light_type != 0u {
+        let to_light = light.position_range.xyz - world_pos;
+        let dist = length(to_light);
+        let range = max(light.position_range.w, 1e-4);
+        if dist >= range { return vec2<f32>(0.0); }
+    }
+    let has_shadow = light.shadow_index != 0xffffffffu
+        && (!remapped || (content_space == 0u && light.light_type != 0u));
+    return vec2<f32>(1.0, select(0.0, 1.0, has_shadow));
+}
+
+fn shade_deferred_light(
+    light_idx: u32,
+    g: DeferredGeometry,
+    lit: BsdfPrepared,
+    pix: vec2<i32>,
+    clip_xy: vec2<f32>,
+    sun_seen: vec4<f32>,
+    acc: DeferredDirectAccum,
+) -> DeferredDirectAccum {
+    let light = lights[light_idx];
+    if light.color_intensity.w <= 0.0 { return acc; }
+    if select(!helio_camera_sees_space(cameras[0], light_space(light)),
+              light_space(light) != g.content_space, g.remapped) { return acc; }
+    if light.light_type != 0u {
+        let dist = length(light.position_range.xyz - g.world_pos);
+        if dist > light.position_range.w { return acc; }
+    }
+    let shaped = light.light_type != 0u && light_has_extent(light);
+    var to_light_dir: vec3<f32>;
+    if light.light_type == 0u {
+        to_light_dir = normalize(-light.direction_outer.xyz);
+    } else {
+        let to_light = light.position_range.xyz - g.world_pos;
+        let len = length(to_light);
+        if len <= 1e-6 { return acc; }
+        to_light_dir = to_light / len;
+    }
+    let back = dot(g.N, to_light_dir) < -1e-4;
+    if back && !g.two_sided && !shaped { return acc; }
+    let N_lit = select(g.N, -g.N, back && g.two_sided);
+    let N_receiver = select(g.N_plane, -g.N_plane, back && g.two_sided);
+    var sf = 1.0;
+    var transmit = vec3<f32>(1.0);
+    let sun_hit = sun_visibility_at(pix, light_idx, sun_seen);
+    let sun_is_traced = !g.remapped && light.light_type == 0u && globals.sun_traced != 0u && sun_hit.x > 0.5;
+    if sun_is_traced {
+        sf = sun_hit.y;
+        if !g.two_sided {
+            sf = min(sf, contact_visibility(light, g.world_pos, N_receiver));
+        }
+    } else if !g.remapped {
+        sf = shadow_factor(light_idx, g.world_pos, N_receiver, clip_xy, globals.frame);
+    } else if g.content_space == 0u && light.light_type != 0u {
+        sf = raster_shadow_factor(light_idx, g.world_pos, N_lit, clip_xy);
+    }
+    if sf > 0.0 && (!g.remapped || (g.content_space == 0u && light.light_type != 0u)) {
+        transmit = light_transmittance(light_idx, g.world_pos, N_lit);
+    }
+    if !sun_is_traced && !g.remapped && light.light_type == 0u && sun_hit.x > 0.5 {
+        sf *= sun_hit.y;
+    }
+    var out = acc;
+    if shaped {
+        out.Lo += transmit * light_ltc(light, g.world_pos, g.lit_surface, g.V) * sf;
+        return out;
+    }
+    let incidence = light_incidence(light, g.world_pos, g.eye);
+    out.Lo += transmit * bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * sf;
+    if g.has_sheen {
+        out.Lo_sheen += transmit * g.sss_color * sheen_lobe(g.N, g.V, incidence.L, g.lit_surface.subsurface_radius) * incidence.radiance * sf;
+    }
+    if g.has_coat {
+        out.Lo_coat += transmit * g.sss_color.x * coat_lobe(g.coat_n, g.V, incidence.L, g.lit_surface.subsurface_radius) * incidence.radiance * sf;
+    }
+    return out;
+}
+
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let pix = vec2<i32>(i32(in.clip_pos.x), i32(in.clip_pos.y));
@@ -882,7 +934,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         let tile_y = u32(pix.y) / TILE_SIZE;
         let tile_idx = tile_y * globals.num_tiles_x + tile_x;
         let count = tile_light_counts[tile_idx];
-        return vec4<f32>(complexity_color(f32(count) / f32(MAX_LIGHTS_PER_TILE)), 1.0);
+        return vec4<f32>(complexity_color(f32(count) / 64.0), 1.0);
     }
 
     let pre_dbg = try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined);
@@ -891,17 +943,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined);
     let world_pos = g.world_pos;
     let N = g.N;
-    let N_plane = g.N_plane;
-    let coat_n = g.coat_n;
-    let eye = g.eye;
-    let V = g.V;
     let remapped = g.remapped;
     let content_space = g.content_space;
-    let two_sided = g.two_sided;
     let has_subsurface = g.has_subsurface;
-    let has_sheen = g.has_sheen;
-    let has_coat = g.has_coat;
-    let sss_color = g.sss_color;
     let surface_flags = surface.flags;
 
     if globals.debug_mode == 10u {
@@ -929,31 +973,38 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let surf_dbg = try_surface_debug(g);
     if surf_dbg.hit { return surf_dbg.color; }
 
-    if globals.debug_mode == 50u || globals.debug_mode == 51u || globals.debug_mode == 52u {
-        let tile_x = u32(in.clip_pos.x) / TILE_SIZE;
-        let tile_y = u32(in.clip_pos.y) / TILE_SIZE;
-        let tile_idx = tile_y * globals.num_tiles_x + tile_x;
-        let tile_lights = tile_lights_for(tile_idx, remapped);
+    let h = light_zbin_header();
+    let view_z = -(cameras[0].view * vec4<f32>(world_pos, 1.0)).z;
 
-        var affecting_lights = 0.0;
-        var shadow_work = 0.0;
-        for (var i = 0u; i < tile_lights.count; i++) {
-            let light_idx = candidate_light(tile_lights, i);
-            let light = lights[light_idx];
-            if light.color_intensity.w <= 0.0 { continue; }
-            if select(!helio_camera_sees_space(cameras[0], light_space(light)),
-                      light_space(light) != content_space, remapped) { continue; }
-            if light.light_type != 0u {
-                let to_light = light.position_range.xyz - world_pos;
-                let dist = length(to_light);
-                let range = max(light.position_range.w, 1e-4);
-                if dist >= range { continue; }
+    if globals.debug_mode == 50u || globals.debug_mode == 51u || globals.debug_mode == 52u {
+        var totals = vec2<f32>(0.0);
+        for (var i = 0u; i < h.dir_count; i++) {
+            totals += count_affecting_light(light_zbin_dir_index(i), world_pos, remapped, content_space);
+        }
+        if remapped {
+            for (var i = 0u; i < h.remapped_count; i++) {
+                totals += count_affecting_light(light_zbin_remapped_light(h, i), world_pos, remapped, content_space);
             }
-            affecting_lights += 1.0;
-            if light.shadow_index != 0xffffffffu && (!remapped || (content_space == 0u && light.light_type != 0u)) {
-                shadow_work += 1.0;
+        } else if h.local_count > 0u && h.num_tiles_x > 0u && h.words_per_tile > 0u {
+            let range = light_zbin_range(light_zbin_of(h, view_z));
+            if range.x <= range.y && range.x < h.local_count {
+                let max_s = min(range.y, h.local_count - 1u);
+                let tile = light_zbin_tile(h, in.clip_pos.xy);
+                let w_first = range.x >> 5u;
+                let w_last = max_s >> 5u;
+                for (var w = w_first; w <= w_last; w++) {
+                    var mask = light_zbin_tile_word(h, tile, w, range.x, max_s);
+                    while mask != 0u {
+                        let bit = countTrailingZeros(mask);
+                        mask &= mask - 1u;
+                        let light_idx = light_zbin_sorted_light(h, w * 32u + bit);
+                        totals += count_affecting_light(light_idx, world_pos, remapped, content_space);
+                    }
+                }
             }
         }
+        let affecting_lights = totals.x;
+        let shadow_work = totals.y;
 
         if globals.debug_mode == 50u {
             return vec4<f32>(complexity_color(affecting_lights / 8.0), 1.0);
@@ -975,82 +1026,38 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     if globals.debug_mode == 26u {
         return vec4<f32>(vec3<f32>(clamp(sun_seen.x, 0.0, 1.0)), 1.0);
     }
-    var Lo = vec3<f32>(0.0);
-    var Lo_sheen = vec3<f32>(0.0);
-    var Lo_coat = vec3<f32>(0.0);
-    let lit = bsdf_prepare(g.lit_surface, V);
+    var acc = DeferredDirectAccum(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    let lit = bsdf_prepare(g.lit_surface, g.V);
     if ENABLE_LIGHTING {
-        let tile_x = u32(in.clip_pos.x) / TILE_SIZE;
-        let tile_y = u32(in.clip_pos.y) / TILE_SIZE;
-        let tile_idx = tile_y * globals.num_tiles_x + tile_x;
-        let tile_lights = tile_lights_for(tile_idx, remapped);
-        for (var i = 0u; i < tile_lights.count; i++) {
-            let light_idx = candidate_light(tile_lights, i);
-            let light = lights[light_idx];
-            if light.color_intensity.w <= 0.0 { continue; }
-            if select(!helio_camera_sees_space(cameras[0], light_space(light)),
-                      light_space(light) != content_space, remapped) { continue; }
-            if light.light_type != 0u {
-                let dist = length(light.position_range.xyz - world_pos);
-                if dist > light.position_range.w { continue; }
+        for (var i = 0u; i < h.dir_count; i++) {
+            acc = shade_deferred_light(light_zbin_dir_index(i), g, lit, pix, in.clip_pos.xy, sun_seen, acc);
+        }
+        if remapped {
+            for (var i = 0u; i < h.remapped_count; i++) {
+                acc = shade_deferred_light(light_zbin_remapped_light(h, i), g, lit, pix, in.clip_pos.xy, sun_seen, acc);
             }
-            let shaped = light.light_type != 0u && light_has_extent(light);
-            var to_light_dir: vec3<f32>;
-            if light.light_type == 0u {
-                to_light_dir = normalize(-light.direction_outer.xyz);
-            } else {
-                let to_light = light.position_range.xyz - world_pos;
-                to_light_dir = to_light / length(to_light);
-            }
-            let back = dot(N, to_light_dir) < -1e-4;
-            if back && !two_sided && !shaped { continue; }
-            let N_lit = select(N, -N, back && two_sided);
-            let N_receiver = select(N_plane, -N_plane, back && two_sided);
-            var sf = 1.0;
-            var transmit = vec3<f32>(1.0);
-            var sun_is_traced = false;
-            if !remapped && light.light_type == 0u && globals.sun_traced != 0u
-                && dot(sun_seen.yzw, sun_seen.yzw) > 0.5 {
-                sun_is_traced = dot(normalize(sun_seen.yzw), -normalize(light.direction_outer.xyz)) > 0.99999;
-            }
-            if sun_is_traced {
-                sf = clamp(sun_seen.x, 0.0, 1.0);
-                if !two_sided {
-                    sf = min(sf, contact_visibility(light, world_pos, N_receiver));
+        } else if h.local_count > 0u && h.num_tiles_x > 0u && h.words_per_tile > 0u {
+            let range = light_zbin_range(light_zbin_of(h, view_z));
+            if range.x <= range.y && range.x < h.local_count {
+                let max_s = min(range.y, h.local_count - 1u);
+                let tile = light_zbin_tile(h, in.clip_pos.xy);
+                let w_first = range.x >> 5u;
+                let w_last = max_s >> 5u;
+                for (var w = w_first; w <= w_last; w++) {
+                    var mask = light_zbin_tile_word(h, tile, w, range.x, max_s);
+                    while mask != 0u {
+                        let bit = countTrailingZeros(mask);
+                        mask &= mask - 1u;
+                        let light_idx = light_zbin_sorted_light(h, w * 32u + bit);
+                        acc = shade_deferred_light(light_idx, g, lit, pix, in.clip_pos.xy, sun_seen, acc);
+                    }
                 }
-            } else if !remapped {
-                sf = shadow_factor(light_idx, world_pos, N_receiver, in.clip_pos.xy, globals.frame);
-            } else if content_space == 0u && light.light_type != 0u {
-                sf = raster_shadow_factor(light_idx, world_pos, N_lit, in.clip_pos.xy);
-            }
-            if sf > 0.0 && (!remapped || (content_space == 0u && light.light_type != 0u)) {
-                transmit = light_transmittance(light_idx, world_pos, N_lit);
-            }
-            if !sun_is_traced && !remapped && light.light_type == 0u && i < MAX_LIGHTS_PER_TILE && dot(sun_seen.yzw, sun_seen.yzw) > 0.5 {
-                let light_direction = -normalize(light.direction_outer.xyz);
-                if dot(normalize(sun_seen.yzw), light_direction) > 0.99999 {
-                    sf *= clamp(sun_seen.x, 0.0, 1.0);
-                }
-            }
-            let visible = select(sf, mix(sf, 1.0, 0.3), has_subsurface && !back);
-            if shaped {
-                Lo += transmit * light_ltc(light, world_pos, g.lit_surface, V) * visible;
-                continue;
-            }
-            let incidence = light_incidence(light, world_pos, eye);
-            if !back && all(incidence.radiance < vec3<f32>(0.002)) { continue; }
-            Lo += transmit * bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * visible;
-            if has_sheen {
-                Lo_sheen += transmit * sss_color * sheen_lobe(N, V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
-            }
-            if has_coat {
-                Lo_coat += transmit * sss_color.x * coat_lobe(coat_n, V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
             }
         }
     }
 
     let diffuse_ref = bsdf_diffuse_reflectance(g.lit_surface, g.NdV);
-    return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, Lo, Lo_sheen, Lo_coat);
+    return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, acc.Lo, acc.Lo_sheen, acc.Lo_coat);
 }
 
 // Piece 5 composite entry point: combines the denoised ReSTIR DI diffuse and
@@ -1140,15 +1147,13 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
                         sf = clamp(dvis.x, 0.0, 1.0);
                     }
                 }
-                let visible = select(sf, mix(sf, 1.0, 0.3), g.has_subsurface && !back);
                 let incidence = light_directional_incidence(light, g.world_pos, g.eye);
-                if !back && all(incidence.radiance < vec3<f32>(0.002)) { continue; }
-                Lo += bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * visible;
+                Lo += bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * sf;
                 if g.has_sheen {
-                    Lo_sheen += g.sss_color * sheen_lobe(g.N, g.V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
+                    Lo_sheen += g.sss_color * sheen_lobe(g.N, g.V, incidence.L, surface.subsurface_radius) * incidence.radiance * sf;
                 }
                 if g.has_coat {
-                    Lo_coat += g.sss_color.x * coat_lobe(g.coat_n, g.V, incidence.L, surface.subsurface_radius) * incidence.radiance * visible;
+                    Lo_coat += g.sss_color.x * coat_lobe(g.coat_n, g.V, incidence.L, surface.subsurface_radius) * incidence.radiance * sf;
                 }
             }
         }

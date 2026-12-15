@@ -126,11 +126,8 @@ fn light_flags_with_space(flags: u32, space: u32) -> u32 {
         | ((space & LIGHT_SPACE_MASK) << LIGHT_SPACE_SHIFT);
 }
 
-// The binning: a pixel's tile is (x, y) / LIGHT_TILE_SIZE, row-major; its
-// lights are `tile_light_lists[tile * LIGHT_MAX_PER_TILE + i]`, `i` below
-// `tile_light_counts[tile]`.
+// Base tile size in pixels (shift 4 = 16 px; z-binning may widen on huge budgets).
 const LIGHT_TILE_SIZE: u32 = 16u;
-const LIGHT_MAX_PER_TILE: u32 = 64u;
 
 // The directional lights published with the list (`helio_light_api::
 // DIRECTIONAL_LIGHTS`), in list order; the first is the primary sun.

@@ -647,7 +647,8 @@ fn enabled(env: &BuildEnv<'_>) -> Option<ShadowSettings> {
     // The deferred lighting is what takes the term as the sun's shadow, and a
     // capture's view (a reflection, a mirror) shares neither its sun nor its
     // pixels.
-    (settings.sun_mode.traces(env.device)
+    (settings.sun_mode == SunMode::Rays
+        && helio_feature_api::ray_queries_supported(env)
         && lighting_model(env) == Some(model::DEFERRED)
         && helio_frame_api::view::view_of(env).is_primary())
     .then_some(settings)
