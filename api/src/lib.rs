@@ -46,7 +46,10 @@ pub mod sun_occlusion;
 
 pub use binning::*;
 pub use direct::{DirectInfiniteActive, DirectQuality, DirectSettings, DIRECT};
-pub use ies::{ies_sampler, ies_stand_in, IesProfiles};
+pub use ies::{
+    ies_sampler, ies_stand_in, parse_ies, IesParseError, IesProfileData, IesProfiles,
+    DEFAULT_IES_TEXTURE_SIZE,
+};
 pub use light::*;
 pub use ltc::{ltc_table, ltc_table_layout_entry, LTC_SIZE, LTC_TABLE};
 pub use settings::SHADOWS;

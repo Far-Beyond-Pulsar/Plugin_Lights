@@ -17,6 +17,7 @@ pub use emitter_disk::EmitterDiskTexture;
 pub(super) use general::GeneralLightProps;
 pub(super) use intensity::IntensityLightProps;
 pub(super) use light_function::LightFunctionProps;
+pub use light_function::{IesProfilePath, LightFunctionMaterialPath};
 pub(super) use performance::PerformanceLightProps;
 pub(super) use shadows::ShadowLightProps;
 pub(super) use volumetrics::VolumetricLightProps;

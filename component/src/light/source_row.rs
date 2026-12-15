@@ -156,6 +156,8 @@ impl LightSourceRow {
             glam::Quat::from_euler(glam::EulerRot::XYZ, rotation[0], rotation[1], rotation[2]);
         row.direction_outer[..3].copy_from_slice(&(turn * glam::Vec3::NEG_Y).to_array());
         row.tangent[..3].copy_from_slice(&(turn * glam::Vec3::X).to_array());
+        row.ies_angle_scale = light.light_function.ies_angle_scale.max(0.05);
+        row.ies_angle_offset = light.light_function.ies_angle_offset;
         if light.emitter_disk.disk_enabled {
             row.flare_enabled = 1;
             row.flare_type = match light.emitter_disk.texture {

@@ -182,7 +182,7 @@ struct Pipelines {
 }
 
 impl Pipelines {
-    fn new(device: &wgpu::Device) -> Self {
+    fn layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         let texture = |binding, sample_type, view_dimension| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -193,40 +193,44 @@ impl Pipelines {
             },
             count: None,
         };
+        vec![
+            uniform(0, std::mem::size_of::<Params>() as u64),
+            storage(1, true),
+            storage(2, true),
+            storage(3, true),
+            storage(4, false),
+            storage(5, false),
+            storage(6, true),
+            storage(7, true),
+            storage(8, true),
+            storage(9, true),
+            storage(10, false),
+            uniform(11, SKY_FRAME_BYTES),
+            texture(
+                12,
+                wgpu::TextureSampleType::Float { filterable: true },
+                wgpu::TextureViewDimension::D2Array,
+            ),
+            wgpu::BindGroupLayoutEntry {
+                binding: 13,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            texture(
+                14,
+                wgpu::TextureSampleType::Float { filterable: false },
+                wgpu::TextureViewDimension::D2,
+            ),
+            uniform(15, sun_transmittance::FRAME_BYTES),
+            storage(16, false),
+        ]
+    }
+
+    fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Light rays"),
-            entries: &[
-                uniform(0, std::mem::size_of::<Params>() as u64),
-                storage(1, true),
-                storage(2, true),
-                storage(3, true),
-                storage(4, false),
-                storage(5, false),
-                storage(6, true),
-                storage(7, true),
-                storage(8, true),
-                storage(9, true),
-                storage(10, false),
-                uniform(11, SKY_FRAME_BYTES),
-                texture(
-                    12,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                    wgpu::TextureViewDimension::D2Array,
-                ),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 13,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                texture(
-                    14,
-                    wgpu::TextureSampleType::Float { filterable: false },
-                    wgpu::TextureViewDimension::D2,
-                ),
-                uniform(15, sun_transmittance::FRAME_BYTES),
-                storage(16, false),
-            ],
+            entries: &Self::layout_entries(),
         });
         let module = helio_core::shader::module_with(
             device,
@@ -523,6 +527,7 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+        let entries = Pipelines::layout_entries();
         for entry in [
             "light_rays_nearest",
             "light_rays_surface",
@@ -532,6 +537,8 @@ mod tests {
                 module.entry_points.iter().any(|e| e.name == entry),
                 "{entry}"
             );
+            helio_core::shader::reflection::verify_entry_layout(&text, entry, &[(0, &entries)])
+                .unwrap_or_else(|e| panic!("{e}"));
         }
         assert_eq!(std::mem::size_of::<Params>(), 32);
     }

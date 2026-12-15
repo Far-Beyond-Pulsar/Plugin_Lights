@@ -288,6 +288,9 @@ struct State {
     /// The frame's origin when the view last rendered, its eye then.
     origin: DVec3,
     eye: glam::Vec3,
+    /// Widest roughness traced by an indirect-specular layer (e.g. GI
+    /// reflections), or `0.0` when none is active.
+    traced_specular_roughness: f32,
     stats: helio_core::FrameStats,
     stat: [helio_core::StatSlot; 2],
 }
@@ -366,6 +369,9 @@ impl State {
                 samplers: 0,
             },
         )?;
+        let traced_specular_roughness =
+            helio_frame_api::lighting::traced_specular::roughness(env);
+        let surface_met = light_samples::surface_met_samplers(env);
         let device = env.device;
         let stats = &env.stats;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -389,12 +395,19 @@ impl State {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
+        let shade_constants = [
+            ("DIRECT_SURFACE_MET", f64::from(surface_met)),
+            (
+                "DIRECT_TRACED_SPECULAR_BLEND_FROM",
+                f64::from(helio_frame_api::lighting::traced_specular::BLEND_FROM),
+            ),
+        ];
         let pipelines = std::array::from_fn(|i| {
             let entry = ENTRIES[i];
-            let pipeline_layout = if entry == "direct_shade" {
-                &shade_pipeline_layout
+            let (pipeline_layout, constants) = if entry == "direct_shade" {
+                (&shade_pipeline_layout, &shade_constants[..])
             } else {
-                &eval_pipeline_layout
+                (&eval_pipeline_layout, &[][..])
             };
             helio_core::shader::create_compute_pipeline_deferred(
                 device,
@@ -403,7 +416,10 @@ impl State {
                     layout: Some(pipeline_layout),
                     module: &module,
                     entry_point: Some(entry),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
                     cache: None,
                 },
             )
@@ -443,6 +459,7 @@ impl State {
             cache: helio_core::gpu_cache::GpuCache::new(),
             origin: DVec3::ZERO,
             eye: glam::Vec3::ZERO,
+            traced_specular_roughness,
             stats: env.stats.clone(),
         })
     }
@@ -513,7 +530,7 @@ impl State {
                 forward[2],
                 2.0 / (p[5].abs().max(1e-12) * size[1] as f32),
             ],
-            eye: [eye.x, eye.y, eye.z, 0.0],
+            eye: [eye.x, eye.y, eye.z, self.traced_specular_roughness],
             previous_eye: [
                 previous_eye.x,
                 previous_eye.y,

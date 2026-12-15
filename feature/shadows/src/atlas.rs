@@ -171,6 +171,9 @@ pub struct ShadowAtlasPass {
     recently_dirty: Vec<u8>,
     pending_bits: Vec<u32>,
     pending_frame: u64,
+    last_camera_view_proj: [f32; 16],
+    camera_moved: bool,
+    camera_moved_prev: bool,
 
     // Published per-frame plan (borrowed by `publish`)
     selected: Vec<ShadowFaceService>,
@@ -609,6 +612,9 @@ impl ShadowAtlasPass {
             recently_dirty: vec![0; MAX_SHADOW_FACES],
             pending_bits: vec![0; MAX_SHADOW_FACES],
             pending_frame: 0,
+            last_camera_view_proj: [0.0; 16],
+            camera_moved: true,
+            camera_moved_prev: true,
             selected: Vec::new(),
             static_work: false,
             static_jobs: 0,
@@ -794,9 +800,19 @@ impl RenderPass for ShadowAtlasPass {
         frame.write(shadow_atlas_target(), extended, self.name());
     }
 
-    fn prepare(&mut self, _ctx: &PrepareContext) -> HelioResult<()> {
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         helio_core::cpu_scope!("ShadowAtlas: prepare");
         self.apply_previous_retirements();
+        let view_proj = ctx.camera_data.view_proj;
+        let moved = view_proj
+            .iter()
+            .zip(self.last_camera_view_proj)
+            .any(|(a, b)| (*a - b).abs() > 1e-6);
+        self.camera_moved_prev = self.camera_moved;
+        self.camera_moved = moved;
+        if moved {
+            self.last_camera_view_proj = view_proj;
+        }
         if let Some(readback) = self.dirty_readback.as_mut() {
             if !readback.mapping {
                 readback.buffer.map_read(Arc::clone(&readback.ready));
@@ -926,6 +942,17 @@ impl RenderPass for ShadowAtlasPass {
                     && self.face_last_update[face] != 0
                     && r.flags & 16 == 0
                     && spread_slices(tris, limit) > 1;
+                // Directional cascades follow the camera (and the 1-frame-lagged
+                // HiZ view-depth bounds) on the GPU in `ShadowMatrixPass` ->
+                // `ShadowDirty` BEFORE `dirty_readback` returns on the CPU. Keep
+                // them eligible for GPU-predicated `InPlace` service on frames
+                // where the camera moved (or just stopped) so cascades update on
+                // the same frame instead of popping 1-2 frames later.
+                let directional_cascade_live =
+                    r.light_type == 0 && f < 4 && (self.camera_moved || self.camera_moved_prev);
+                if directional_cascade_live {
+                    self.recently_dirty[face] = self.recently_dirty[face].max(1);
+                }
                 if !static_dirty && self.recently_dirty[face] == 0 {
                     continue;
                 }
@@ -1054,7 +1081,10 @@ impl RenderPass for ShadowAtlasPass {
         let static_work = !self.supports_multi_draw_count
             || self.selected.iter().any(|svc| {
                 svc.mode == ShadowFaceMode::InPlace
-                    && (svc.static_dirty || self.pending_bits[svc.face] & STATIC_DIRTY_BIT != 0)
+                    && (svc.static_dirty
+                        || self.pending_bits[svc.face] & STATIC_DIRTY_BIT != 0
+                        || ((self.camera_moved || self.camera_moved_prev)
+                            && residency.residents[svc.face / 6].light_type == 0))
             });
         self.static_work = static_work;
         self.static_jobs = static_jobs;

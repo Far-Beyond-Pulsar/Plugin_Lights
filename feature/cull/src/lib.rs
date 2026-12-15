@@ -203,29 +203,11 @@ impl LightCullPass {
 
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("LightZBin BGL"),
-            entries: &[
-                storage_entry(0, true),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                storage_entry(2, true),
-                storage_entry(3, false),
-                storage_entry(4, false),
-                storage_entry(5, false),
-                storage_entry(6, false),
-                storage_entry(7, false),
-            ],
+            entries: &Self::bgl_entries(),
         });
         let prefix_bgl_1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("LightZBin Prefix BGL1"),
-            entries: &[storage_entry(0, false)],
+            entries: &Self::prefix_bgl_1_entries(),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("LightZBin PL"),
@@ -313,6 +295,32 @@ impl LightCullPass {
             counts_tiles_x,
             counts_tiles_y,
         }
+    }
+
+    fn bgl_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
+        [
+            storage_entry(0, true),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            storage_entry(2, true),
+            storage_entry(3, false),
+            storage_entry(4, false),
+            storage_entry(5, false),
+            storage_entry(6, false),
+            storage_entry(7, false),
+        ]
+    }
+
+    fn prefix_bgl_1_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+        [storage_entry(0, false)]
     }
 
     fn alloc_zbin_data(device: &wgpu::Device, layout: BufferLayout) -> wgpu::Buffer {
@@ -622,5 +630,30 @@ impl RenderPass for LightCullPass {
         }
         ctx.end_gpu_scope(&mut cmds, "LightZBin");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reflect_tests {
+    use super::*;
+
+    #[test]
+    fn zbin_entry_points_match_hand_written_layouts() {
+        let source = helio_core::shader::resolve_with(
+            include_str!("../shaders/light_zbin.wgsl"),
+            &[LIGHT_LIST_SNIPPET],
+        );
+        let bgl0 = LightCullPass::bgl_entries();
+        let bgl1 = LightCullPass::prefix_bgl_1_entries();
+        for entry in ["zbin_prep", "zbin_seed_counts", "zbin_scatter"] {
+            helio_core::shader::reflection::verify_entry_layout(&source, entry, &[(0, &bgl0)])
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "zbin_prefix",
+            &[(0, &bgl0), (1, &bgl1)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 }

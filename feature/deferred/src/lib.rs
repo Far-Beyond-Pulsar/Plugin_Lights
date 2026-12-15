@@ -258,106 +258,7 @@ impl DeferredLightPass {
 
         let bgl_0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("DeferredLight BGL0"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // Per-atlas shadow-caster counts (see `shadow_caster_counts`).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(16),
-                    },
-                    count: None,
-                },
-                // The resolved atmosphere (see `atmosphere` in the shader).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(SKY_FRAME_BYTES),
-                    },
-                    count: None,
-                },
-                // The sky over each surface (`sky_table`).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 10,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(SKY_TABLE_BYTES),
-                    },
-                    count: None,
-                },
-                // Per remap chain: host world -> the world its pixels show
-                // (`view_remaps` in the shader).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 11,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(VIEW_REMAPS_BYTES),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 12,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(VIEW_REMAP_SPACES_BYTES),
-                    },
-                    count: None,
-                },
-                // Active directional light IDs parallel to `directional_visibility` layers.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 13,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
-                        ),
-                    },
-                    count: None,
-                },
-            ],
+            entries: &group_0_layout(),
         });
         // Bound until view remaps are published; never read then, because only
         // remapped pixels index it.
@@ -435,11 +336,7 @@ impl DeferredLightPass {
         // debug view 38), and per-pixel indirect diffuse.
         let bgl_3 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("DeferredLight BGL3"),
-            entries: &[
-                storage_entry(0), // light_zbin_data
-                storage_entry(1), // tile_light_counts
-                storage_entry(3), // indirect diffuse a pixel
-            ],
+            entries: &group_3_layout(),
         });
 
         // Reflection composition is a second draw in the same render pass. Its
@@ -2297,4 +2194,140 @@ mod layout_tests {
         let copies = helio_core::shader::value_array_copies(&source).unwrap();
         assert!(copies.is_empty(), "{copies:#?}");
     }
+
+    #[test]
+    fn deferred_entry_points_match_hand_written_layouts() {
+        let source = helio_core::shader::resolve_with(
+            include_str!("../shaders/deferred_lighting.wgsl"),
+            SHADER_SNIPPETS,
+        );
+        let g0 = group_0_layout();
+        let g1 = base_group_1_layout();
+        let g2 = base_group_2_layout();
+        let g2_comp = composite_group_2_layout();
+        let g3 = group_3_layout();
+        let rg1 = reflection_group_1_layout();
+        let rg2 = reflection_group_2_layout();
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "fs_main",
+            &[(0, &g0), (1, &g1), (2, &g2), (3, &g3)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "fs_composite",
+            &[(0, &g0), (1, &g1), (2, &g2_comp), (3, &g3)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "fs_reflection",
+            &[(0, &g0), (1, &rg1), (2, &rg2), (3, &g3)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+fn group_0_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
+    vec![
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 7,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 8,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(16),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 9,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(SKY_FRAME_BYTES),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 10,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(SKY_TABLE_BYTES),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 11,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(VIEW_REMAPS_BYTES),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 12,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(VIEW_REMAP_SPACES_BYTES),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 13,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(DIRECTIONAL_VISIBILITY_LIGHTS_BYTES),
+            },
+            count: None,
+        },
+    ]
+}
+
+fn group_3_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
+    vec![
+        storage_entry(0), // light_zbin_data
+        storage_entry(1), // tile_light_counts
+        storage_entry(3), // indirect diffuse a pixel
+    ]
 }

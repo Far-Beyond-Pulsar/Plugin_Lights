@@ -38,7 +38,7 @@ struct SharedPipeline {
 }
 
 impl SharedPipeline {
-    fn new(device: &wgpu::Device) -> Self {
+    fn layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         let ro_buf = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -69,29 +69,33 @@ impl SharedPipeline {
             },
             count: None,
         };
+        vec![
+            ro_buf(0),
+            ro_buf(1),
+            rw_buf(2),
+            ro_buf(3),
+            ro_buf(4),
+            tex(5, wgpu::TextureSampleType::Depth),
+            tex(6, wgpu::TextureSampleType::Depth),
+            tex(7, wgpu::TextureSampleType::Float { filterable: true }),
+            ro_buf(8),
+            wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ]
+    }
+
+    fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("AtlasOcclusion BGL"),
-            entries: &[
-                ro_buf(0),
-                ro_buf(1),
-                rw_buf(2),
-                ro_buf(3),
-                ro_buf(4),
-                tex(5, wgpu::TextureSampleType::Depth),
-                tex(6, wgpu::TextureSampleType::Depth),
-                tex(7, wgpu::TextureSampleType::Float { filterable: true }),
-                ro_buf(8),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &Self::layout_entries(),
         });
         let shader = helio_core::shader::module_with(
             device,
@@ -430,5 +434,12 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{e:?}"));
+        let entries = SharedPipeline::layout_entries();
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "atlas_occlusion",
+            &[(0, &entries)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 }

@@ -304,6 +304,7 @@ pub fn sampler() -> LightSampler {
         },
         resolve: None,
         pdf: Some(Arc::new(tracer::build_pdf)),
+        met_by_surface_rays: false,
         content: Arc::new(|scene| scene.holds_rows(LIGHT_LIST)),
     }
 }

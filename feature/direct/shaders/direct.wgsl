@@ -87,6 +87,11 @@ struct DirectReservoir {
 
 const DIRECT_SURFACE: u32 = 0x10000u;
 
+// Bitmask of samplers whose lights normal surface rays meet (emissive meshes),
+// and the blend band start matching `helio_frame_api::lighting::traced_specular`.
+override DIRECT_SURFACE_MET: u32 = 0u;
+override DIRECT_TRACED_SPECULAR_BLEND_FROM: f32 = 0.75;
+
 @group(0) @binding(0) var<uniform> direct: DirectFrame;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera>;
 @group(0) @binding(2) var gbuf_depth: texture_depth_2d;
@@ -864,8 +869,17 @@ fn direct_shade(@builtin(global_invocation_id) id: vec3<u32>) {
             d0 = vec4<f32>(input.signal0.xyz, min(distance, here.width));
             d1 = vec4<f32>(input.signal1.xyz, confidence);
         }
-        let albedo = bsdf_reflected(bsdf_albedo(prepared.lo.z, prepared.alpha), s.specular_f0);
-        let spec = bsdf_eval_specular(prepared, wi) * light * weight;
+        let albedo = bsdf_reflected(bsdf_albedo_dir(prepared.lo, prepared.alpha), s.specular_f0);
+        var spec = bsdf_eval_specular(prepared, wi) * light * weight;
+        if direct.eye.w > 0.0 && light_sample_met(exact, DIRECT_SURFACE_MET) {
+            let traced_share = 1.0
+                - smoothstep(
+                    direct.eye.w * DIRECT_TRACED_SPECULAR_BLEND_FROM,
+                    direct.eye.w,
+                    s.roughness,
+                );
+            spec *= max(1.0 - traced_share, 0.0);
+        }
         let demodulated = select(vec3<f32>(0.0), spec / max(albedo, vec3<f32>(1e-4)), any(albedo > vec3<f32>(0.0)));
         s0 = vec4<f32>(demodulated, min(distance, DIRECT_NO_HIT));
         s1 = vec4<f32>(wi, confidence);
