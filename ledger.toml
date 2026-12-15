@@ -138,7 +138,7 @@ status = "verified"
 [[buffer]]
 key = "light_sources"
 producers = ["LightSourceRow"]
-consumers = ["lights_component"]
+consumers = ["light2d_plugin", "lights_component"]
 owner = "helio_component::components::light_component::source_row"
 disposition = "keep: a light instance in its own space, derived from LightComponent on every write; the scene join's light input"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -200,7 +200,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-shadow-matrix"
 in_default_graph = false
-reads = ["scene_lights"]
+reads = ["builtin_mesh_index", "builtin_mesh_vertex", "directional_lights", "materials", "scene_lights"]
 owner = "helio-presets (mapping); helio-pass-shadow-matrix (algorithm)"
 disposition = "keep: reads scene_lights, the scene join's output from each LightComponent's derived LightSourceRow and its owner transform (Phases 2 and 4)"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
