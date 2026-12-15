@@ -205,9 +205,10 @@ fn light_flat_faces(light: GpuLight, p: vec3<f32>) -> bool {
     return select(side > 0.0, side != 0.0, light.tangent.w > 0.5);
 }
 
-// The rectangle's corner and axes.
+// The rectangle's corner, emission axis and tangent axes.
 struct LightRectFrame {
     corner: vec3<f32>,
+    axis: vec3<f32>,
     ex: vec3<f32>,
     ey: vec3<f32>,
     w: f32,
@@ -220,7 +221,7 @@ fn light_rect_frame(light: GpuLight) -> LightRectFrame {
     let ey = cross(axis, ex);
     let w = light.shape.z;
     let h = light.shape.w;
-    return LightRectFrame(light.position_range.xyz - 0.5 * w * ex - 0.5 * h * ey, ex, ey, w, h);
+    return LightRectFrame(light.position_range.xyz - 0.5 * w * ex - 0.5 * h * ey, axis, ex, ey, w, h);
 }
 
 // Whether the rectangle is sampled by its solid angle from `p` (else by
@@ -317,13 +318,29 @@ fn light_sphere_basis(light: GpuLight) -> mat3x3<f32> {
     return light_shape_basis(normalize(a));
 }
 
+// Single-basis encode/decode helpers shared by `light_shape_word`,
+// `light_shape_point`, `light_shape_at_width` and `light_sample_evaluate_width`.
+fn light_rect_word_of(f: LightRectFrame, y: vec3<f32>) -> u32 {
+    return light_point_word(dot(y - f.corner, f.ex) / f.w, dot(y - f.corner, f.ey) / f.h);
+}
+
+fn light_tube_word_of(c: vec3<f32>, axis: vec3<f32>, basis: mat3x3<f32>, r: f32, len: f32, y: vec3<f32>) -> u32 {
+    let half = 0.5 * len + r;
+    let rel = y - c;
+    return light_point_word(0.5 + 0.5 * dot(rel, axis) / half, light_point_turn(dot(rel, basis[0]), dot(rel, basis[1])));
+}
+
+fn light_sphere_word_of(c: vec3<f32>, basis: mat3x3<f32>, r: f32, y: vec3<f32>) -> u32 {
+    let to_y = (y - c) / r;
+    return scene_pack_unit(normalize(to_y * basis));
+}
+
 // The word of point `y` of `light`'s shape (a local light of extent).
 fn light_shape_word(light: GpuLight, y: vec3<f32>) -> u32 {
     let c = light.position_range.xyz;
     let kind = light_shape(light);
     if kind == LIGHT_SHAPE_RECT {
-        let f = light_rect_frame(light);
-        return light_point_word(dot(y - f.corner, f.ex) / f.w, dot(y - f.corner, f.ey) / f.h);
+        return light_rect_word_of(light_rect_frame(light), y);
     }
     if kind == LIGHT_SHAPE_DISK {
         let basis = light_shape_basis(light_shape_axis(light));
@@ -335,12 +352,9 @@ fn light_shape_word(light: GpuLight, y: vec3<f32>) -> u32 {
         let axis = normalize(light.tangent.xyz);
         let basis = light_shape_basis(axis);
         let r = max(light.shape.y, LIGHT_TUBE_RADIUS_MIN);
-        let half = 0.5 * light.shape.z + r;
-        let rel = y - c;
-        return light_point_word(0.5 + 0.5 * dot(rel, axis) / half, light_point_turn(dot(rel, basis[0]), dot(rel, basis[1])));
+        return light_tube_word_of(c, axis, basis, r, light.shape.z, y);
     }
-    let to_y = (y - c) / light.shape.y;
-    return scene_pack_unit(normalize(to_y * light_sphere_basis(light)));
+    return light_sphere_word_of(c, light_sphere_basis(light), light.shape.y, y);
 }
 
 // The point of `light`'s shape a word names, and its outward normal there
@@ -350,40 +364,52 @@ struct LightShapePoint {
     n: vec3<f32>,
 }
 
+fn light_rect_point_of(f: LightRectFrame, c: vec3<f32>, u: vec2<f32>, p: vec3<f32>) -> LightShapePoint {
+    let n = f.axis * sign(dot(f.axis, p - c));
+    return LightShapePoint(f.corner + u.x * f.w * f.ex + u.y * f.h * f.ey, n);
+}
+
+fn light_disk_point_of(c: vec3<f32>, axis: vec3<f32>, basis: mat3x3<f32>, radius: f32, u: vec2<f32>, p: vec3<f32>) -> LightShapePoint {
+    let r = radius * sqrt(u.x);
+    let phi = 2.0 * LIGHT_SHAPE_PI * u.y;
+    return LightShapePoint(c + r * (cos(phi) * basis[0] + sin(phi) * basis[1]), axis * sign(dot(axis, p - c)));
+}
+
+fn light_tube_point_of(c: vec3<f32>, axis: vec3<f32>, basis: mat3x3<f32>, r: f32, len: f32, u: vec2<f32>) -> LightShapePoint {
+    let h = (2.0 * u.x - 1.0) * (0.5 * len + r);
+    let phi = 2.0 * LIGHT_SHAPE_PI * u.y;
+    let around = cos(phi) * basis[0] + sin(phi) * basis[1];
+    if abs(h) <= 0.5 * len {
+        return LightShapePoint(c + h * axis + r * around, around);
+    }
+    // A cap: its height above the end, its ring's radius there.
+    let z = min(abs(h) - 0.5 * len, r);
+    let n = (sign(h) * z * axis + sqrt(max(r * r - z * z, 0.0)) * around) / r;
+    return LightShapePoint(c + sign(h) * 0.5 * len * axis + r * n, n);
+}
+
+fn light_sphere_point_of(c: vec3<f32>, basis: mat3x3<f32>, r: f32, word: u32) -> LightShapePoint {
+    let n = basis * scene_unpack_unit(word);
+    return LightShapePoint(c + r * n, n);
+}
+
 fn light_shape_point(light: GpuLight, word: u32, p: vec3<f32>) -> LightShapePoint {
     let c = light.position_range.xyz;
     let kind = light_shape(light);
     let u = light_point_numbers(word);
     if kind == LIGHT_SHAPE_RECT {
-        let f = light_rect_frame(light);
-        let n = light_shape_axis(light) * sign(dot(light_shape_axis(light), p - c));
-        return LightShapePoint(f.corner + u.x * f.w * f.ex + u.y * f.h * f.ey, n);
+        return light_rect_point_of(light_rect_frame(light), c, u, p);
     }
     if kind == LIGHT_SHAPE_DISK {
         let axis = light_shape_axis(light);
-        let basis = light_shape_basis(axis);
-        let r = light.shape.y * sqrt(u.x);
-        let phi = 2.0 * LIGHT_SHAPE_PI * u.y;
-        return LightShapePoint(c + r * (cos(phi) * basis[0] + sin(phi) * basis[1]), axis * sign(dot(axis, p - c)));
+        return light_disk_point_of(c, axis, light_shape_basis(axis), light.shape.y, u, p);
     }
     if kind == LIGHT_SHAPE_TUBE {
         let axis = normalize(light.tangent.xyz);
-        let basis = light_shape_basis(axis);
         let r = max(light.shape.y, LIGHT_TUBE_RADIUS_MIN);
-        let len = light.shape.z;
-        let h = (2.0 * u.x - 1.0) * (0.5 * len + r);
-        let phi = 2.0 * LIGHT_SHAPE_PI * u.y;
-        let around = cos(phi) * basis[0] + sin(phi) * basis[1];
-        if abs(h) <= 0.5 * len {
-            return LightShapePoint(c + h * axis + r * around, around);
-        }
-        // A cap: its height above the end, its ring's radius there.
-        let z = min(abs(h) - 0.5 * len, r);
-        let n = (sign(h) * z * axis + sqrt(max(r * r - z * z, 0.0)) * around) / r;
-        return LightShapePoint(c + sign(h) * 0.5 * len * axis + r * n, n);
+        return light_tube_point_of(c, axis, light_shape_basis(axis), r, light.shape.z, u);
     }
-    let n = light_sphere_basis(light) * scene_unpack_unit(word);
-    return LightShapePoint(c + light.shape.y * n, n);
+    return light_sphere_point_of(c, light_sphere_basis(light), light.shape.y, word);
 }
 
 // `light` at the point `word` names, seen from frame point `p` (the eye at
@@ -425,35 +451,73 @@ fn light_shape_at_width(light: GpuLight, p: vec3<f32>, word: u32, eye: vec3<f32>
     if (kind == LIGHT_SHAPE_RECT || kind == LIGHT_SHAPE_DISK) && !light_flat_faces(light, p) { return light_shape_at_none(); }
     let le = light_shape_radiance(light, p);
     if all(le <= vec3<f32>(0.0)) { return light_shape_at_none(); }
-    let at = light_shape_point(light, word, p);
+    let c = light.position_range.xyz;
+    let u = light_point_numbers(word);
+    if kind == LIGHT_SHAPE_RECT {
+        let f = light_rect_frame(light);
+        let at = light_rect_point_of(f, c, u, p);
+        let gap = at.y - p;
+        let d2 = dot(gap, gap);
+        let d = sqrt(d2);
+        if !(d > 0.0) { return light_shape_at_none(); }
+        let L = gap / d;
+        let cos_l = dot(at.n, -L);
+        if !(cos_l > 0.0) { return light_shape_at_none(); }
+        let measure = cos_l / d2;
+        let sr = light_rect_spherical(f, p);
+        let pdf = select(1.0 / (measure * f.w * f.h), 1.0 / sr.solid, sr.solid >= LIGHT_RECT_SOLID_MIN);
+        return LightShapeAt(L, d, le * light_profile(light, -L, p), measure, pdf);
+    }
+    if kind == LIGHT_SHAPE_DISK {
+        let axis = light_shape_axis(light);
+        let r = light.shape.y;
+        let at = light_disk_point_of(c, axis, light_shape_basis(axis), r, u, p);
+        let gap = at.y - p;
+        let d2 = dot(gap, gap);
+        let d = sqrt(d2);
+        if !(d > 0.0) { return light_shape_at_none(); }
+        let L = gap / d;
+        let cos_l = dot(at.n, -L);
+        if !(cos_l > 0.0) { return light_shape_at_none(); }
+        let measure = cos_l / d2;
+        let pdf = 1.0 / (measure * LIGHT_SHAPE_PI * r * r);
+        return LightShapeAt(L, d, le * light_profile(light, -L, p), measure, pdf);
+    }
+    if kind == LIGHT_SHAPE_TUBE {
+        let v = light_tube_view(light, p);
+        let at = light_tube_point_of(c, v.axis, light_shape_basis(v.axis), v.radius, v.length, u);
+        let gap = at.y - p;
+        let d2 = dot(gap, gap);
+        let d = sqrt(d2);
+        if !(d > 0.0) { return light_shape_at_none(); }
+        let L = gap / d;
+        let cos_l = dot(at.n, -L);
+        if !(cos_l > 0.0) { return light_shape_at_none(); }
+        let measure = cos_l / d2;
+        let pdf = light_tube_area_density(light, v, p, at.y) / measure;
+        return LightShapeAt(L, d, le * light_profile(light, -L, p), measure, pdf);
+    }
+    // Sphere: build basis once and handle inside/outside.
+    let r = light.shape.y;
+    let at = light_sphere_point_of(c, light_sphere_basis(light), r, word);
     let gap = at.y - p;
     let d2 = dot(gap, gap);
     let d = sqrt(d2);
     if !(d > 0.0) { return light_shape_at_none(); }
     let L = gap / d;
-    let c = light.position_range.xyz;
     let to_c = c - p;
-    let inside = kind == LIGHT_SHAPE_SPHERE && dot(to_c, to_c) <= light.shape.y * light.shape.y;
+    let to_c2 = dot(to_c, to_c);
+    let inside = to_c2 <= r * r;
     // From inside a sphere its far side faces in; elsewhere a point facing
     // away is on the far side of a convex shape (not the first a ray meets).
     let cos_l = select(dot(at.n, -L), abs(dot(at.n, L)), inside);
     if !(cos_l > 0.0) { return light_shape_at_none(); }
     let measure = cos_l / d2;
-    var pdf = 0.0;
-    if kind == LIGHT_SHAPE_RECT {
-        let f = light_rect_frame(light);
-        let sr = light_rect_spherical(f, p);
-        pdf = select(1.0 / (measure * f.w * f.h), 1.0 / sr.solid, sr.solid >= LIGHT_RECT_SOLID_MIN);
-    } else if kind == LIGHT_SHAPE_DISK {
-        let r = light.shape.y;
-        pdf = 1.0 / (measure * LIGHT_SHAPE_PI * r * r);
-    } else if kind == LIGHT_SHAPE_TUBE {
-        pdf = light_tube_area_density(light, light_tube_view(light, p), p, at.y) / measure;
-    } else if inside {
-        pdf = 1.0 / (4.0 * LIGHT_SHAPE_PI);
-    } else {
-        pdf = 1.0 / (2.0 * LIGHT_SHAPE_PI * light_cone_one_minus_cos(light.shape.y * light.shape.y / dot(to_c, to_c)));
-    }
+    let pdf = select(
+        1.0 / (2.0 * LIGHT_SHAPE_PI * light_cone_one_minus_cos(r * r / to_c2)),
+        1.0 / (4.0 * LIGHT_SHAPE_PI),
+        inside,
+    );
     return LightShapeAt(L, d, le * light_profile(light, -L, p), measure, pdf);
 }
 
@@ -471,13 +535,42 @@ struct LightShapeDrawn {
     found: bool,
 }
 
+fn light_tube_draw_with(c: vec3<f32>, v: LightTubeView, basis: mat3x3<f32>, p: vec3<f32>, u: vec2<f32>) -> LightShapeDrawn {
+    if v.cylinder_area + v.cap_area <= 0.0 { return LightShapeDrawn(0u, false); }
+    if u.x < v.p_cylinder {
+        // The visible strip of the cylinder: uniform in azimuth and along.
+        let s = u.x / v.p_cylinder;
+        let phi = (2.0 * s - 1.0) * v.half;
+        let n = cos(phi) * v.e1 + sin(phi) * v.e2;
+        return LightShapeDrawn(light_tube_word_of(c, v.axis, basis, v.radius, v.length, c + (u.y - 0.5) * v.length * v.axis + v.radius * n), true);
+    }
+    // A cap: one of the two ends in proportion to its sampled area, then
+    // uniform over the sphere cap facing `p`.
+    let s = (u.x - v.p_cylinder) / (1.0 - v.p_cylinder);
+    let a = c + 0.5 * v.length * v.axis;
+    let b = c - 0.5 * v.length * v.axis;
+    let r = v.radius;
+    let cap_a = 2.0 * LIGHT_SHAPE_PI * r * r * max(1.0 - r / max(length(p - a), r), 0.0);
+    let pick_a = s * v.cap_area < cap_a;
+    let end = select(b, a, pick_a);
+    let outward = select(-v.axis, v.axis, pick_a);
+    let t = select((s * v.cap_area - cap_a) / max(v.cap_area - cap_a, 1e-30), s * v.cap_area / max(cap_a, 1e-30), pick_a);
+    let to_p = p - end;
+    let dp = length(to_p);
+    let n = light_cone_direction(to_p / dp, 1.0 - r / dp, vec2<f32>(clamp(t, 0.0, 1.0), u.y));
+    // A point of the sphere inside the cylinder is not on the tube.
+    if dot(n, outward) < 0.0 { return LightShapeDrawn(0u, false); }
+    return LightShapeDrawn(light_tube_word_of(c, v.axis, basis, v.radius, v.length, end + r * n), true);
+}
+
 fn light_shape_draw(light: GpuLight, p: vec3<f32>, u: vec2<f32>, random: u32) -> LightShapeDrawn {
     let c = light.position_range.xyz;
     let kind = light_shape(light);
     if kind == LIGHT_SHAPE_RECT {
-        let sr = light_rect_spherical(light_rect_frame(light), p);
+        let f = light_rect_frame(light);
+        let sr = light_rect_spherical(f, p);
         if sr.solid >= LIGHT_RECT_SOLID_MIN {
-            return LightShapeDrawn(light_shape_word(light, light_sph_rect_point(sr, u)), true);
+            return LightShapeDrawn(light_rect_word_of(f, light_sph_rect_point(sr, u)), true);
         }
         // By area: uniform over the face, the query's numbers themselves.
         return LightShapeDrawn(random, true);
@@ -488,70 +581,143 @@ fn light_shape_draw(light: GpuLight, p: vec3<f32>, u: vec2<f32>, random: u32) ->
     }
     if kind == LIGHT_SHAPE_TUBE {
         let v = light_tube_view(light, p);
-        if v.cylinder_area + v.cap_area <= 0.0 { return LightShapeDrawn(0u, false); }
-        if u.x < v.p_cylinder {
-            // The visible strip of the cylinder: uniform in azimuth and along.
-            let s = u.x / v.p_cylinder;
-            let phi = (2.0 * s - 1.0) * v.half;
-            let n = cos(phi) * v.e1 + sin(phi) * v.e2;
-            return LightShapeDrawn(light_shape_word(light, c + (u.y - 0.5) * v.length * v.axis + v.radius * n), true);
-        }
-        // A cap: one of the two ends in proportion to its sampled area, then
-        // uniform over the sphere cap facing `p`.
-        let s = (u.x - v.p_cylinder) / (1.0 - v.p_cylinder);
-        let a = c + 0.5 * v.length * v.axis;
-        let b = c - 0.5 * v.length * v.axis;
-        let r = v.radius;
-        let cap_a = 2.0 * LIGHT_SHAPE_PI * r * r * max(1.0 - r / max(length(p - a), r), 0.0);
-        let pick_a = s * v.cap_area < cap_a;
-        let end = select(b, a, pick_a);
-        let outward = select(-v.axis, v.axis, pick_a);
-        let t = select((s * v.cap_area - cap_a) / max(v.cap_area - cap_a, 1e-30), s * v.cap_area / max(cap_a, 1e-30), pick_a);
-        let to_p = p - end;
-        let dp = length(to_p);
-        let n = light_cone_direction(to_p / dp, 1.0 - r / dp, vec2<f32>(clamp(t, 0.0, 1.0), u.y));
-        // A point of the sphere inside the cylinder is not on the tube.
-        if dot(n, outward) < 0.0 { return LightShapeDrawn(0u, false); }
-        return LightShapeDrawn(light_shape_word(light, end + r * n), true);
+        return light_tube_draw_with(c, v, light_shape_basis(v.axis), p, u);
     }
     // A sphere: uniform in the cone it subtends (every direction from
     // inside it), the point where that direction meets it.
     let r = light.shape.y;
     let to_c = c - p;
     let d2 = dot(to_c, to_c);
+    let basis = light_sphere_basis(light);
     if d2 <= r * r {
         let z = 1.0 - 2.0 * u.x;
         let s = sqrt(max(1.0 - z * z, 0.0));
         let phi = 2.0 * LIGHT_SHAPE_PI * u.y;
         let L = vec3<f32>(s * cos(phi), s * sin(phi), z);
         let along = dot(L, to_c);
-        return LightShapeDrawn(light_shape_word(light, p + (along + sqrt(max(r * r - (d2 - along * along), 0.0))) * L), true);
+        return LightShapeDrawn(light_sphere_word_of(c, basis, r, p + (along + sqrt(max(r * r - (d2 - along * along), 0.0))) * L), true);
     }
     let one_minus = light_cone_one_minus_cos(r * r / d2);
     let L = light_cone_direction(to_c / sqrt(d2), one_minus, u);
     let along = dot(L, to_c);
-    return LightShapeDrawn(light_shape_word(light, p + (along - sqrt(max(r * r - (d2 - along * along), 0.0))) * L), true);
+    return LightShapeDrawn(light_sphere_word_of(c, basis, r, p + (along - sqrt(max(r * r - (d2 - along * along), 0.0))) * L), true);
 }
 
 // One sample of `light` seen from frame point `p` (the eye at `eye`), from a
 // query's position word `random` (two 16-bit uniform numbers, low first:
-// `light_query_position_uniforms`). See the file's head for each shape; the
-// point drawn is encoded in the light's own coordinates and the light is
-// evaluated at the decoded point (`light_shape_at`).
+// `light_query_position_uniforms`). Builds each shape's basis and spherical
+// parametrization once, encodes the drawn point in the light's own coordinates
+// and evaluates at the decoded lattice point (exact parity with `light_shape_at`).
 fn light_sample_evaluate_width(light: GpuLight, p: vec3<f32>, random: u32, eye: vec3<f32>, width: f32) -> LightShapeSample {
     if !light_has_extent(light) {
         let r = light_incidence_at(light, p, eye, width);
         return LightShapeSample(r.L, r.radiance, select(r.distance, 1e30, light.light_type == LIGHT_DIRECTIONAL), 0.0, 0u);
     }
-    var word = random;
-    if light.light_type != LIGHT_DIRECTIONAL {
-        let drawn = light_shape_draw(light, p, light_point_numbers(random), random);
-        if !drawn.found { return light_shape_none(); }
-        word = drawn.word;
+    if light.light_type == LIGHT_DIRECTIONAL {
+        let at = light_shape_at_width(light, p, random, eye, width);
+        if !(at.pdf > 0.0) || all(at.seen <= vec3<f32>(0.0)) { return light_shape_none(); }
+        return LightShapeSample(at.L, at.seen / at.pdf, at.distance, at.pdf, random);
     }
-    let at = light_shape_at_width(light, p, word, eye, width);
-    if !(at.pdf > 0.0) || all(at.seen <= vec3<f32>(0.0)) { return light_shape_none(); }
-    return LightShapeSample(at.L, at.seen / at.pdf, at.distance, at.pdf, word);
+    let kind = light_shape(light);
+    if (kind == LIGHT_SHAPE_RECT || kind == LIGHT_SHAPE_DISK) && !light_flat_faces(light, p) { return light_shape_none(); }
+    let le = light_shape_radiance(light, p);
+    if all(le <= vec3<f32>(0.0)) { return light_shape_none(); }
+    let c = light.position_range.xyz;
+    let u_draw = light_point_numbers(random);
+    if kind == LIGHT_SHAPE_RECT {
+        let f = light_rect_frame(light);
+        let sr = light_rect_spherical(f, p);
+        var word = random;
+        if sr.solid >= LIGHT_RECT_SOLID_MIN {
+            word = light_rect_word_of(f, light_sph_rect_point(sr, u_draw));
+        }
+        let at = light_rect_point_of(f, c, light_point_numbers(word), p);
+        let gap = at.y - p;
+        let d2 = dot(gap, gap);
+        let d = sqrt(d2);
+        if !(d > 0.0) { return light_shape_none(); }
+        let L = gap / d;
+        let cos_l = dot(at.n, -L);
+        if !(cos_l > 0.0) { return light_shape_none(); }
+        let measure = cos_l / d2;
+        let pdf = select(1.0 / (measure * f.w * f.h), 1.0 / sr.solid, sr.solid >= LIGHT_RECT_SOLID_MIN);
+        if !(pdf > 0.0) { return light_shape_none(); }
+        let seen = le * light_profile(light, -L, p);
+        if all(seen <= vec3<f32>(0.0)) { return light_shape_none(); }
+        return LightShapeSample(L, seen / pdf, d, pdf, word);
+    }
+    if kind == LIGHT_SHAPE_DISK {
+        let axis = light_shape_axis(light);
+        let r = light.shape.y;
+        let at = light_disk_point_of(c, axis, light_shape_basis(axis), r, u_draw, p);
+        let gap = at.y - p;
+        let d2 = dot(gap, gap);
+        let d = sqrt(d2);
+        if !(d > 0.0) { return light_shape_none(); }
+        let L = gap / d;
+        let cos_l = dot(at.n, -L);
+        if !(cos_l > 0.0) { return light_shape_none(); }
+        let measure = cos_l / d2;
+        let pdf = 1.0 / (measure * LIGHT_SHAPE_PI * r * r);
+        if !(pdf > 0.0) { return light_shape_none(); }
+        let seen = le * light_profile(light, -L, p);
+        if all(seen <= vec3<f32>(0.0)) { return light_shape_none(); }
+        return LightShapeSample(L, seen / pdf, d, pdf, random);
+    }
+    if kind == LIGHT_SHAPE_TUBE {
+        let v = light_tube_view(light, p);
+        let basis = light_shape_basis(v.axis);
+        let drawn = light_tube_draw_with(c, v, basis, p, u_draw);
+        if !drawn.found { return light_shape_none(); }
+        let at = light_tube_point_of(c, v.axis, basis, v.radius, v.length, light_point_numbers(drawn.word));
+        let gap = at.y - p;
+        let d2 = dot(gap, gap);
+        let d = sqrt(d2);
+        if !(d > 0.0) { return light_shape_none(); }
+        let L = gap / d;
+        let cos_l = dot(at.n, -L);
+        if !(cos_l > 0.0) { return light_shape_none(); }
+        let measure = cos_l / d2;
+        let pdf = light_tube_area_density(light, v, p, at.y) / measure;
+        if !(pdf > 0.0) { return light_shape_none(); }
+        let seen = le * light_profile(light, -L, p);
+        if all(seen <= vec3<f32>(0.0)) { return light_shape_none(); }
+        return LightShapeSample(L, seen / pdf, d, pdf, drawn.word);
+    }
+    // Sphere: build basis and cone angle once.
+    let r = light.shape.y;
+    let to_c = c - p;
+    let to_c2 = dot(to_c, to_c);
+    let inside = to_c2 <= r * r;
+    let basis = light_sphere_basis(light);
+    var word: u32;
+    var pdf: f32;
+    if inside {
+        let z = 1.0 - 2.0 * u_draw.x;
+        let s = sqrt(max(1.0 - z * z, 0.0));
+        let phi = 2.0 * LIGHT_SHAPE_PI * u_draw.y;
+        let L_draw = vec3<f32>(s * cos(phi), s * sin(phi), z);
+        let along = dot(L_draw, to_c);
+        word = light_sphere_word_of(c, basis, r, p + (along + sqrt(max(r * r - (to_c2 - along * along), 0.0))) * L_draw);
+        pdf = 1.0 / (4.0 * LIGHT_SHAPE_PI);
+    } else {
+        let one_minus = light_cone_one_minus_cos(r * r / to_c2);
+        let L_draw = light_cone_direction(to_c / sqrt(to_c2), one_minus, u_draw);
+        let along = dot(L_draw, to_c);
+        word = light_sphere_word_of(c, basis, r, p + (along - sqrt(max(r * r - (to_c2 - along * along), 0.0))) * L_draw);
+        pdf = 1.0 / (2.0 * LIGHT_SHAPE_PI * one_minus);
+    }
+    let at = light_sphere_point_of(c, basis, r, word);
+    let gap = at.y - p;
+    let d2 = dot(gap, gap);
+    let d = sqrt(d2);
+    if !(d > 0.0) { return light_shape_none(); }
+    let L = gap / d;
+    let cos_l = select(dot(at.n, -L), abs(dot(at.n, L)), inside);
+    if !(cos_l > 0.0) || !(pdf > 0.0) { return light_shape_none(); }
+    let seen = le * light_profile(light, -L, p);
+    if all(seen <= vec3<f32>(0.0)) { return light_shape_none(); }
+    return LightShapeSample(L, seen / pdf, d, pdf, word);
 }
 
 fn light_sample_evaluate(light: GpuLight, p: vec3<f32>, random: u32, eye: vec3<f32>) -> LightShapeSample {

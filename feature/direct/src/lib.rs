@@ -11,11 +11,15 @@
 //! A frame, a traced texel (`shaders/direct.wgsl`), four passes with the
 //! frame's answers between them:
 //!
-//! 1. [`Stage::Candidates`]: draws `C` candidates inline (`light_tree_choose` +
-//!    `light_evaluate_draw`) over `//!use frame_light_evaluate`, resamples them
-//!    into 1 kept candidate, evaluates the previous reservoir's light at `x`
-//!    (`light_evaluate_at`), and writes visibility stream `direct_visibility`
-//!    (2 rays/traced pixel).
+//! 1. [`Stage::Candidates`]: presamples 32 light candidates per depth bucket
+//!    per 8x8 traced screen tile (`direct_tile_presample`: 32 unsplit on warp
+//!    0, 32 + 32 across warps 0 and 1 on depth-split tiles) over conservative
+//!    3D AABB(s) with no normal culling (`light_tree_choose_box`), then draws
+//!    `C` distinct candidates per pixel from the tile's shared-memory table,
+//!    evaluates them inline (`light_evaluate_draw`) over
+//!    `//!use frame_light_evaluate`, resamples them into 1 kept candidate,
+//!    evaluates the previous reservoir's light at `x` (`light_evaluate_at`),
+//!    and writes visibility stream `direct_visibility` (2 rays/traced pixel).
 //! 2. [`Stage::Reuse`]: evaluates temporal "at" answers inline, combines
 //!    candidate + temporal into `current`, selects `k` spatial neighbours and
 //!    writes visibility stream `direct_spatial` (`2k` rays/traced pixel).
@@ -82,6 +86,11 @@ pub const MAX_NEIGHBOURS: u32 = 4;
 /// The spatial neighbours' radius (traced texels): within the denoiser's
 /// own reach at full history, as GI's gather (its `SPATIAL_RADIUS`).
 pub const SPATIAL_RADIUS: f32 = 3.0;
+/// Traced texels per screen tile side for presampled candidate sets (`DIRECT_TILE_SIDE`).
+pub const TILE_SIDE: u32 = 8;
+/// `vec2<u32>` entries per screen tile in `tile_samples` (`DIRECT_TILE_STRIDE`:
+/// 1 header + 64 presampled `(light, probability)` entries).
+pub const TILE_STRIDE: u64 = 65;
 
 const HAS_PREVIOUS: u32 = 1;
 const REUSE: u32 = 2;
@@ -182,6 +191,7 @@ struct Buffers {
     picks: wgpu::Buffer,
     texels: wgpu::Buffer,
     neighbours: wgpu::Buffer,
+    tile_samples: wgpu::Buffer,
     exact: LightBatchBuffers,
     streams: [StreamBuffers; 2],
     signals: [wgpu::Texture; 4],
@@ -220,6 +230,8 @@ impl Buffers {
             )
         };
         let n = u64::from(n);
+        let tiles =
+            u64::from(traced[0].max(1).div_ceil(TILE_SIDE) * traced[1].max(1).div_ceil(TILE_SIDE));
         let signals = [0, 1, 2, 3].map(|_| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Direct signal"),
@@ -251,6 +263,7 @@ impl Buffers {
                 "Direct neighbours",
                 n * 4 * u64::from(MAX_NEIGHBOURS),
             ),
+            tile_samples: storage_buffer(device, "Direct tile samples", tiles * TILE_STRIDE * 8),
             exact,
             streams: [stream(0), stream(1)],
             signals,
@@ -269,7 +282,7 @@ struct State {
     gpu: GpuDirectFrame,
     layout: wgpu::BindGroupLayout,
     evaluation: LightEvaluation,
-    pipelines: [helio_core::shader::DeferredCompute; 5],
+    pipelines: [helio_core::shader::DeferredCompute; 6],
     stand_in: wgpu::TextureView,
     cache: helio_core::gpu_cache::GpuCache,
     /// The frame's origin when the view last rendered, its eye then.
@@ -280,7 +293,8 @@ struct State {
 }
 
 /// `direct.wgsl`'s entry points, in the order of [`State::pipelines`].
-const ENTRIES: [&str; 5] = [
+const ENTRIES: [&str; 6] = [
+    "direct_tile_presample",
     "direct_candidates",
     "direct_temporal",
     "direct_spatial_rows",
@@ -330,6 +344,7 @@ fn layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         },
         count: None,
     }));
+    entries.push(storage(25, false));
     entries
 }
 
@@ -344,7 +359,7 @@ impl State {
             env.device,
             ShaderResourceCounts {
                 bind_groups: 2,
-                storage_buffers: 12,
+                storage_buffers: 13,
                 uniform_buffers: 1,
                 sampled_textures: 8,
                 storage_textures: 4,
@@ -564,6 +579,7 @@ impl State {
             view(22, &buffers.views[1]),
             view(23, &buffers.views[2]),
             view(24, &buffers.views[3]),
+            entry(25, &buffers.tile_samples),
         ];
         let g0 = self.cache.bind_group(
             ctx.device,
@@ -605,10 +621,10 @@ impl DirectPass {
     /// The stage's GPU scope name and pipeline indices.
     fn scopes(&self) -> &'static [(&'static str, usize)] {
         match self.stage {
-            Stage::Candidates => &[("Direct: candidates", 0)],
-            Stage::Reuse => &[("Direct: temporal", 1), ("Direct: spatial rows", 2)],
-            Stage::Combine => &[("Direct: combine", 3)],
-            Stage::Shade => &[("Direct: shade", 4)],
+            Stage::Candidates => &[("Direct: tile presample", 0), ("Direct: candidates", 1)],
+            Stage::Reuse => &[("Direct: temporal", 2), ("Direct: spatial rows", 3)],
+            Stage::Combine => &[("Direct: combine", 4)],
+            Stage::Shade => &[("Direct: shade", 5)],
         }
     }
 
@@ -709,11 +725,13 @@ impl RenderPass for DirectPass {
         };
         let traced = buffers.traced;
         let groups = [traced[0].div_ceil(8), traced[1].div_ceil(8)];
+        let tile_groups = [traced[0].div_ceil(TILE_SIDE), traced[1].div_ceil(TILE_SIDE)];
         let mut cmds = ctx.graphics_cmds();
         if self.stage == Stage::Combine {
             buffers.exact.clear(&mut cmds);
         }
         for &(scope, pipeline) in self.scopes() {
+            let dispatch = if pipeline == 0 { tile_groups } else { groups };
             ctx.begin_gpu_scope(&mut cmds, scope);
             {
                 let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -725,7 +743,7 @@ impl RenderPass for DirectPass {
                     pass.set_bind_group(1, Some(group1), &[]);
                 }
                 pass.set_pipeline(&state.pipelines[pipeline]);
-                pass.dispatch_workgroups(groups[0], groups[1], 1);
+                pass.dispatch_workgroups(dispatch[0], dispatch[1], 1);
             }
             ctx.end_gpu_scope(&mut cmds, scope);
         }
@@ -997,6 +1015,8 @@ mod tests {
         assert!(text.contains(&format!(
             "const DIRECT_MAX_NEIGHBOURS: u32 = {MAX_NEIGHBOURS}u;"
         )));
+        assert!(text.contains(&format!("const DIRECT_TILE_SIDE: u32 = {TILE_SIDE}u;")));
+        assert!(text.contains(&format!("const DIRECT_TILE_STRIDE: u32 = {TILE_STRIDE}u;")));
     }
 
     #[test]

@@ -316,10 +316,14 @@ impl Run {
     }
 
     fn frame(&mut self) {
+        self.frame_with(&camera());
+    }
+
+    fn frame_with(&mut self, cam: &Camera) {
         self.scene.world.flush_gpu_mirror(&self.queue);
         self.rays.prepare(&self.scene.world).unwrap();
         self.rays.publish(&mut self.renderer);
-        self.renderer.render(&camera(), &self.target).unwrap();
+        self.renderer.render(cam, &self.target).unwrap();
     }
 
     fn shade(&self) -> Option<&DirectPass> {
@@ -770,6 +774,281 @@ fn deferred_composite_combines_direct_and_respects_view_gating() {
         "capture view must not build DirectInfinitePass"
     );
     capture.frame();
+}
+
+/// Unbiasedness of screen-tile presampling against exact brute-force summation
+/// over every light, on a scene where a single 16x16 tile contains strictly
+/// opposing normals (`+X` and `-X` faces lit by mutually-backfacing lights)
+/// AND an 11x depth discontinuity (`z = 2.5 m` foreground vs `z = 28 m` far
+/// wall with range-limited far lights), plus a 0-light check.
+#[test]
+fn tile_presampling_matches_brute_force_across_opposing_normals_and_depth_discontinuity() {
+    // At SIZE = 64 with default TSR 0.75x internal resolution, traced size is 48x48,
+    // which divides cleanly into 6x6 presampling tiles of 8x8 (`DIRECT_TILE_SIDE`).
+    // Aiming slightly off-origin places world (0, 0, 5.5) at pixel ~(21, 21), dead
+    // center of 8x8 tile (2, 2), so the +X face, -X face, and far wall gap all land
+    // inside the exact same 8x8 presampling tile.
+    let cam = Camera::perspective_look_at(
+        Vec3::new(0.0, 0.0, 8.0),
+        Vec3::new(0.55, -0.75, 0.0),
+        Vec3::Y,
+        std::f32::consts::FRAC_PI_3,
+        1.0,
+        0.1,
+        100.0,
+    );
+    let lights_spec: Vec<GpuLight> = vec![
+        // Lit exclusively from +X side (in front of left +X face, behind right -X face).
+        GpuLight {
+            position_range: [0.8, 0.14, 5.5, 4.0],
+            color_intensity: [1.0, 0.7, 0.5, 18.0],
+            shadow_index: u32::MAX,
+            light_type: 1,
+            ..Default::default()
+        },
+        // Lit exclusively from -X side (in front of right -X face, behind left +X face).
+        GpuLight {
+            position_range: [-0.8, -0.14, 5.5, 4.0],
+            color_intensity: [0.5, 0.9, 1.0, 18.0],
+            shadow_index: u32::MAX,
+            light_type: 1,
+            ..Default::default()
+        },
+        // Far background wall lights (out of range of foreground z=5.5 faces).
+        GpuLight {
+            position_range: [0.0, 2.0, -18.0, 14.0],
+            color_intensity: [0.8, 1.0, 0.7, 80.0],
+            shadow_index: u32::MAX,
+            light_type: 1,
+            ..Default::default()
+        },
+        GpuLight {
+            position_range: [3.0, -2.0, -18.0, 14.0],
+            color_intensity: [1.0, 0.85, 0.95, 70.0],
+            shadow_index: u32::MAX,
+            light_type: 1,
+            ..Default::default()
+        },
+        // Foreground front fill & mid-range distractors so candidates (2) < lights (9).
+        GpuLight {
+            position_range: [0.0, 0.0, 6.8, 4.0],
+            color_intensity: [0.9, 0.9, 1.0, 8.0],
+            shadow_index: u32::MAX,
+            light_type: 1,
+            ..Default::default()
+        },
+        GpuLight {
+            position_range: [0.0, 4.0, -5.0, 6.0],
+            color_intensity: [1.0, 1.0, 1.0, 25.0],
+            shadow_index: u32::MAX,
+            light_type: 1,
+            ..Default::default()
+        },
+        GpuLight {
+            position_range: [0.0, -4.0, -5.0, 6.0],
+            color_intensity: [1.0, 1.0, 1.0, 25.0],
+            shadow_index: u32::MAX,
+            light_type: 1,
+            ..Default::default()
+        },
+        GpuLight {
+            position_range: [-5.0, 0.0, -5.0, 6.0],
+            color_intensity: [1.0, 0.9, 0.8, 25.0],
+            shadow_index: u32::MAX,
+            light_type: 1,
+            ..Default::default()
+        },
+        GpuLight {
+            position_range: [5.0, 0.0, -5.0, 6.0],
+            color_intensity: [0.8, 0.9, 1.0, 25.0],
+            shadow_index: u32::MAX,
+            light_type: 1,
+            ..Default::default()
+        },
+    ];
+    let mut entities = Vec::new();
+    let cfg = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
+        DirectSettings {
+            enabled: true,
+            candidates: 2,
+            reuse: false,
+            block: 1,
+            ..Default::default()
+        },
+    );
+    let Some(mut run) = Run::with_config(cfg, |world| {
+        // Upper foreground pillar on the left (exposes +X face at x = -0.16, y in [0.04, 0.24], z in [4.8, 6.2]).
+        spawn_box(
+            world,
+            Vec3::new(-0.28, 0.14, 5.5),
+            Vec3::new(0.12, 0.10, 0.70),
+            0.7,
+            0.45,
+            0.0,
+        );
+        // Lower foreground pillar on the right (exposes -X face at x = +0.14, y in [-0.24, -0.04], z in [4.8, 6.2]).
+        spawn_box(
+            world,
+            Vec3::new(0.26, -0.14, 5.5),
+            Vec3::new(0.12, 0.10, 0.70),
+            0.7,
+            0.45,
+            0.0,
+        );
+        // Far background wall at z = -20 (depth ~28 m vs ~2.5 m foreground: 11x discontinuity).
+        spawn_box(
+            world,
+            Vec3::new(0.0, 0.0, -20.5),
+            Vec3::new(30.0, 30.0, 0.5),
+            0.7,
+            0.5,
+            0.0,
+        );
+        for &l in &lights_spec {
+            entities.push(light(world, l));
+        }
+    }) else {
+        return;
+    };
+
+    // Wait for pipelines and first lit signal; read the actual traced side (e.g. 48).
+    let start = Instant::now();
+    let side = loop {
+        assert!(start.elapsed() < GUARD, "direct pass never wrote signal");
+        run.frame_with(&cam);
+        if let Some(s) = run.signals() {
+            if s[0].chunks(4).any(|t| t[0] > 0.0) {
+                break ((s[0].len() / 4) as f64).sqrt() as usize;
+            }
+        }
+    };
+
+    // 1. Exact brute-force ground truth: enable one delta light at a time and sum
+    //    exact deterministic diffuse & specular signals per actual 16x16 presampling tile.
+    let tile_side = helio_pass_light_direct::TILE_SIDE as usize;
+    let tiles = side.div_ceil(tile_side);
+    let tile_count = tiles * tiles;
+    let tile_area = |tx: usize, ty: usize| -> f64 {
+        let w = (side - tx * tile_side).min(tile_side);
+        let h = (side - ty * tile_side).min(tile_side);
+        (w * h) as f64
+    };
+    let mut brute = vec![[0.0f64; 2]; tile_count];
+    let mut brute_per_light_tile = vec![vec![0.0f64; tile_count]; lights_spec.len()];
+    let zero_light = |mut l: GpuLight| {
+        l.color_intensity[3] = 0.0;
+        l
+    };
+    for (idx, &spec) in lights_spec.iter().enumerate() {
+        for (j, &e) in entities.iter().enumerate() {
+            let row = if j == idx {
+                spec
+            } else {
+                zero_light(lights_spec[j])
+            };
+            run.scene
+                .world
+                .insert(e, LightComponent::from(LightRow::from(row)));
+        }
+        // Two frames so light-tree refit + signal reflect the exact single light.
+        run.frame_with(&cam);
+        run.frame_with(&cam);
+        let [d0, _, s0, _] = run.signals().unwrap();
+        for y in 0..side {
+            for x in 0..side {
+                let (tx, ty) = (x / tile_side, y / tile_side);
+                let t = ty * tiles + tx;
+                let area = tile_area(tx, ty);
+                let i = (y * side + x) * 4;
+                let dy = f64::from(d0[i]) / area;
+                let sp = f64::from(s0[i] + 2.0 * s0[i + 1] + s0[i + 2]) / 4.0 / area;
+                brute[t][0] += dy;
+                brute[t][1] += sp;
+                brute_per_light_tile[idx][t] += dy;
+            }
+        }
+    }
+    // Verify at least one single 16x16 tile receives nonzero contribution from ALL
+    // three mutually-constrained light groups (+X light 0, -X light 1, far light 2).
+    let mixed_tiles: Vec<usize> = (0..tile_count)
+        .filter(|&t| {
+            brute_per_light_tile[0][t] > 1e-4
+                && brute_per_light_tile[1][t] > 1e-4
+                && brute_per_light_tile[2][t] > 1e-4
+        })
+        .collect();
+    assert!(
+        !mixed_tiles.is_empty(),
+        "test geometry must put +X light, -X light and far-wall light in the same 8x8 tile: \
+         l0={:?}, l1={:?}, l2={:?}",
+        brute_per_light_tile[0],
+        brute_per_light_tile[1],
+        brute_per_light_tile[2]
+    );
+
+    // 2. Zero-light edge case: all lights at intensity 0 must yield exact 0, no NaN.
+    for (j, &e) in entities.iter().enumerate() {
+        run.scene.world.insert(
+            e,
+            LightComponent::from(LightRow::from(zero_light(lights_spec[j]))),
+        );
+    }
+    run.frame_with(&cam);
+    run.frame_with(&cam);
+    let [d0, _, s0, _] = run.signals().unwrap();
+    assert!(d0.chunks(4).all(|t| t[0] == 0.0 && t[0].is_finite()));
+    assert!(s0
+        .chunks(4)
+        .all(|t| t[..3].iter().all(|v| *v == 0.0 && v.is_finite())));
+
+    // 3. Re-enable all 9 lights and measure 256 independent tile-presampled frames.
+    for (j, &e) in entities.iter().enumerate() {
+        run.scene
+            .world
+            .insert(e, LightComponent::from(LightRow::from(lights_spec[j])));
+    }
+    run.frame_with(&cam);
+    let frames = PLAIN_FRAMES;
+    let mut samples: Vec<Vec<[f64; 2]>> = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        run.frame_with(&cam);
+        let [d0, _, s0, _] = run.signals().unwrap();
+        let mut out = vec![[0.0f64; 2]; tile_count];
+        for y in 0..side {
+            for x in 0..side {
+                let (tx, ty) = (x / tile_side, y / tile_side);
+                let t = ty * tiles + tx;
+                let area = tile_area(tx, ty);
+                let i = (y * side + x) * 4;
+                out[t][0] += f64::from(d0[i]) / area;
+                out[t][1] += f64::from(s0[i] + 2.0 * s0[i + 1] + s0[i + 2]) / 4.0 / area;
+            }
+        }
+        samples.push(out);
+    }
+    let n = frames as f64;
+    for t in 0..tile_count {
+        for k in 0..2 {
+            let mean = samples.iter().map(|m| m[t][k]).sum::<f64>() / n;
+            let var = samples
+                .iter()
+                .map(|m| (m[t][k] - mean).powi(2))
+                .sum::<f64>()
+                / (n - 1.0);
+            let se = (var / n).sqrt();
+            let truth = brute[t][k];
+            let bound = 5.0 * se + 1.5e-3 * truth.abs() + 1e-4;
+            eprintln!(
+                "tile_presample tile {t} {}: est {mean:.5} +- {se:.5}, brute {truth:.5} (mixed={})",
+                ["diffuse", "specular"][k],
+                mixed_tiles.contains(&t)
+            );
+            assert!(
+                (mean - truth).abs() <= bound,
+                "tile {t} signal {k} biased: est {mean} vs brute {truth} (bound {bound}, se {se})"
+            );
+        }
+    }
 }
 
 fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Vec<u32> {

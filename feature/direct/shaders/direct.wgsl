@@ -21,27 +21,38 @@
 //!use frame_reservoir
 //
 // A frame, a traced texel `i` (receiver `x`, normal `n`, its G-buffer
-// surface), in five dispatches across four stages with traces/exact resolve
+// surface), in six dispatches across four stages with traces/exact resolve
 // between them:
 //
-// 1. `direct_candidates`: draws `C` candidates inline (`light_tree_choose` +
-//    `light_evaluate_draw`), resamples them into 1 kept candidate, finds the
-//    previous reservoir through history, evaluates the previous light at `x`,
-//    and writes visibility stream V1 (`direct_visibility`, 2 rays/texel).
-// 2. `direct_temporal` + `direct_spatial_rows`: evaluates temporal "at"
-//    answers inline (`light_evaluate_at`), combines candidate + temporal by
-//    pairwise MIS into `current[i]`; selects `k` spatial neighbours and
-//    writes visibility stream V2 (`direct_spatial`, 2k rays/texel).
-// 3. `direct_combine`: evaluates spatial "at" answers inline, combines `own`
-//    with its neighbours by pairwise MIS, keeps winning `(light, point, vis,
-//    weight)`, and writes 1 "at" row per traced pixel into `direct_exact`
-//    (resolved by `light_samples::sample` for exact textured emission).
-// 4. `direct_shade`: reads `direct_exact` and shades diffuse & specular signals.
+// 1a. `direct_tile_presample`: for each 8x8 traced-texel screen tile (16x16
+//     screen pixels at default `block = 4`), builds conservative 3D world-space
+//     AABB(s) (splitting into near/far depth buckets at `sqrt(min_z * max_z)`
+//     across depth discontinuities) with no normal culling and presamples 32
+//     light candidates per bucket (32 unsplit on warp 0, 32 + 32 when split
+//     across warps 0 and 1) via `light_tree_choose_box` with exact tile PMFs
+//     into `tile_samples`.
+// 1b. `direct_candidates`: loads its tile's presampled set into shared memory,
+//     draws `C` distinct candidates per traced pixel, evaluates them inline
+//     (`light_evaluate_draw`), resamples into 1 kept candidate, finds the
+//     previous reservoir through history, evaluates the previous light at `x`,
+//     and writes visibility stream V1 (`direct_visibility`, 2 rays/texel).
+// 2.  `direct_temporal` + `direct_spatial_rows`: evaluates temporal "at"
+//     answers inline (`light_evaluate_at`), combines candidate + temporal by
+//     pairwise MIS into `current[i]`; selects `k` spatial neighbours and
+//     writes visibility stream V2 (`direct_spatial`, 2k rays/texel).
+// 3.  `direct_combine`: evaluates spatial "at" answers inline, combines `own`
+//     with its neighbours by pairwise MIS, keeps winning `(light, point, vis,
+//     weight)`, and writes 1 "at" row per traced pixel into `direct_exact`
+//     (resolved by `light_samples::sample` for exact textured emission).
+// 4.  `direct_shade`: reads `direct_exact` and shades diffuse & specular signals.
 
 const DIRECT_NONE: u32 = 0xffffffffu;
 const DIRECT_MAX_NEIGHBOURS: u32 = 4u;
 const DIRECT_FAR_REACH: f32 = 1e6;
 const DIRECT_NO_HIT: f32 = 65504.0;
+const DIRECT_TILE_SIDE: u32 = 8u;
+const DIRECT_TILE_SAMPLES: u32 = 64u;
+const DIRECT_TILE_STRIDE: u32 = 65u;
 
 const DIRECT_HAS_PREVIOUS: u32 = 1u;
 const DIRECT_REUSE: u32 = 2u;
@@ -109,6 +120,18 @@ const DIRECT_SURFACE: u32 = 0x10000u;
 @group(0) @binding(22) var diffuse1: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(23) var specular0: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(24) var specular1: texture_storage_2d<rgba16float, write>;
+// Screen-tile presampled light sets (`DIRECT_TILE_STRIDE` vec2<u32> per 16x16
+// traced tile): `[base]` holds `(bitcast<u32>(z_split), has_surface)`,
+// `[base + 1 + m]` holds `(light_id, bitcast<u32>(p_tile))` for `m in 0..64`.
+@group(0) @binding(25) var<storage, read_write> tile_samples: array<vec2<u32>>;
+
+var<workgroup> wg_z: array<vec2<f32>, 64>;
+var<workgroup> wg_lo0: array<vec3<f32>, 64>;
+var<workgroup> wg_hi0: array<vec3<f32>, 64>;
+var<workgroup> wg_lo1: array<vec3<f32>, 64>;
+var<workgroup> wg_hi1: array<vec3<f32>, 64>;
+var<workgroup> wg_tile_light: array<u32, 64>;
+var<workgroup> wg_tile_prob: array<f32, 64>;
 
 // ── The frame ───────────────────────────────────────────────────────────────
 
@@ -337,11 +360,120 @@ fn prepared_as(p: vec2<i32>, x: vec3<f32>, n: vec3<f32>, eye: vec3<f32>) -> Bsdf
     return bsdf_prepare(s, normalize(eye - x));
 }
 
-// ── 1. Candidates + Pick (fused) ────────────────────────────────────────────
+// ── 1a. Screen-tile conservative AABB & light-tree presampling ──────────────
 
 @compute @workgroup_size(8, 8)
-fn direct_candidates(@builtin(global_invocation_id) id: vec3<u32>) {
+fn direct_tile_presample(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let traced = traced_size();
+    let tiles_x = (traced.x + DIRECT_TILE_SIDE - 1u) / DIRECT_TILE_SIDE;
+    let tile = wid.y * tiles_x + wid.x;
+    let tid = lid.y * 8u + lid.x;
+
+    var min_z = 3.0e38;
+    var max_z = -1.0;
+    var p = vec3<f32>(0.0);
+    var z = -1.0;
+    var valid = false;
+
+    if all(id.xy < traced) {
+        let a = position_at(vec2<i32>(traced_pixel(id.xy)));
+        if a.w > 0.0 {
+            p = a.xyz;
+            valid = true;
+            z = max(dot(p - direct.eye.xyz, direct.forward.xyz), 0.0);
+            min_z = z;
+            max_z = z;
+        }
+    }
+
+    wg_z[tid] = vec2<f32>(min_z, max_z);
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if tid < s {
+            wg_z[tid] = vec2<f32>(
+                min(wg_z[tid].x, wg_z[tid + s].x),
+                max(wg_z[tid].y, wg_z[tid + s].y),
+            );
+        }
+        workgroupBarrier();
+    }
+
+    let tile_min_z = wg_z[0].x;
+    let tile_max_z = wg_z[0].y;
+    let has_surface = tile_max_z >= 0.0;
+    let do_split = has_surface && tile_min_z > 1e-4 && tile_max_z > 1.5 * tile_min_z;
+    let z_split = select(-1.0, sqrt(tile_min_z * tile_max_z), do_split);
+
+    let inf_pos = vec3<f32>(3.0e38);
+    let inf_neg = vec3<f32>(-3.0e38);
+    var lo0 = inf_pos; var hi0 = inf_neg;
+    var lo1 = inf_pos; var hi1 = inf_neg;
+    if valid {
+        if !do_split || z <= z_split { lo0 = p; hi0 = p; }
+        else { lo1 = p; hi1 = p; }
+    }
+
+    wg_lo0[tid] = lo0; wg_hi0[tid] = hi0;
+    wg_lo1[tid] = lo1; wg_hi1[tid] = hi1;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if tid < s {
+            wg_lo0[tid] = min(wg_lo0[tid], wg_lo0[tid + s]);
+            wg_hi0[tid] = max(wg_hi0[tid], wg_hi0[tid + s]);
+            wg_lo1[tid] = min(wg_lo1[tid], wg_lo1[tid + s]);
+            wg_hi1[tid] = max(wg_hi1[tid], wg_hi1[tid + s]);
+        }
+        workgroupBarrier();
+    }
+
+    let out_base = tile * DIRECT_TILE_STRIDE;
+    if tid == 0u {
+        tile_samples[out_base] = vec2<u32>(bitcast<u32>(z_split), select(0u, 1u, has_surface));
+    }
+
+    let use_far = do_split && tid >= 32u;
+    let active_lane = do_split || tid < 32u;
+    let box_lo = select(wg_lo0[0], wg_lo1[0], use_far);
+    let box_hi = select(wg_hi0[0], wg_hi1[0], use_far);
+    if active_lane {
+        var ch = light_tree_none();
+        if has_surface && box_lo.x <= box_hi.x {
+            var space_flags = direct.info.w & 0xffffu;
+            if direct.previous_eye.w > 0.5 {
+                space_flags |= LIGHT_QUERY_NO_DIRECT_INFINITE;
+            }
+            let seed = frame_hash(frame_hash(tile ^ (tid * 0x85ebca6bu)) ^ (direct.info.y * 0x27d4eb2fu + 0x517cc1b7u));
+            ch = light_tree_choose_box(box_lo, box_hi, space_flags, seed);
+        }
+        tile_samples[out_base + 1u + tid] = vec2<u32>(ch.light, bitcast<u32>(ch.probability));
+    }
+}
+
+// ── 1b. Candidates + Pick (fused) ───────────────────────────────────────────
+
+@compute @workgroup_size(8, 8)
+fn direct_candidates(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let traced = traced_size();
+    let tiles_x = (traced.x + DIRECT_TILE_SIDE - 1u) / DIRECT_TILE_SIDE;
+    let tile = wid.y * tiles_x + wid.x;
+    let tid = lid.y * 8u + lid.x;
+    let tile_base = tile * DIRECT_TILE_STRIDE;
+    let tile_z_split = bitcast<f32>(tile_samples[tile_base].x);
+    if tid < 32u || tile_z_split > 0.0 {
+        let entry = tile_samples[tile_base + 1u + tid];
+        wg_tile_light[tid] = entry.x;
+        wg_tile_prob[tid] = bitcast<f32>(entry.y);
+    }
+    workgroupBarrier();
+
     if any(id.xy >= traced) { return; }
     let i = id.y * traced.x + id.x;
     let c = candidates();
@@ -358,18 +490,24 @@ fn direct_candidates(@builtin(global_invocation_id) id: vec3<u32>) {
     let surface = surface_at(here.p);
     let behind = lit_from_behind(surface);
     let prepared = bsdf_prepare(surface, normalize(direct.eye.xyz - here.x));
+    let here_z = max(dot(here.x - direct.eye.xyz, direct.forward.xyz), 0.0);
+    let bucket_base = select(0u, 32u, tile_z_split > 0.0 && here_z > tile_z_split);
+    let start = choice_bits(i, 200u) & 31u;
+    let stride = choice_bits(i, 201u) | 1u;
     var sum = 0.0;
     var kept = none;
     for (var k = 0u; k < c; k++) {
+        let slot = bucket_base + ((start + k * stride) & 31u);
+        let cand_light = wg_tile_light[slot];
+        let cand_prob = wg_tile_prob[slot];
+        if cand_light == 0u || !(cand_prob > 0.0) { continue; }
         let u = vec2<f32>(choice(i, 3u * k + 1u), choice(i, 3u * k + 2u));
         var q = light_query_point(here.x, here.width, here.n, behind, u, choice_bits(i, 3u * k), direct.info.w);
         if direct.previous_eye.w > 0.5 {
             q.space |= LIGHT_QUERY_NO_DIRECT_INFINITE;
         }
-        let ch = light_tree_choose(q);
-        if ch.light == 0u || !(ch.probability > 0.0) { continue; }
-        let d = light_evaluate_draw(q, ch.light);
-        let s = light_sample_of(ch.light, ch.probability, d.radiance, d.dir, d.distance, d.density, d.point);
+        let d = light_evaluate_draw(q, cand_light);
+        let s = light_sample_of(cand_light, cand_prob, d.radiance, d.dir, d.distance, d.density, d.point);
         let w = bsdf_luminance(reflected(prepared, s));
         if !(w > 0.0) { continue; }
         sum += w;
