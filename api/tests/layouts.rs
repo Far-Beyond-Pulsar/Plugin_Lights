@@ -157,3 +157,53 @@ fn the_shape_snippets_validate() {
     .validate(&module)
     .unwrap_or_else(|e| panic!("{e:?}"));
 }
+
+#[test]
+fn sun_occlusion_requests_header_matches_rust_and_wgsl() {
+    use helio_light_api::{
+        SunOcclusionRequestHeader, SUN_OCCLUSION_REQUESTS_SNIPPET,
+        SUN_OCCLUSION_REQUEST_HEADER_BYTES, SUN_OCCLUSION_SNIPPET,
+    };
+    const SRC: &str = "//!use sun_occlusion
+//!use sun_occlusion_requests
+@group(0) @binding(0) var<uniform> sun_occlusion_frame: SunOcclusionFrame;
+@group(0) @binding(1) var sun_occlusion_maps: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> sun_occlusion_pages: array<u32>;
+@group(0) @binding(3) var<storage, read_write> sun_requests: SunOcclusionRequests;
+@compute @workgroup_size(1)
+fn main() {
+    sun_occlusion_request(vec3<f32>(0.0), 1.0);
+}
+";
+    let resolved = helio_core::shader::resolve_with(
+        SRC,
+        &[SUN_OCCLUSION_SNIPPET, SUN_OCCLUSION_REQUESTS_SNIPPET],
+    );
+    let m = module(&resolved);
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&m)
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let (wgsl, _size) = members(&m, "SunOcclusionRequests");
+    let expected = vec![
+        (
+            "epoch".to_string(),
+            std::mem::offset_of!(SunOcclusionRequestHeader, epoch) as u32,
+        ),
+        (
+            "frame".to_string(),
+            std::mem::offset_of!(SunOcclusionRequestHeader, frame) as u32,
+        ),
+        (
+            "eye_pages".to_string(),
+            std::mem::offset_of!(SunOcclusionRequestHeader, eye_pages) as u32,
+        ),
+        (
+            "words".to_string(),
+            SUN_OCCLUSION_REQUEST_HEADER_BYTES as u32,
+        ),
+    ];
+    assert_eq!(wgsl, expected);
+}

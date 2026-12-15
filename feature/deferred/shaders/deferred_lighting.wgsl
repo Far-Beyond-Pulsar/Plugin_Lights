@@ -254,25 +254,6 @@ const TILE_SIZE:          u32 = 16u;
 const MAX_LIGHTS_PER_TILE: u32 = 64u;
 @group(3) @binding(0) var<storage, read> remapped_tile_lights: array<u32>;
 @group(3) @binding(1) var<storage, read> tile_light_counts: array<u32>;
-// The voxel terrain's shadows of local lights (its denoiser's): three words
-// a pixel (rows of the frame): the tile slots of up to four lights it
-// tracks (a byte each, 0xff none), their visibility (a byte each), and for
-// the other slots (the first 32) bit i whether the pixel sees the tile
-// list's light i. One word (or none past its end): every light seen.
-@group(3) @binding(2) var<storage, read> local_visibility: array<u32>;
-
-// How much of tile slot `slot`'s light the terrain lets reach the pixel
-// whose words start at `at`.
-fn terrain_light_visibility(at: u32, slot: u32) -> f32 {
-    if arrayLength(&local_visibility) <= 3u || at + 2u >= arrayLength(&local_visibility) { return 1.0; }
-    let tracked = local_visibility[at];
-    for (var k = 0u; k < 4u; k++) {
-        if ((tracked >> (8u * k)) & 0xffu) == slot {
-            return f32((local_visibility[at + 1u] >> (8u * k)) & 0xffu) / 255.0;
-        }
-    }
-    return f32((local_visibility[at + 2u] >> slot) & 1u);
-}
 // The frame's indirect diffuse / pi a pixel (`indirect_diffuse`): rgb and
 // how much its publisher holds the point, half floats. One entry (none
 // held): nothing publishes it.
@@ -1003,7 +984,6 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         let tile_y = u32(in.clip_pos.y) / TILE_SIZE;
         let tile_idx = tile_y * globals.num_tiles_x + tile_x;
         let tile_lights = tile_lights_for(tile_idx, remapped);
-        let local_words = 3u * (u32(in.clip_pos.y) * u32(g.screen_size.x) + u32(in.clip_pos.x));
         for (var i = 0u; i < tile_lights.count; i++) {
             let light_idx = candidate_light(tile_lights, i);
             let light = lights[light_idx];
@@ -1045,9 +1025,6 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
             }
             if sf > 0.0 && (!remapped || (content_space == 0u && light.light_type != 0u)) {
                 transmit = light_transmittance(light_idx, world_pos, N_lit);
-            }
-            if !remapped && light.light_type != 0u && i < 32u {
-                if tile_lights.source == LIGHT_LIST_BINNED { sf *= terrain_light_visibility(local_words, i); }
             }
             if !sun_is_traced && !remapped && light.light_type == 0u && i < MAX_LIGHTS_PER_TILE && dot(sun_seen.yzw, sun_seen.yzw) > 0.5 {
                 let light_direction = -normalize(light.direction_outer.xyz);

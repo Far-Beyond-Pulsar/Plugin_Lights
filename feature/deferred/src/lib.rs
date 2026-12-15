@@ -161,15 +161,13 @@ pub struct DeferredLightPass {
         wgpu::Buffer,
     )>,
     composite_bind_group_2_key: Option<(usize, [wgpu::TextureView; 4])>,
-    bind_group_3_key: Option<[wgpu::Buffer; 7]>,
+    bind_group_3_key: Option<[wgpu::Buffer; 6]>,
     reflection_bind_group_1_key: Option<Vec<wgpu::TextureView>>,
     reflection_bind_group_2_key: Option<([wgpu::TextureView; 5], wgpu::Sampler, wgpu::Buffer)>,
     fallback_tile_counts: wgpu::Buffer,
     fallback_tile_offsets: wgpu::Buffer,
     fallback_binned_tile_lights: wgpu::Buffer,
     fallback_active_light_indices: wgpu::Buffer,
-    /// One word, every light seen: no terrain shadows local lights.
-    fallback_local_visibility: wgpu::Buffer,
     /// One pixel's indirect diffuse (none held): nothing publishes it.
     fallback_indirect_diffuse: wgpu::Buffer,
     pre_aa_format: wgpu::TextureFormat,
@@ -245,18 +243,6 @@ impl DeferredLightPass {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let fallback_local_visibility = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Deferred Fallback Local Visibility"),
-            size: 4,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: true,
-        });
-        fallback_local_visibility
-            .slice(..)
-            .get_mapped_range_mut()
-            .expect("mapped at creation")
-            .copy_from_slice(&u32::MAX.to_le_bytes());
-        fallback_local_visibility.unmap();
         let fallback_indirect_diffuse = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Deferred Fallback Indirect Diffuse"),
             size: 8,
@@ -472,7 +458,6 @@ impl DeferredLightPass {
             entries: &[
                 storage_entry(0), // remapped tile lights
                 storage_entry(1), // tile_light_counts
-                storage_entry(2), // local_visibility (terrain shadows of the tile's lights)
                 storage_entry(3), // indirect diffuse a pixel
                 storage_entry(4), // exact per-tile offsets
                 storage_entry(5), // variable-length binned tile lights
@@ -837,7 +822,6 @@ impl DeferredLightPass {
             fallback_tile_offsets,
             fallback_binned_tile_lights,
             fallback_active_light_indices,
-            fallback_local_visibility,
             fallback_indirect_diffuse,
             pre_aa_format,
             fallback_shadow_view,
@@ -861,7 +845,8 @@ impl DeferredLightPass {
             ies_sampler,
             contact_reach: helio_light_api::ShadowSettings::default().contact_distance,
             sun_traced: false,
-            leaf_transmission_lobe: helio_light_api::ShadowSettings::default().leaf_transmission_lobe,
+            leaf_transmission_lobe: helio_light_api::ShadowSettings::default()
+                .leaf_transmission_lobe,
             debug_mode: 0,
             unlit_debug_view: false,
             measured_lighting_ms: 0.0,
@@ -1459,12 +1444,6 @@ impl RenderPass for DeferredLightPass {
                 helio_light_api::TILE_LIGHT_COUNTS,
             ))
             .unwrap_or(&self.fallback_tile_counts);
-        // The voxel terrain's shadows of each pixel's tile lights (a word a
-        // pixel; none: every light seen).
-        let local_visibility = ctx
-            .registry
-            .buffer_binding("local_visibility")
-            .unwrap_or(&self.fallback_local_visibility);
         // Indirect diffuse a pixel (the frame's `indirect_diffuse`).
         let gi_irradiance = ctx
             .registry
@@ -1491,7 +1470,6 @@ impl RenderPass for DeferredLightPass {
         let tile_key = [
             remapped_lights.clone(),
             tile_counts.clone(),
-            local_visibility.clone(),
             gi_irradiance.clone(),
             tile_offsets.clone(),
             binned_tile_lights.clone(),
@@ -1509,10 +1487,6 @@ impl RenderPass for DeferredLightPass {
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: tile_counts.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: local_visibility.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
