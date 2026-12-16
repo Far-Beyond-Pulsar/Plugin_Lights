@@ -1,7 +1,9 @@
 //!use helio_prelude
 //!use frame_ray_transmission
 //!use frame_ray_stream
+//!use light_list
 //!use mesh_ray_rows
+//!use mesh_vertex_decode
 //!use mesh_ray_surface
 //!use mesh_ray_cut_out
 enable wgpu_ray_query;
@@ -41,20 +43,20 @@ struct SunRayParams {
     cover_from: f32,
 }
 
-// The primary sun, as the lights publish it (`DIRECTIONAL_LIGHTS`; read as
-// raw vec4s: toward (w 1), radiance (w: the penumbra tangent, negative
-// without shadows), the disk).
-struct SunRow { toward: vec4<f32>, radiance: vec4<f32>, disk: vec4<f32> }
+// `sun_rows` is `DIRECTIONAL_LIGHTS`; `penumbra` comes from `lights[row_id - 1]`
+// via `directional_light_row_id(sun)` (or negative `sun.radiance.w` in synthetic tests).
 
 @group(0) @binding(0) var<uniform> params: SunRayParams;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(2) var gbuf_depth: texture_depth_2d;
 @group(0) @binding(3) var gbuf_normal: texture_2d<f32>;
-@group(0) @binding(4) var prior: texture_2d<f32>;
-@group(0) @binding(5) var<storage, read> sun_rows: array<SunRow>;
+@group(0) @binding(4) var prior: texture_2d_array<f32>;
+@group(0) @binding(5) var<storage, read> sun_rows: array<DirectionalLight>;
 @group(0) @binding(6) var acc_struct: acceleration_structure;
 @group(0) @binding(7) var<storage, read> ray_transmission: RayTransmissionData;
-@group(0) @binding(8) var sun_visibility_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var sun_visibility_out: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(9) var<storage, read> lights: array<GpuLight>;
+@group(0) @binding(10) var<storage, read_write> dir_vis_lights: array<u32>;
 // The meshes' ray rows and pools (`mesh_ray_surface`, helio-mesh-api), for the
 // cut-out test (`cut_out_surface`); one-row stand-ins without the meshes.
 @group(1) @binding(0) var<storage, read> instances: array<RayInstance>;
@@ -157,10 +159,23 @@ fn cs_sun_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = vec2<i32>(gid.xy);
     let sun = sun_rows[0];
     let toward = sun.toward.xyz;
+    let row_id = directional_light_row_id(sun);
+    if gid.x == 0u && gid.y == 0u {
+        let light_id = select(0x80000000u, (row_id - 1u) | 0x80000000u, row_id > 0u);
+        dir_vis_lights[0] = select(0u, 1u, sun.toward.w != 0.0);
+        dir_vis_lights[4] = select(0u, light_id, sun.toward.w != 0.0);
+    }
+    var penumbra = 0.0;
+    if sun.radiance.w < 0.0 {
+        penumbra = -1.0;
+    } else if row_id > 0u && row_id - 1u < arrayLength(&lights) {
+        let light = lights[row_id - 1u];
+        penumbra = select(-1.0, max(light.inner_angle, 0.0), light_casts_shadows(light));
+    }
     let depth_01 = textureLoad(gbuf_depth, px, 0);
     // No sun, no shadow, or no surface: nothing to trace.
-    if sun.toward.w == 0.0 || sun.radiance.w < 0.0 || helio_is_sky(depth_01) {
-        textureStore(sun_visibility_out, px, vec4<f32>(1.0, toward));
+    if sun.toward.w == 0.0 || penumbra < 0.0 || helio_is_sky(depth_01) {
+        textureStore(sun_visibility_out, px, 0, vec4<f32>(1.0, toward));
         return;
     }
     let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(params.size);
@@ -172,7 +187,7 @@ fn cs_sun_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Past the range the sun is not shadowed here (the maps' own end): no trace, and the terrain
     // and hills there cast nothing onto the near scene by length either (`far`).
     if params.range > 0.0 && distance >= params.range {
-        textureStore(sun_visibility_out, px, vec4<f32>(far_sun(world_pos), toward));
+        textureStore(sun_visibility_out, px, 0, vec4<f32>(far_sun(world_pos), toward));
         return;
     }
     let far = select(SUN_RAY_FAR, params.range, params.range > 0.0);
@@ -191,14 +206,14 @@ fn cs_sun_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Equal-area spiral: the samples' radii cover the disk evenly.
         let r = sqrt((f32(i) + jitter) / f32(n));
         let a = angle0 + f32(i) * 2.39996323;
-        let d = normalize(toward + (t1 * cos(a) + t2 * sin(a)) * (r * sun.radiance.w));
+        let d = normalize(toward + (t1 * cos(a) + t2 * sin(a)) * (r * penumbra));
         // A point ray (footprint 0): cut-outs are tested at their finest
         // alpha against their cutoff, as the raster and Cycles do. The pixel's
         // footprint is integrated by the frames' jitter (the temporal filter),
         // as the disk is; a footprint from the receiver blurred the alpha on
         // slanted cards (grass, leaves) into a mip where thin blades let most
         // rays through.
-        let seed = hash(gid.x ^ (gid.y * 0x9e3779b9u) ^ (params.frame * 0x85ebca6bu) ^ i);
+        let seed = helio_pcg(gid.x ^ (gid.y * 0x9e3779b9u) ^ (params.frame * 0x85ebca6bu) ^ i);
         lit += sun_ray_clear(origin, d, 0.0, seed, far);
     }
     var visibility = lit / f32(n) * far_sun(world_pos);
@@ -207,10 +222,10 @@ fn cs_sun_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
         visibility = mix(visibility, far_sun(world_pos), smoothstep(0.8 * params.range, params.range, distance));
     }
     if params.flags.x != 0u {
-        let before = textureLoad(prior, min(vec2<u32>(gid.xy), textureDimensions(prior) - vec2<u32>(1u)), 0);
+        let before = textureLoad(prior, min(vec2<u32>(gid.xy), textureDimensions(prior) - vec2<u32>(1u)), 0, 0);
         if dot(before.yzw, before.yzw) > 0.5 && dot(normalize(before.yzw), toward) > 0.99999 {
             visibility *= clamp(before.x, 0.0, 1.0);
         }
     }
-    textureStore(sun_visibility_out, px, vec4<f32>(visibility, toward));
+    textureStore(sun_visibility_out, px, 0, vec4<f32>(visibility, toward));
 }

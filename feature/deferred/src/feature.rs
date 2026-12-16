@@ -65,10 +65,14 @@ impl Feature for DeferredLightingFeature {
                     pass.set_shadow_quality(shadows.quality, queue);
                     pass.set_contact_reach(shadows.contact_distance);
                     pass.set_leaf_transmission_lobe(shadows.leaf_transmission_lobe);
-                    pass.set_sun_traced(
-                        shadows.sun_mode.traces(build.env.device)
-                            && helio_frame_api::view::view_of(build.env).is_primary(),
-                    );
+                    let sun_traced = (shadows.sun_mode == helio_light_api::SunMode::Rays
+                        && helio_feature_api::ray_queries_supported(build.env)
+                        && helio_frame_api::view::view_of(build.env).is_primary())
+                        || build
+                            .env
+                            .shared(helio_light_api::DirectInfiniteActive::default)
+                            .get();
+                    pass.set_sun_traced(sun_traced);
                     pass.set_ies_profiles(
                         build
                             .env
@@ -77,11 +81,6 @@ impl Feature for DeferredLightingFeature {
                     );
                     pass.debug_mode = lighting.debug_mode;
                     pass.set_env_reflections(lighting.environment_reflections);
-                    build
-                        .graph
-                        .add_pass(Box::new(crate::remapped_tiles::RemappedLightTiles::new(
-                            build.env.device,
-                        )));
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },

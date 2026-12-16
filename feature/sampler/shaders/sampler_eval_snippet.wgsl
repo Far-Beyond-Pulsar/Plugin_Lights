@@ -1,0 +1,48 @@
+//!use light_list
+//!use light_incidence
+//!use light_shapes
+//!use frame_sky
+//!use sun_transmittance
+// The lights' inline evaluation (`//!use frame_light_evaluate`):
+// evaluates every analytical and distant light (point, spot, rect, disk,
+// sphere, tube, directional) directly inside consumer compute kernels.
+
+fn lights_air(light: GpuLight, p: vec3<f32>) -> f32 {
+    if light.light_type == LIGHT_DIRECTIONAL
+        && dot(-sun_transmittance_frame.forward.xyz, normalize(-light.direction_outer.xyz)) > 0.99999
+    {
+        return sun_transmittance_at(p - light_evaluate_eye());
+    }
+    return 1.0;
+}
+
+fn lights_draw(q: LightQuery, light_id_val: u32) -> LightDraw {
+    let row = light_id_local(light_id_val);
+    if row >= arrayLength(&lights) { return light_draw_none(); }
+    let light = lights[row];
+    let p = q.position;
+    let air = lights_air(light, p);
+    let drawn = light_sample_evaluate_width(light, p, q.random, light_evaluate_eye(), q.width);
+    let distance = select(drawn.distance, LIGHT_SAMPLE_FAR, light.light_type == LIGHT_DIRECTIONAL);
+    return LightDraw(drawn.radiance * air, distance, drawn.L, drawn.pdf, drawn.point);
+}
+
+fn lights_at(q: LightQuery, light_id_val: u32, point: u32) -> LightDraw {
+    let row = light_id_local(light_id_val);
+    if row >= arrayLength(&lights) { return light_draw_none(); }
+    let light = lights[row];
+    let p = q.position;
+    let air = lights_air(light, p);
+    let at = light_shape_at_width(light, p, point, light_evaluate_eye(), q.width);
+    let distance = select(at.distance, LIGHT_SAMPLE_FAR, light.light_type == LIGHT_DIRECTIONAL);
+    return LightDraw(at.seen * at.measure * air, distance, at.L, at.pdf, point);
+}
+
+fn lights_density(q: LightQuery, light_id_val: u32, point: u32) -> f32 {
+    let row = light_id_local(light_id_val);
+    if row >= arrayLength(&lights) { return 0.0; }
+    let light = lights[row];
+    let at = light_shape_at(light, q.position, point, light_evaluate_eye());
+    if !any(at.seen > vec3<f32>(0.0)) || !(at.measure > 0.0) { return 0.0; }
+    return at.pdf;
+}

@@ -39,10 +39,15 @@ use bytemuck::{Pod, Zeroable};
 use helio_core::graph::ResourceBuilder;
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_feature_api::{pass_node, BuildEnv, NodeBuild, NodeDescriptor};
-use helio_frame_api::lighting::{lighting_model, model, DIRECTIONAL_VISIBILITY};
+use helio_frame_api::lighting::{
+    lighting_model, model, DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS,
+    DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
+};
 use helio_frame_api::rays::{RAY_TRANSMISSION, RAY_TRANSMISSION_SNIPPET};
 use helio_frame_api::{FrameNode, Slot};
-use helio_light_api::{ShadowSettings, SunMode, DIRECTIONAL_LIGHTS};
+use helio_light_api::{
+    DirectInfiniteActive, ShadowSettings, SunMode, DIRECTIONAL_LIGHTS, LIGHT_LIST,
+};
 
 /// `SunRayParams` (sun_rays.wgsl).
 #[repr(C)]
@@ -93,6 +98,7 @@ pub struct SunRayPass {
     /// Zeros bound where the frame publishes no sun row or transmission.
     no_rows: wgpu::Buffer,
     no_prior: wgpu::TextureView,
+    dir_vis_lights: wgpu::Buffer,
     image: Mutex<Option<Image>>,
     cache: helio_core::gpu_cache::GpuCache,
     /// The materials' group, which holds the texture table.
@@ -122,14 +128,18 @@ fn storage_buffer() -> wgpu::BindingType {
     }
 }
 
-fn texture(depth: bool) -> wgpu::BindingType {
+fn texture(depth: bool, array: bool) -> wgpu::BindingType {
     wgpu::BindingType::Texture {
         sample_type: if depth {
             wgpu::TextureSampleType::Depth
         } else {
             wgpu::TextureSampleType::Float { filterable: false }
         },
-        view_dimension: wgpu::TextureViewDimension::D2,
+        view_dimension: if array {
+            wgpu::TextureViewDimension::D2Array
+        } else {
+            wgpu::TextureViewDimension::D2
+        },
         multisampled: false,
     }
 }
@@ -173,9 +183,9 @@ impl SunRayPass {
                     },
                 ),
                 entry(1, storage_buffer()),
-                entry(2, texture(true)),
-                entry(3, texture(false)),
-                entry(4, texture(false)),
+                entry(2, texture(true, false)),
+                entry(3, texture(false, false)),
+                entry(4, texture(false, true)),
                 entry(5, storage_buffer()),
                 entry(
                     6,
@@ -189,26 +199,33 @@ impl SunRayPass {
                     wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
                         format: FORMAT,
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                    },
+                ),
+                entry(9, storage_buffer()),
+                entry(
+                    10,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
                 ),
             ],
         });
         let meshes_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Sun rays meshes"),
-            entries: &(0..7).map(|binding| entry(binding, storage_buffer())).collect::<Vec<_>>(),
+            entries: &(0..7)
+                .map(|binding| entry(binding, storage_buffer()))
+                .collect::<Vec<_>>(),
         });
         let binding = helio_mats::MaterialBindingConfig::for_device(device);
         let materials_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Sun rays materials"),
             entries: &helio_mats::vg_alpha::layout_entries(binding, 1, wgpu::ShaderStages::COMPUTE),
         });
-        let module = helio_core::shader::module_with(
-            device,
-            "Sun rays",
-            &shader_source(binding),
-            &SNIPPETS,
-        );
+        let module =
+            helio_core::shader::module_with(device, "Sun rays", &shader_source(binding), &SNIPPETS);
         let pipeline = helio_core::shader::create_compute_pipeline(
             device,
             wgpu::ComputePipelineDescriptor {
@@ -216,7 +233,11 @@ impl SunRayPass {
                 layout: Some(
                     &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("Sun rays"),
-                        bind_group_layouts: &[Some(&layout), Some(&meshes_layout), Some(&materials_layout)],
+                        bind_group_layouts: &[
+                            Some(&layout),
+                            Some(&meshes_layout),
+                            Some(&materials_layout),
+                        ],
                         immediate_size: 0,
                     }),
                 ),
@@ -249,7 +270,15 @@ impl SunRayPass {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
-            .create_view(&Default::default());
+            .create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+        let dir_vis_lights = buffer(
+            "Sun rays directional visibility lights",
+            DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::UNIFORM,
+        );
         Self {
             traced: Default::default(),
             samples,
@@ -271,6 +300,7 @@ impl SunRayPass {
             ),
             no_rows: buffer("Sun rays no rows", 256, wgpu::BufferUsages::STORAGE),
             no_prior,
+            dir_vis_lights,
             image: Mutex::new(None),
             cache: helio_core::gpu_cache::GpuCache::new(),
             materials_group: Default::default(),
@@ -287,6 +317,7 @@ impl RenderPass for SunRayPass {
     fn scene_buffers(&self) -> &'static [&'static str] {
         const LIST: &[&str] = &[
             DIRECTIONAL_LIGHTS,
+            LIGHT_LIST,
             helio_mesh_api::MESH_VERTICES.name(),
             helio_mesh_api::MESH_INDICES.name(),
             helio_mats::MATERIALS.name(),
@@ -303,7 +334,7 @@ impl RenderPass for SunRayPass {
     }
 
     fn writes(&self) -> &'static [&'static str] {
-        &[DIRECTIONAL_VISIBILITY]
+        &[DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS]
     }
 
     fn declare_frame_demands(
@@ -420,7 +451,10 @@ impl RenderPass for SunRayPass {
                             | wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
                     })
-                    .create_view(&Default::default()),
+                    .create_view(&wgpu::TextureViewDescriptor {
+                        dimension: Some(wgpu::TextureViewDimension::D2Array),
+                        ..Default::default()
+                    }),
             });
         }
         let Some(image) = image.as_ref() else {
@@ -434,8 +468,16 @@ impl RenderPass for SunRayPass {
         ctx.write_buffer(
             &self.params,
             16,
-            bytemuck::bytes_of(&[u32::from(prior.is_some()), u32::from(transmission.is_some())]),
+            bytemuck::bytes_of(&[
+                u32::from(prior.is_some()),
+                u32::from(transmission.is_some()),
+            ]),
         );
+        let lights_buf = ctx
+            .scene_buffers
+            .get(pulsar_scenedb::gpu::BufferKey::of(LIGHT_LIST))
+            .map(|handle| &handle.buffer)
+            .unwrap_or(&self.no_rows);
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -464,11 +506,17 @@ impl RenderPass for SunRayPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 7,
-                        resource: transmission
-                            .unwrap_or(&self.no_rows)
-                            .as_entire_binding(),
+                        resource: transmission.unwrap_or(&self.no_rows).as_entire_binding(),
                     },
                     view_entry(8, &image.view),
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: lights_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: self.dir_vis_lights.as_entire_binding(),
+                    },
                 ],
             },
         );
@@ -479,7 +527,11 @@ impl RenderPass for SunRayPass {
                 .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(name))
                 .map(|buffer| (*buffer).clone())
         };
-        let pool = |key: helio_core::BufferKey| ctx.scene_buffers.get(key).map(|handle| handle.buffer.clone());
+        let pool = |key: helio_core::BufferKey| {
+            ctx.scene_buffers
+                .get(key)
+                .map(|handle| handle.buffer.clone())
+        };
         let meshes = [
             named(helio_mesh_api::RAY_INSTANCES),
             pool(helio_mesh_api::MESH_VERTICES.key()),
@@ -550,6 +602,11 @@ impl RenderPass for SunRayPass {
             // (`write_texture_binding`), as every pass that publishes a view
             // it owns does.
             frame.write_texture_binding(DIRECTIONAL_VISIBILITY, &image.view, self.name());
+            frame.write_buffer_binding(
+                DIRECTIONAL_VISIBILITY_LIGHTS,
+                &self.dir_vis_lights,
+                self.name(),
+            );
         }
     }
 }
@@ -568,10 +625,12 @@ pub fn shader_source(binding: helio_mats::MaterialBindingConfig) -> String {
 }
 
 /// What the shader resolves (`//!use` markers).
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     RAY_TRANSMISSION_SNIPPET,
     helio_frame_api::rays::stream::SNIPPET,
+    helio_light_api::LIGHT_LIST_SNIPPET,
     helio_mesh_api::RAY_ROWS_SNIPPET,
+    helio_mesh_api::MESH_VERTEX_DECODE_SNIPPET,
     helio_mesh_api::RAY_SURFACE_SNIPPET,
     helio_mesh_api::RAY_CUT_OUT_SNIPPET,
 ];
@@ -588,13 +647,18 @@ fn enabled(env: &BuildEnv<'_>) -> Option<ShadowSettings> {
     // The deferred lighting is what takes the term as the sun's shadow, and a
     // capture's view (a reflection, a mirror) shares neither its sun nor its
     // pixels.
-    (settings.sun_mode.traces(env.device)
+    (settings.sun_mode == SunMode::Rays
+        && helio_feature_api::ray_queries_supported(env)
         && lighting_model(env) == Some(model::DEFERRED)
         && helio_frame_api::view::view_of(env).is_primary())
     .then_some(settings)
 }
 
 fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
+    if build.env.shared(DirectInfiniteActive::default).get() {
+        build.env.shared(crate::SunTraced::default).set(true);
+        return Ok(());
+    }
     let Some(settings) = enabled(build.env) else {
         return Ok(());
     };
@@ -607,7 +671,11 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
             settings.sun_ray_cut_outs,
         )
         .with_sun_traced(traced)
-        .with_range(settings.sun_ray_range, settings.sun_far_cover, settings.sun_volume_shadows)
+        .with_range(
+            settings.sun_ray_range,
+            settings.sun_far_cover,
+            settings.sun_volume_shadows,
+        )
         .with_cover_from(settings.sun_far_cover_from),
     ));
     Ok(())
@@ -622,7 +690,7 @@ pub(crate) fn node() -> NodeDescriptor {
         "Traces rays from each surface to the sun disk against the frame acceleration structure: the primary sun shadow, exact at every distance. Builds nothing unless the sun shadow mode is rays and the device has ray queries.",
         build,
     )
-    .in_slot(Slot::LightingInputs, -20)
+    .in_slot(Slot::LightingInputs, 2)
 }
 
 #[cfg(test)]

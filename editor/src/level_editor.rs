@@ -58,7 +58,7 @@ pub struct MenuLight {
 }
 
 /// The Create menu's lights.
-pub const MENU_LIGHTS: [MenuLight; 3] = [
+pub const MENU_LIGHTS: [MenuLight; 4] = [
     MenuLight {
         id: "light_point",
         menu_label: || rust_i18n::t!("LevelEditor.Create.PointLight").to_string(),
@@ -77,7 +77,29 @@ pub const MENU_LIGHTS: [MenuLight; 3] = [
         order: 120,
         create: |state| menu_light(state, "Directional Light", Shape::Directional),
     },
+    MenuLight {
+        id: "light_rect",
+        menu_label: || rust_i18n::t!("LevelEditor.Create.RectLight").to_string(),
+        order: 130,
+        create: add_rect_light,
+    },
 ];
+
+/// The Create menu's rect light: a one-sided metre square, enabled, at the
+/// origin.
+fn add_rect_light(state: &mut LevelEditorState) -> CommandResult {
+    let mut light = LightComponent::default();
+    light.general.enabled = true;
+    light.general.light_type = Shape::Area;
+    light.attenuation.area_shape = lights_component::AreaShape::Rect;
+    add_object(
+        state,
+        "Rect Light",
+        ObjectType::Empty,
+        Transform::default(),
+        vec![TypedComponent::new(light)],
+    )
+}
 
 // ── Environment mixer ───────────────────────────────────────────────────────
 

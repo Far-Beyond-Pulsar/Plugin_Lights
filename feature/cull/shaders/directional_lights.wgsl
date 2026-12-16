@@ -14,13 +14,10 @@ fn cs_directional_lights() {
         if light_is_sun(light) {
             directional.lights[count] = DirectionalLight(
                 vec4<f32>(-normalize(light.direction_outer.xyz), 1.0),
-                // w: the shadow's penumbra, the tangent of the sun's angular
-                // radius (`ShadowLight::penumbra`); -1 for a sun that casts
-                // no shadow.
-                vec4<f32>(light.color_intensity.rgb * light.color_intensity.w,
-                          select(-1.0, max(light.inner_angle, 0.0), light_casts_shadows(light))),
+                vec4<f32>(light.color_intensity.rgb * light.color_intensity.w, bitcast<f32>(i + 1u)),
+                // The disc's angular radius is the light's shape.
                 vec4<f32>(
-                    light.flare_scale,
+                    light.shape.y,
                     light.flare_intensity,
                     f32(light.flare_type),
                     f32(light.flare_enabled),

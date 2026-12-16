@@ -1,21 +1,32 @@
 //! The lights' sampler on a real device: a light batch sampled through the
 //! frame's contract (`light_samples::sample`, the sampler offered as a kind
-//! offers it), its rows read back and checked against a brute-force sum over
-//! every light computed on the GPU with the same `light_incidence` the
-//! sampler and the deferred lighting call.
+//! offers it, the frame's light tree as Helio's presets offer it), its rows
+//! read back and checked against a brute-force sum over every light computed
+//! on the GPU with the same `light_incidence` the sampler and the deferred
+//! lighting call.
 //!
 //! - **Unbiased**: at each point, the mean over N samples of
 //!   `light_sample_radiance * max(n.l, 0)` converges to the sum over all
 //!   lights of `light_incidence * max(n.l, 0)`. Tolerance: five standard
 //!   errors of the mean (the samples' own spread over sqrt(N)), plus 1e-4 of
-//!   the sum for f32 and the samples' packing.
+//!   the sum for f32 and the samples' packing. At 48 lights about the eye,
+//!   and at 10,000 and 100,000 lights over 50 km (cities, the roads between
+//!   them, floodlights), at points in a city, at its edge, between cities and
+//!   tens of kilometres from the eye: the choice has no extent.
 //! - **Delta lights**: every sample's density is 0 (point, spot and
 //!   directional lights are deltas); a point no light reaches gets none.
 //! - **Spaces**: a point of one coordinate space is lit only by its space's
 //!   lights (and a query of every space by all), as the deferred lighting
 //!   matches them.
 //! - **Sides**: a light behind a one-sided point is never chosen.
+//! - **"At" queries**: a query naming a drawn sample's light and point
+//!   (`QUERY_AT`) is answered at that point: at the draw's receiver with the
+//!   draw's direction, distance and density, its radiance the draw's
+//!   carried into the light's own measure (`L cos_l / d^2` for a surface, `L`
+//!   for a sun's disc); from another receiver at the same place; a light no
+//!   longer in the list, a cleared row.
 
+use helio_frame_api::sampling::hash;
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
@@ -26,10 +37,11 @@ use helio_core::{
 };
 use helio_feature_api::{BuildEnv, FrameDesc, NodeBuild};
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightBatchBuffers, LightQuery, LightSample, QUERY_ANY_SIDE,
+    self, LightBatch, LightBatchBuffers, LightQuery, LightSample, QUERY_ANY_SIDE, QUERY_AT,
+    QUERY_NO_DIRECT_INFINITE,
 };
-use helio_frame_api::rays::stream::{pack_unit, unpack_unit, StreamHeader};
-use helio_light_api::GpuLight;
+use helio_frame_api::rays::stream::{self, pack_unit, unpack_unit, StreamHeader};
+use helio_light_api::{DirectSettings, GpuLight};
 
 struct Gpu {
     device: Arc<wgpu::Device>,
@@ -41,8 +53,17 @@ fn gpu() -> Option<&'static Gpu> {
     GPU.get_or_init(|| {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        // The adapter's limits, as the engine's device asks for them (a batch
+        // past 4 M rows binds more than WebGPU's baseline 128 MiB).
+        let limits = adapter.limits();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_buffer_size: limits.max_buffer_size.min(u32::MAX as u64),
+                ..limits
+            },
+            ..Default::default()
+        }))
+        .ok()?;
         Some(Gpu {
             device: Arc::new(device),
             queue: Arc::new(queue),
@@ -68,12 +89,6 @@ fn read<T: bytemuck::Pod>(gpu: &Gpu, buffer: &wgpu::Buffer) -> Vec<T> {
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
     bytemuck::cast_slice(&staging.slice(..).get_mapped_range().unwrap()).to_vec()
-}
-
-fn hash(mut x: u32) -> u32 {
-    x = x.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
-    x = ((x >> ((x >> 28) + 4)) ^ x).wrapping_mul(277_803_737);
-    (x >> 22) ^ x
 }
 
 /// A point of the test: where, its normal, its space (the ray encoding),
@@ -162,6 +177,7 @@ const BRUTE: &str = r#"
 //!use light_incidence
 //!use frame_sky
 //!use frame_ray_stream
+//!use frame_hash
 //!use frame_light_samples
 @group(0) @binding(0) var<storage, read> lights: array<GpuLight>;
 @group(0) @binding(1) var<storage, read> points: array<LightQuery>;
@@ -304,6 +320,31 @@ fn sample(
             rows.push(query(p, hash(n ^ 0x51ed_270b), hash(n ^ 0x2c1b_3c6d)));
         }
     }
+    let out = answer(gpu, lights, &rows, eye);
+    let firsts: Vec<LightQuery> = points.iter().map(|p| query(p, 0, 0)).collect();
+    let brute = brute_force(gpu, &out.1, &firsts, eye);
+    (out.0, brute)
+}
+
+/// Answers the light batch `rows` among `lights`, the eye at `eye`, through
+/// the frame's contract: the rows, and the lights' buffer.
+fn answer(
+    gpu: &'static Gpu,
+    lights: &[GpuLight],
+    rows: &[LightQuery],
+    eye: Vec3,
+) -> (Vec<LightSample>, wgpu::Buffer) {
+    answer_with_direct(gpu, lights, rows, eye, None)
+}
+
+fn answer_with_direct(
+    gpu: &'static Gpu,
+    lights: &[GpuLight],
+    rows: &[LightQuery],
+    eye: Vec3,
+    direct: Option<DirectSettings>,
+) -> (Vec<LightSample>, wgpu::Buffer) {
+    let rows = rows.to_vec();
     let batch = LightBatch::new("test_lights", rows.len() as u32);
     let buffers = LightBatchBuffers::new(&gpu.device, &batch);
     let samples_buffer = buffers.samples.clone();
@@ -334,6 +375,10 @@ fn sample(
         true,
     );
     light_samples::offer(&mut env, helio_pass_light_sampler::sampler());
+    light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
+    if let Some(direct) = direct {
+        env.insert_setting(direct);
+    }
     let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
     graph.add_pass(Box::new(Queries {
         batch,
@@ -408,9 +453,7 @@ fn sample(
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
     let out = read::<LightSample>(gpu, &samples_buffer);
-    let firsts: Vec<LightQuery> = points.iter().map(|p| query(p, 0, 0)).collect();
-    let brute = brute_force(gpu, &light_buffer, &firsts, eye);
-    (out[..rows.len()].to_vec(), brute)
+    (out[..rows.len()].to_vec(), light_buffer)
 }
 
 fn point_light(at: Vec3, color: Vec3, intensity: f32, range: f32) -> GpuLight {
@@ -457,7 +500,7 @@ fn estimate(rows: &[LightSample], point: &Point) -> (Vec3, Vec3) {
     let mut sum = [0.0f64; 3];
     let mut sq = [0.0f64; 3];
     for s in rows {
-        let c = s.contribution();
+        let c = s.radiance;
         let dir = Vec3::from(unpack_unit(s.dir));
         let cosine = if point.any_side {
             1.0
@@ -492,14 +535,13 @@ fn check(rows: &[LightSample], brute: &[Vec3], points: &[Point], samples: usize)
         for s in rows {
             // Every light here is a delta light.
             assert_eq!(s.pdf, 0.0);
-            assert_eq!(s.pdf(), 0.0);
         }
     }
 }
 
-/// Many lights of many ranges (some past the grid's finest levels, some
-/// past all of them, a spot, two suns), points inside and outside the grid:
-/// the mean of the samples converges to the sum.
+/// Many lights of many ranges (from 0.6 m to 900 m, a spot, two suns),
+/// points near the eye and 1.7 km from it: the mean of the samples converges
+/// to the sum.
 #[test]
 fn the_samples_are_unbiased_against_the_sum_of_every_light() {
     let Some(gpu) = gpu() else { return };
@@ -516,7 +558,7 @@ fn the_samples_are_unbiased_against_the_sum_of_every_light() {
         let color = Vec3::new(1.0, 0.5 + 0.5 * (f * 0.9).sin().abs(), 0.3);
         lights.push(point_light(at, color, 5.0 + f, range));
     }
-    // Past every level: a global.
+    // A light of long range, far from the others.
     lights.push(point_light(
         Vec3::new(400.0, 50.0, 0.0),
         Vec3::ONE,
@@ -550,7 +592,7 @@ fn the_samples_are_unbiased_against_the_sum_of_every_light() {
             Vec3::new(18.0, 3.0, -15.0),
             Vec3::new(-1.0, 0.0, 0.2).normalize(),
         ),
-        // Outside the finest levels, and outside every level.
+        // 150 m and 1.7 km from the eye.
         (Vec3::new(150.0, 2.0, 40.0), Vec3::Y),
         (Vec3::new(1500.0, 0.0, -900.0), Vec3::Y),
     ]
@@ -647,4 +689,433 @@ fn a_point_is_lit_by_the_lights_of_its_space() {
     assert!(mean(0).z == 0.0 && mean(0).x > 0.0, "{}", mean(0));
     assert!(mean(1).x == 0.0 && mean(1).z > 0.0, "{}", mean(1));
     assert!(mean(2).x > 0.0 && mean(2).z > 0.0, "{}", mean(2));
+}
+
+/// A shaped light of the lights' list (`LightShape`'s number `kind`).
+fn shaped(
+    kind: u32,
+    at: Vec3,
+    axis: Vec3,
+    tangent: Vec3,
+    shape: [f32; 3],
+    intensity: f32,
+) -> GpuLight {
+    GpuLight {
+        position_range: [at.x, at.y, at.z, 100.0],
+        direction_outer: [axis.x, axis.y, axis.z, 0.0],
+        color_intensity: [1.0, 1.0, 1.0, intensity],
+        shadow_index: u32::MAX,
+        light_type: 3,
+        shape: [kind as f32, shape[0], shape[1], shape[2]],
+        tangent: [tangent.x, tangent.y, tangent.z, 0.0],
+        ..Default::default()
+    }
+}
+
+/// A drawn sample's point asked again ("at" queries): at the draw's own
+/// receiver the answer is the draw in the light's measure; from another
+/// receiver the same place; for a light gone from the list, nothing.
+#[test]
+fn an_at_query_answers_the_drawn_point() {
+    let Some(gpu) = gpu() else { return };
+    let down = Vec3::NEG_Y;
+    let mut disc_sun = sun(Vec3::new(0.3, -1.0, 0.2).normalize(), 4.0);
+    disc_sun.shape[1] = 3.0f32.to_radians();
+    let lights = vec![
+        // A rect, a sphere, a tube, a sun with a disc, a point light.
+        shaped(
+            1,
+            Vec3::new(0.0, 3.0, 0.0),
+            down,
+            Vec3::X,
+            [0.0, 1.5, 0.8],
+            40.0,
+        ),
+        shaped(
+            0,
+            Vec3::new(2.0, 2.5, 1.0),
+            down,
+            Vec3::ZERO,
+            [0.3, 0.0, 0.0],
+            30.0,
+        ),
+        shaped(
+            3,
+            Vec3::new(-2.0, 2.0, 0.5),
+            down,
+            Vec3::Z,
+            [0.08, 1.2, 0.0],
+            30.0,
+        ),
+        disc_sun,
+        point_light(Vec3::new(0.5, 2.0, -1.5), Vec3::ONE, 20.0, 30.0),
+    ];
+    let here = Vec3::ZERO;
+    let there = Vec3::new(0.4, 0.1, -0.3);
+    let query = |at: Vec3, pick: u32, random: u32, space: u32| LightQuery {
+        position: at.to_array(),
+        width: 0.0,
+        normal: pack_unit([0.0, 1.0, 0.0]),
+        random,
+        pick,
+        space,
+    };
+    let draws: Vec<LightQuery> = (0..4096u32)
+        .map(|n| query(here, hash(n ^ 0x7f4a_7c15), hash(n ^ 0x1b87_3593), 0))
+        .collect();
+    let (drawn, _) = answer(gpu, &lights, &draws, here);
+    let kept: Vec<LightSample> = drawn.into_iter().filter(|s| s.found()).collect();
+    assert!(kept.len() > 3500, "{} of 4096 drawn", kept.len());
+    let at = |from: Vec3, s: &LightSample| query(from, s.light, s.point, QUERY_AT);
+    let mut asks: Vec<LightQuery> = kept.iter().map(|s| at(here, s)).collect();
+    asks.extend(kept.iter().map(|s| at(there, s)));
+    let (answers, _) = answer(gpu, &lights, &asks, here);
+    let (same, other) = answers.split_at(kept.len());
+    let mut by_light = [0usize; 5];
+    let mut seen_there = 0;
+    // The largest relative miss of an answer's radiance, per light, and the
+    // largest share of its derived bound it takes (below).
+    let mut worst = [(0.0f32, 0.0f32); 5];
+    for ((s, a), b) in kept.iter().zip(same).zip(other) {
+        let row = (s.light & 0x0fff_ffff) as usize;
+        by_light[row] += 1;
+        assert_eq!(
+            (a.light, a.point),
+            (s.light, s.point),
+            "an answer names what it was asked"
+        );
+        let dir = Vec3::from(unpack_unit(s.dir));
+        assert!(Vec3::from(unpack_unit(a.dir)).dot(dir) > 1.0 - 1e-6);
+        assert!(
+            (a.pdf - s.pdf).abs() <= 1e-4 * s.pdf,
+            "light {row}: density {} against {}",
+            a.pdf,
+            s.pdf
+        );
+        let infinite = s.distance >= 1e29;
+        // What a unit of solid angle holds of the light's measure there.
+        // The GPU answers at the point the word names exactly (the draw
+        // evaluated at the decoded word, the "at" row decodes the same word),
+        // so the two GPU sides differ by f32 rounding only. The CPU's measure
+        // is read at the place the *packed* direction names: `pack_unit`
+        // (octahedral, 16 bits an axis) is within e = 5e-5 radians of the
+        // direction (its largest error, 4.8e-5, is at the octahedron's
+        // folds), so the place is within `d e` of the true one, and on a
+        // curved shape of radius r the normal there is within `d e / r`
+        // radians of the true normal; the cosine `n . -dir` also takes the
+        // direction's own error e. Its change is at most `(d / r + 1) e`
+        // times the sine, so its relative error at most `(d / r + 1) e /
+        // cos_l`. A flat shape's normal is exact: only `e tan` remains, under
+        // 2e-5 for this rect. 2e-3 is the slack for f32 rounding.
+        let mut packing = 0.0;
+        let measure = if infinite || s.pdf == 0.0 {
+            1.0
+        } else {
+            assert!((a.distance - s.distance).abs() <= 1e-4 * s.distance);
+            let y = here + dir * s.distance;
+            let light = &lights[row];
+            let c = Vec3::from_slice(&light.position_range[..3]);
+            let normal = match row {
+                0 => Vec3::NEG_Y,
+                1 => (y - c).normalize(),
+                _ => {
+                    // The tube along z: its cylinder's normal or a cap's.
+                    let along = (y - c).z;
+                    let end = c + Vec3::Z * along.clamp(-0.6, 0.6);
+                    (y - end).normalize()
+                }
+            };
+            let cos_l = normal.dot(-dir);
+            let radius = [f32::INFINITY, 0.3, 0.08][row.min(2)];
+            packing = (s.distance / radius + 1.0) * 5e-5 / cos_l;
+            cos_l / (s.distance * s.distance)
+        };
+        // The draw's radiance over the whole choice times its density is
+        // the light's radiance along the ray (a delta's: its incidence over
+        // the tree's probability, which the answer does not divide out).
+        if s.pdf > 0.0 {
+            for k in 0..3 {
+                let expected = s.radiance[k] * s.pdf * measure;
+                let miss = (a.radiance[k] - expected).abs() / expected;
+                let bound = 2e-3 + packing;
+                worst[row].0 = worst[row].0.max(miss);
+                worst[row].1 = worst[row].1.max(miss / bound);
+            }
+        } else {
+            assert!(a.radiance[0] > 0.0 && a.radiance[0] <= s.radiance[0] * 1.0001);
+        }
+        if b.found() {
+            seen_there += 1;
+            let place = |from: Vec3, r: &LightSample| {
+                let d = Vec3::from(unpack_unit(r.dir));
+                if infinite {
+                    d
+                } else {
+                    from + d * r.distance
+                }
+            };
+            let gap = (place(there, b) - place(here, s)).length();
+            let tolerance = if infinite { 1e-4 } else { 3e-4 * s.distance };
+            assert!(
+                gap <= tolerance,
+                "light {row}: from another receiver {gap} m away"
+            );
+        }
+    }
+    println!(
+        "drawn by light {by_light:?}, {seen_there} of {} seen from the other receiver; \
+         largest relative miss and share of its bound by light {worst:?}",
+        kept.len()
+    );
+    assert!(
+        worst.iter().all(|&(_, share)| share <= 1.0),
+        "an answer's radiance past its bound: {worst:?}"
+    );
+    assert!(
+        by_light.iter().all(|&n| n > 50),
+        "every light is drawn: {by_light:?}"
+    );
+    assert!(seen_there * 10 > kept.len() * 8);
+    // A light gone (its row cleared): its points answer nothing.
+    let mut gone = lights.clone();
+    gone[0] = bytemuck::Zeroable::zeroed();
+    let asks: Vec<LightQuery> = kept
+        .iter()
+        .filter(|s| s.light & 0x0fff_ffff == 0)
+        .map(|s| at(here, s))
+        .collect();
+    let (answers, _) = answer(gpu, &gone, &asks, here);
+    assert!(
+        answers.iter().all(|a| !a.found()),
+        "a gone light answers nothing"
+    );
+}
+
+/// A uniform number in [0, 1) from the frame's hash of `n`.
+fn uniform01(n: u32) -> f32 {
+    helio_frame_api::sampling::unit(hash(n))
+}
+
+/// `count` lights over 50 km about the eye at the origin: eight cities
+/// (street lights of 20 to 60 m range, a third of them spots pointing down,
+/// within 600 m of each city's centre), lamps along the roads between them,
+/// and 2% floodlights of 2 to 8 km range anywhere. The lights' total power is
+/// fixed: each is fainter as there are more.
+fn spread_lights(count: u32) -> (Vec<GpuLight>, [Vec3; 8]) {
+    let cities: [Vec3; 8] = std::array::from_fn(|k| {
+        let k = k as u32;
+        Vec3::new(
+            (uniform01(k * 7 + 1) - 0.5) * 50_000.0,
+            0.0,
+            (uniform01(k * 7 + 2) - 0.5) * 50_000.0,
+        )
+    });
+    let scale = 1000.0 / count as f32;
+    let mut lights = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let r = |k: u32| uniform01(i.wrapping_mul(0x9e37_79b9) ^ (k * 0x85eb_ca6b));
+        let kind = r(1);
+        let colour = Vec3::new(1.0, 0.7 + 0.3 * r(2), 0.4 + 0.5 * r(3));
+        let light = if kind < 0.02 {
+            let at = Vec3::new(
+                (r(4) - 0.5) * 50_000.0,
+                15.0 + 40.0 * r(5),
+                (r(6) - 0.5) * 50_000.0,
+            );
+            point_light(at, colour, 4.0e7 * scale, 2_000.0 + 6_000.0 * r(7))
+        } else {
+            let city = cities[(r(8) * 8.0) as usize % 8];
+            let at = if kind < 0.85 {
+                // Within a city: a disc of 600 m, denser at its centre.
+                let a = r(9) * std::f32::consts::TAU;
+                let d = 600.0 * r(10) * r(10);
+                city + Vec3::new(a.cos() * d, 5.0 + 3.0 * r(11), a.sin() * d)
+            } else {
+                // Along the road to the next city.
+                let next = cities[((r(8) * 8.0) as usize + 1) % 8];
+                city.lerp(next, r(12)) + Vec3::new(0.0, 6.0, 0.0)
+            };
+            let range = 20.0 + 40.0 * r(13);
+            if r(14) < 0.33 {
+                spot_light(at, Vec3::NEG_Y, 4.0e5 * scale, range, 0.5, 0.8)
+            } else {
+                point_light(at, colour, 3.0e5 * scale, range)
+            }
+        };
+        lights.push(light);
+    }
+    (lights, cities)
+}
+
+/// Points over the 50 km: in a city, at its edge, on the road out of it,
+/// between cities, and far from everything (each tens of kilometres from the
+/// eye at the origin, where an eye-centred structure no longer reaches).
+fn spread_points(lights: &[GpuLight], cities: &[Vec3; 8]) -> Vec<Point> {
+    let up = |at: Vec3| Point {
+        at,
+        normal: Vec3::Y,
+        space: 0,
+        any_side: false,
+    };
+    let mut points = Vec::new();
+    for (k, c) in cities.iter().take(3).enumerate() {
+        points.push(up(*c + Vec3::new(3.0, 0.0, -2.0)));
+        points.push(up(*c + Vec3::new(550.0, 0.0, 0.0)));
+        points.push(up(c.lerp(cities[k + 1], 0.3)));
+        points.push(up(c.lerp(cities[k + 1], 0.5) + Vec3::new(900.0, 0.0, 700.0)));
+    }
+    // Under the brightest floodlight (by its own value), and a wall facing
+    // a city from 1.5 km.
+    let flood = lights
+        .iter()
+        .filter(|l| l.position_range[3] > 1_000.0)
+        .max_by(|a, b| a.color_intensity[3].total_cmp(&b.color_intensity[3]))
+        .expect("the spread has floodlights");
+    let at = Vec3::new(flood.position_range[0], 0.0, flood.position_range[2]);
+    points.push(up(at + Vec3::new(40.0, 0.0, 30.0)));
+    points.push(Point {
+        at: cities[4] + Vec3::new(1_500.0, 10.0, 0.0),
+        normal: Vec3::NEG_X,
+        space: 0,
+        any_side: false,
+    });
+    // A point in a medium, inside a city.
+    points.push(Point {
+        at: cities[5] + Vec3::new(0.0, 20.0, 0.0),
+        normal: Vec3::Y,
+        space: 0,
+        any_side: true,
+    });
+    points
+}
+
+fn spread_case(count: u32) {
+    let Some(gpu) = gpu() else { return };
+    let (lights, cities) = spread_lights(count);
+    let points = spread_points(&lights, &cities);
+    let samples = 8192;
+    let (rows, brute) = sample(gpu, &lights, &points, samples as u32, Vec3::ZERO);
+    check(&rows, &brute, &points, samples);
+    // Every point gets light (a test of the far field, not of black).
+    for (k, b) in brute.iter().enumerate() {
+        assert!(
+            b.max_element() > 0.0,
+            "point {k} at {} gets no light",
+            points[k].at
+        );
+    }
+    // At least half the points are a kilometre from the eye or farther.
+    assert!(points.iter().filter(|p| p.at.length() > 1_000.0).count() * 2 >= points.len());
+}
+
+/// 10,000 lights over 50 km: the mean converges to the sum at every point.
+#[test]
+fn the_samples_are_unbiased_among_ten_thousand_lights_over_fifty_kilometres() {
+    spread_case(10_000);
+}
+
+/// 100,000 lights over 50 km.
+#[test]
+fn the_samples_are_unbiased_among_a_hundred_thousand_lights_over_fifty_kilometres() {
+    spread_case(100_000);
+}
+
+/// A batch past the widest dispatch along x (65,535 workgroups: 4,194,240
+/// rows) is answered whole: its header wraps into y and the tree's choice and
+/// the sampler's evaluation read each row by `ray_stream_row`. Three rows of
+/// y, the last partly filled; every query sees the light.
+#[test]
+fn a_batch_past_the_widest_dispatch_is_answered_whole() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let count = 2 * stream::ROW_GROUPS * stream::GROUP + 1000;
+    assert!(count > 65_535 * stream::GROUP);
+    assert_eq!(StreamHeader::of(count).groups, [stream::ROW_GROUPS, 3, 1]);
+    let light = point_light(Vec3::new(0.0, 4.0, 0.0), Vec3::ONE, 100.0, 50.0);
+    let rows: Vec<LightQuery> = (0..count)
+        .map(|n| LightQuery {
+            position: [
+                (n % 1024) as f32 * 0.01 - 5.0,
+                0.0,
+                (n / 1024 % 1024) as f32 * 0.01 - 5.0,
+            ],
+            width: 0.0,
+            normal: pack_unit([0.0, 1.0, 0.0]),
+            random: hash(n ^ 0x51ed_270b),
+            pick: hash(n ^ 0x2c1b_3c6d),
+            space: 0,
+        })
+        .collect();
+    let (out, _) = answer(gpu, &[light], &rows, Vec3::ZERO);
+    assert_eq!(out.len(), count as usize);
+    let missing: Vec<usize> = (0..out.len()).filter(|&i| !out[i].found()).collect();
+    assert!(
+        missing.is_empty(),
+        "{} of {count} rows unanswered, the first {:?}",
+        missing.len(),
+        &missing[..missing.len().min(8)]
+    );
+}
+
+/// When `DirectSettings` budgets `B = 1` infinite light, the brightest
+/// infinite light (`row 1`) receives `LIGHT_RECORD_DIRECT_INFINITE` while the
+/// dimmer infinite light (`row 0`) and local light (`row 2`) do not. Queries
+/// carrying `QUERY_NO_DIRECT_INFINITE` skip only `row 1`, whereas normal
+/// queries still draw from all three.
+#[test]
+fn query_no_direct_infinite_skips_budgeted_infinite_lights_only() {
+    let Some(gpu) = gpu() else { return };
+    let lights = vec![
+        sun(Vec3::new(0.2, -1.0, 0.0).normalize(), 4.0), // row 0: dimmer sun
+        sun(Vec3::new(-0.2, -1.0, 0.0).normalize(), 12.0), // row 1: brightest sun -> budgeted
+        point_light(Vec3::new(0.0, 2.0, 0.0), Vec3::ONE, 20.0, 10.0), // row 2: local
+    ];
+    let direct = DirectSettings {
+        enabled: true,
+        infinite_budget: 1,
+        ..Default::default()
+    };
+    let n_queries = 512u32;
+    let make_queries = |extra_space: u32| -> Vec<LightQuery> {
+        (0..n_queries)
+            .map(|i| LightQuery {
+                position: [0.0, 0.0, 0.0],
+                width: 0.0,
+                normal: pack_unit([0.0, 1.0, 0.0]),
+                random: hash(i ^ 0x1357_2468),
+                pick: hash(i ^ 0x2468_1357),
+                space: extra_space,
+            })
+            .collect()
+    };
+    let (filtered, _) = answer_with_direct(
+        gpu,
+        &lights,
+        &make_queries(QUERY_NO_DIRECT_INFINITE),
+        Vec3::ZERO,
+        Some(direct),
+    );
+    let mut seen_filtered = [0usize; 3];
+    for s in &filtered {
+        assert!(s.found());
+        seen_filtered[(s.light & 0x0fff_ffff) as usize] += 1;
+    }
+    assert_eq!(seen_filtered[1], 0, "budgeted sun row 1 was not skipped");
+    assert!(seen_filtered[0] > 0, "unbudgeted sun row 0 should remain");
+    assert!(seen_filtered[2] > 0, "local light row 2 should remain");
+
+    let (unfiltered, _) =
+        answer_with_direct(gpu, &lights, &make_queries(0), Vec3::ZERO, Some(direct));
+    let mut seen_unfiltered = [0usize; 3];
+    for s in &unfiltered {
+        assert!(s.found());
+        seen_unfiltered[(s.light & 0x0fff_ffff) as usize] += 1;
+    }
+    assert!(
+        seen_unfiltered[1] > 0,
+        "normal queries must still sample row 1"
+    );
+    assert!(seen_unfiltered[0] > 0);
+    assert!(seen_unfiltered[2] > 0);
 }

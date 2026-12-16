@@ -29,18 +29,19 @@ fn deferred_light_pass_type_name_contains_pass() {
 //   light_count: u32,        // 4
 //   ambient_intensity: f32,  // 4  → row-1 = 16 bytes
 //   ambient_color: [f32;4],  // 16 → row-2
-//   csm_splits: [f32;4],     // 16 → row-3
 //   debug_mode: u32,                 // 4
 //   num_tiles_x: u32,                // 4
 //   reflection_capture_count: u32,   // 4
-//   enable_reflections: u32,         // 4  → row-4 = 16 bytes
+//   enable_reflections: u32,         // 4  → row-3 = 16 bytes
 //   enable_env_reflections: u32,     // 4
 //   measured_lighting_ms: f32,       // 4
 //   pixel_count: u32,                // 4
-//   contact_reach: f32,              // 4  → row-5 = 16 bytes
+//   contact_reach: f32,              // 4  → row-4 = 16 bytes
 //   unlit_albedo: u32,               // 4
-//   _pad: [u32; 3],                  // 12 → row-6 = 16 bytes
-// }                                  // Total = 96 bytes
+//   sun_traced: u32,                 // 4
+//   leaf_transmission_lobe: u32,     // 4
+//   _pad: u32,                       // 4  → row-5 = 16 bytes
+// }                                  // Total = 80 bytes
 
 #[test]
 fn deferred_globals_row1_scalar_fields_are_16_bytes() {
@@ -72,22 +73,22 @@ fn deferred_globals_last_row_padding_is_16_bytes() {
 }
 
 #[test]
-fn deferred_globals_total_size_is_96_bytes() {
+fn deferred_globals_total_size_is_80_bytes() {
     let row1 = size_of::<u32>() * 2 + size_of::<f32>() * 2; // 16
-    let vec4_rows = 2 * (4 * size_of::<f32>()); // 32
+    let vec4_rows = 4 * size_of::<f32>(); // 16 (ambient_color)
     let scalar_rows = 3 * 4 * size_of::<u32>(); // 48
-    assert_eq!(row1 + vec4_rows + scalar_rows, 96);
+    assert_eq!(row1 + vec4_rows + scalar_rows, 80);
 }
 
 #[test]
 fn deferred_globals_total_is_multiple_of_16() {
     // Uniform buffers must be a multiple of 16 bytes (wgpu / Vulkan / Metal).
-    assert_eq!(96 % 16, 0);
+    assert_eq!(80 % 16, 0);
 }
 
 #[test]
-fn deferred_globals_total_divided_by_16_is_six_rows() {
-    assert_eq!(96 / 16, 6);
+fn deferred_globals_total_divided_by_16_is_five_rows() {
+    assert_eq!(80 / 16, 5);
 }
 
 // ── Individual field sizes ────────────────────────────────────────────────────
@@ -144,8 +145,8 @@ fn csm_splits_fits_in_one_vec4() {
 // ── Uniform buffer wgpu alignment ────────────────────────────────────────────
 
 #[test]
-fn globals_buf_size_96_satisfies_min_uniform_binding_size_multiple() {
+fn globals_buf_size_80_satisfies_min_uniform_binding_size_multiple() {
     // wgpu requires uniform buffer binding offsets to be a multiple of 256,
     // and total size to be a multiple of 16 (WGSL vec4 alignment).
-    assert_eq!(96 % 16, 0);
+    assert_eq!(80 % 16, 0);
 }

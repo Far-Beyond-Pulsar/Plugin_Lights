@@ -5,7 +5,8 @@
 
 use bytemuck::{bytes_of, cast_slice, Zeroable};
 use helio_light_api::{
-    SunOcclusionFrame, SUN_OCCLUSION_FRAME_BYTES, SUN_OCCLUSION_REQUEST_BYTES,
+    SunOcclusionFrame, SunOcclusionRequestHeader, SUN_OCCLUSION_FRAME_BYTES,
+    SUN_OCCLUSION_REQUEST_BYTES, SUN_OCCLUSION_REQUEST_HEADER_BYTES,
 };
 use helio_pass_shadow_matrix::sun_page_requests::{
     SunPageInputs, SunPageRequestParams, SunPageRequests,
@@ -50,7 +51,10 @@ fn frame() -> SunOcclusionFrame {
 
 /// The requests of a 64x64 plane facing the eye, `pixel_scale` m a pixel
 /// per metre of distance: the kernel's bits and the reference's.
-fn requests(pixel_scale: f32) -> (Vec<usize>, Vec<usize>) {
+fn requests_with_header(
+    pixel_scale: f32,
+    header_override: Option<SunOcclusionRequestHeader>,
+) -> (Vec<usize>, Vec<usize>) {
     let (device, queue) = device();
     let frame = frame();
     let bytes = |label, contents: &[u8], usage| {
@@ -76,16 +80,18 @@ fn requests(pixel_scale: f32) -> (Vec<usize>, Vec<usize>) {
         }),
         wgpu::BufferUsages::UNIFORM,
     );
-    let frame_buffer = bytes(
-        "frame",
-        bytes_of(&frame),
-        wgpu::BufferUsages::UNIFORM,
+    let frame_buffer = bytes("frame", bytes_of(&frame), wgpu::BufferUsages::UNIFORM);
+    assert_eq!(
+        std::mem::size_of::<SunOcclusionFrame>() as u64,
+        SUN_OCCLUSION_FRAME_BYTES
     );
-    assert_eq!(std::mem::size_of::<SunOcclusionFrame>() as u64, SUN_OCCLUSION_FRAME_BYTES);
     let pages = bytes("pages", &[0u8; 16], wgpu::BufferUsages::STORAGE);
+    let header = header_override.unwrap_or_else(|| SunOcclusionRequestHeader::for_frame(&frame, 0));
+    let mut request_init = vec![0u8; SUN_OCCLUSION_REQUEST_BYTES as usize];
+    request_init[..SUN_OCCLUSION_REQUEST_HEADER_BYTES as usize].copy_from_slice(bytes_of(&header));
     let requests = bytes(
         "requests",
-        &vec![0u8; SUN_OCCLUSION_REQUEST_BYTES as usize],
+        &request_init,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     );
     let read = device.create_buffer(&wgpu::BufferDescriptor {
@@ -178,9 +184,12 @@ fn requests(pixel_scale: f32) -> (Vec<usize>, Vec<usize>) {
     }
     encoder.copy_buffer_to_buffer(&requests, 0, &read, 0, SUN_OCCLUSION_REQUEST_BYTES);
     queue.submit([encoder.finish()]);
-    read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    read.slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let words: Vec<u32> = cast_slice(&read.slice(..).get_mapped_range().unwrap()).to_vec();
+    let mapped = read.slice(..).get_mapped_range().unwrap();
+    let words: Vec<u32> =
+        cast_slice(&mapped[SUN_OCCLUSION_REQUEST_HEADER_BYTES as usize..]).to_vec();
     let gpu: Vec<usize> = (0..words.len() * 32)
         .filter(|&b| words[b / 32] >> (b % 32) & 1 == 1)
         .collect();
@@ -188,7 +197,10 @@ fn requests(pixel_scale: f32) -> (Vec<usize>, Vec<usize>) {
     let mut cpu = std::collections::BTreeSet::new();
     for y in (0..SIZE).step_by(2) {
         for x in (0..SIZE).step_by(2) {
-            let uv = [(x as f32 + 0.5) / SIZE as f32, (y as f32 + 0.5) / SIZE as f32];
+            let uv = [
+                (x as f32 + 0.5) / SIZE as f32,
+                (y as f32 + 0.5) / SIZE as f32,
+            ];
             let p = [uv[0] * 2.0 - 1.0, 1.0 - uv[1] * 2.0, DEPTH];
             let distance = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
             let facing = (p[2] / distance).abs().clamp(0.2, 1.0);
@@ -212,8 +224,8 @@ fn level_of(bit: usize) -> usize {
 
 #[test]
 fn the_kernel_asks_for_the_pages_the_reference_does_and_footprint_picks_the_level() {
-    let (near_gpu, near_cpu) = requests(0.02);
-    let (far_gpu, far_cpu) = requests(0.5);
+    let (near_gpu, near_cpu) = requests_with_header(0.02, None);
+    let (far_gpu, far_cpu) = requests_with_header(0.5, None);
     for (gpu, cpu) in [(&near_gpu, &near_cpu), (&far_gpu, &far_cpu)] {
         assert!(!cpu.is_empty());
         let missing = cpu.iter().filter(|b| !gpu.contains(b)).count();
@@ -224,6 +236,37 @@ fn the_kernel_asks_for_the_pages_the_reference_does_and_footprint_picks_the_leve
             "gpu {gpu:?} vs cpu {cpu:?}"
         );
     }
-    let levels = |bits: &[usize]| bits.iter().map(|&b| level_of(b)).collect::<std::collections::BTreeSet<_>>();
-    assert!(levels(&near_gpu).iter().max() < levels(&far_gpu).iter().min(), "{:?} {:?}", levels(&near_gpu), levels(&far_gpu));
+    let levels = |bits: &[usize]| {
+        bits.iter()
+            .map(|&b| level_of(b))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert!(
+        levels(&near_gpu).iter().max() < levels(&far_gpu).iter().min(),
+        "{:?} {:?}",
+        levels(&near_gpu),
+        levels(&far_gpu)
+    );
+}
+
+#[test]
+fn mismatched_request_header_drops_marks_instead_of_aliasing() {
+    let mut stale_epoch = SunOcclusionRequestHeader::for_frame(&frame(), 0);
+    stale_epoch.epoch[0] = stale_epoch.epoch[0].wrapping_add(1);
+    let (gpu_epoch, cpu) = requests_with_header(0.02, Some(stale_epoch));
+    assert!(!cpu.is_empty());
+    assert!(
+        gpu_epoch.is_empty(),
+        "stale epoch header wrote bits: {gpu_epoch:?}"
+    );
+
+    let mut shifted_eye = SunOcclusionRequestHeader::for_frame(&frame(), 0);
+    for eye in &mut shifted_eye.eye_pages {
+        eye[0] += 1;
+    }
+    let (gpu_eye, _) = requests_with_header(0.02, Some(shifted_eye));
+    assert!(
+        gpu_eye.is_empty(),
+        "shifted eye_pages header wrote bits: {gpu_eye:?}"
+    );
 }

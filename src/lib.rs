@@ -3,8 +3,8 @@
 //!
 //! The plugin's other crates hold the code: `helio-light-api` (the
 //! contracts other kinds read: the light list, the shadow settings), the
-//! feature crates (`helio-pass-*`: shadow views, light binning, deferred and
-//! light-field lighting, billboards), `helio-light-host`, `lights_component`
+//! feature crates (`helio-pass-*`: shadow views, light binning, the light
+//! sampler, deferred lighting, billboards), `helio-light-host`, `lights_component`
 //! (the light and reflection capture components, the light's source row and
 //! the lights' join) and `lights_editor` (the level editor UI). None of them
 //! registers a contribution; this crate imports them and registers them through its

@@ -84,7 +84,37 @@ pub struct LightSourceRow {
     pub ies_angle_scale: f32,
     #[gpu]
     pub ies_angle_offset: f32,
+    #[gpu]
+    pub shape: [f32; 4],
+    /// The tangent in the light's own space, turned by its rotation offset
+    /// (the join turns it by the owner's rotation, as the direction).
+    #[gpu]
+    pub tangent: [f32; 4],
 }
+
+// Field for field the light list's row: the join reads these rows as
+// `GpuLight`.
+const _: () = {
+    assert!(
+        std::mem::size_of::<LightSourceRow>() == std::mem::size_of::<helio_light_api::GpuLight>()
+    );
+    assert!(
+        std::mem::offset_of!(LightSourceRow, enabled)
+            == std::mem::offset_of!(helio_light_api::GpuLight, _pad)
+    );
+    assert!(
+        std::mem::offset_of!(LightSourceRow, ies_angle_offset)
+            == std::mem::offset_of!(helio_light_api::GpuLight, ies_angle_offset)
+    );
+    assert!(
+        std::mem::offset_of!(LightSourceRow, shape)
+            == std::mem::offset_of!(helio_light_api::GpuLight, shape)
+    );
+    assert!(
+        std::mem::offset_of!(LightSourceRow, tangent)
+            == std::mem::offset_of!(helio_light_api::GpuLight, tangent)
+    );
+};
 
 /// The widest angular radius, in degrees, a directional light's shadow takes.
 pub const MAX_SUN_ANGULAR_RADIUS_DEGREES: f32 = 10.0;
@@ -122,10 +152,12 @@ impl LightSourceRow {
             row.inner_angle = sun_penumbra(light);
         }
         let rotation = light.advanced.rotation_offset.map(f32::to_radians);
-        let local_direction =
-            glam::Quat::from_euler(glam::EulerRot::XYZ, rotation[0], rotation[1], rotation[2])
-                * glam::Vec3::NEG_Y;
-        row.direction_outer[..3].copy_from_slice(&local_direction.to_array());
+        let turn =
+            glam::Quat::from_euler(glam::EulerRot::XYZ, rotation[0], rotation[1], rotation[2]);
+        row.direction_outer[..3].copy_from_slice(&(turn * glam::Vec3::NEG_Y).to_array());
+        row.tangent[..3].copy_from_slice(&(turn * glam::Vec3::X).to_array());
+        row.ies_angle_scale = light.light_function.ies_angle_scale.max(0.05);
+        row.ies_angle_offset = light.light_function.ies_angle_offset;
         if light.emitter_disk.disk_enabled {
             row.flare_enabled = 1;
             row.flare_type = match light.emitter_disk.texture {
@@ -134,12 +166,9 @@ impl LightSourceRow {
                     LIGHT_EMITTER_TEXTURED_DISK
                 }
             };
+            // Its angular radius is the light's shape (`shape.y`), which
+            // the directional lights publish as the disc's.
             row.flare_intensity = 18.0;
-            row.flare_scale = light
-                .emitter_disk
-                .angular_radius_degrees
-                .clamp(0.01, 10.0)
-                .to_radians();
         }
         row.enabled = (row.enabled & !LIGHT_SOURCE_ENABLED_BIT)
             | if light.general.enabled {

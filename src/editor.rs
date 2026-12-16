@@ -43,7 +43,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     // ── Create menu ─────────────────────────────────────────────────────────
 
-    menu_lights!(p; 0, 1, 2);
+    menu_lights!(p; 0, 1, 2, 3);
 
     // ── Environment mixer ───────────────────────────────────────────────────
 

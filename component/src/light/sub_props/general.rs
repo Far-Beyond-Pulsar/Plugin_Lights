@@ -16,8 +16,8 @@ pub struct GeneralLightProps {
     pub enabled: bool,
     #[property(category = "General")]
     pub affects_world: bool,
-    // See `light_type_to_gpu_u32`'s own doc: a genuine semantic remap
-    // (Helio has no Area light type), computed once at mirror-build time.
+    // `helio_light_api::LightType`'s number (`light_type_to_gpu_u32`),
+    // computed once at mirror-build time.
     #[property(category = "General")]
     #[gpu(as = u32, with = light_type_to_gpu_u32)]
     pub light_type: LightType,

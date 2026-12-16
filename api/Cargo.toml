@@ -29,3 +29,9 @@ serde_json = { workspace = true, optional = true }
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }
 glam = { workspace = true }
+# The shape snippets' readers (`tests/layouts.rs`, `tests/shapes_gpu.rs`):
+# the frame's surface, BSDF, sky and hash snippets they are resolved with.
+helio-frame-api = { workspace = true }
+# The closed form's fit (the frame's specular lobe, the table's layout).
+lights_ltc_gen = { path = "../tools/ltc_gen" }
+pollster = "0.4"

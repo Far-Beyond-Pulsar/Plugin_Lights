@@ -37,7 +37,6 @@ const NODES: &[(&str, &str, &str, bool)] = &[
         "DeferredLightPass",
         true,
     ),
-    ("helio.pass.hlfs", "helio.hlfs", "HlfsPass", true),
 ];
 
 /// A pipeline the plugin's nodes are placed in.
@@ -51,34 +50,16 @@ struct Case {
     passes: &'static [&'static str],
 }
 
-const CASES: &[Case] = &[
-    Case {
-        name: "deferred",
-        preset: |_| Preset::Deferred,
-        kinds: &[
-            "helio.pass.shadow_matrix",
-            "helio.pass.light_cull",
-            "helio.pass.deferred_light",
-        ],
-        passes: &["ShadowMatrixPass", "LightCullPass", "DeferredLightPass"],
-    },
-    Case {
-        name: "hlfs",
-        preset: hlfs,
-        kinds: &["helio.pass.shadow_matrix", "helio.pass.hlfs"],
-        passes: &["ShadowMatrixPass", "HlfsPass"],
-    },
-];
-
-/// The light-field pipeline the lights' model brings.
-fn hlfs(registry: &NodeRegistry) -> Preset {
-    helio_frame_api::lighting::registered_models(registry)
-        .into_iter()
-        .flat_map(|model| model.pipelines.iter().copied())
-        .find(|pipeline| pipeline.id == "helio.hlfs")
-        .map(Preset::Model)
-        .expect("the lights register the HLFS pipeline")
-}
+const CASES: &[Case] = &[Case {
+    name: "deferred",
+    preset: |_| Preset::Deferred,
+    kinds: &[
+        "helio.pass.shadow_matrix",
+        "helio.pass.light_cull",
+        "helio.pass.deferred_light",
+    ],
+    passes: &["ShadowMatrixPass", "LightCullPass", "DeferredLightPass"],
+}];
 
 /// The plugin gate is process-wide state and a wgpu device is one at a time
 /// (Pulsar-Native#1647): every test takes this first.

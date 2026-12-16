@@ -17,11 +17,14 @@ pub enum EmitterDiskTexture {
 #[category("Emitter Disk", category_color = "#D5C9FF")]
 #[serde(default)]
 pub struct EmitterDiskProps {
-    /// Draw the light's disk in the sky. Not `enabled`: a light's
-    /// properties are one flat set, and `enabled` is the light's own
-    /// (`GeneralLightProps`).
+    /// Draw the light's disk in the sky, and give a directional light that
+    /// disc as its shape: its light comes from the disc's cone, so what it
+    /// lights is shaded and shadowed by a light of that size. Not `enabled`:
+    /// a light's properties are one flat set, and `enabled` is the light's
+    /// own (`GeneralLightProps`).
     #[property(category = "Emitter Disk")]
     #[serde(alias = "enabled")]
+    #[gpu(as = u32, with = disk_enabled_to_gpu_u32)]
     pub disk_enabled: bool,
     /// Choose the image on the directional light's visible sky disk. The moon
     /// image is bundled from Solar System Scope and licensed CC BY 4.0.
@@ -30,7 +33,22 @@ pub struct EmitterDiskProps {
     /// Angular radius in degrees; changing this scales both the disk and its
     /// texture. With texture set to None, it scales a solid emitter disk.
     #[property(min = 0.01, max = 10.0, step = 0.01, category = "Emitter Disk")]
+    #[gpu(as = f32, with = disk_radius_to_radians)]
     pub angular_radius_degrees: f32,
+}
+
+fn disk_enabled_to_gpu_u32(enabled: bool) -> u32 {
+    u32::from(enabled)
+}
+
+/// The disc's angular radius as the row's shape holds it: radians, within
+/// the property's range.
+fn disk_radius_to_radians(degrees: f32) -> f32 {
+    if degrees.is_finite() {
+        degrees.clamp(0.01, 10.0).to_radians()
+    } else {
+        0.0
+    }
 }
 
 impl Default for EmitterDiskProps {

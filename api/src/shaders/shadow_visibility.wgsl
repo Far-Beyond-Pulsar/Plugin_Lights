@@ -10,7 +10,7 @@
 // passed): the caller binds `shadow_matrices` (the `shadow_atlas` snippet's),
 // the two atlases and the comparison sampler, then
 //
-//     let face = shadow_map_face(light, p, eye, csm_splits);
+//     let face = shadow_map_face(light, p, eye);
 //     if face < arrayLength(&shadow_matrices) {
 //         let q = shadow_map_query_point(light, face, p, texels);
 //         let proj = shadow_project(shadow_matrices[face].mat, q);
@@ -21,15 +21,16 @@
 // shadowed (a black shell wherever the cascade ends).
 
 // The face of `light`'s maps that holds `p` (frame space; `eye` the view's
-// position): the sun's cascade by distance from the eye (`csm_splits`,
-// `shadow_csm_select`), a point light's cube face toward `p`, a spot light's
-// only face. `LIGHT_NO_SHADOW` for a light without maps.
-fn shadow_map_face(light: GpuLight, p: vec3<f32>, eye: vec3<f32>, csm_splits: vec4<f32>) -> u32 {
+// position): the sun's cascade by distance from the eye (`shadow_csm_splits`,
+// `shadow_csm_select`), a point/area light's cube face toward `p`, a spot
+// light's only face. `LIGHT_NO_SHADOW` for a light without maps.
+fn shadow_map_face(light: GpuLight, p: vec3<f32>, eye: vec3<f32>) -> u32 {
     if light.shadow_index == LIGHT_NO_SHADOW { return LIGHT_NO_SHADOW; }
     if light.light_type == LIGHT_DIRECTIONAL {
-        return light.shadow_index + shadow_csm_select(length(p - eye), csm_splits).cascade_a;
+        let splits = shadow_csm_splits(light.shadow_index);
+        return light.shadow_index + shadow_csm_select(length(p - eye), splits).cascade_a;
     }
-    if light.light_type == LIGHT_POINT {
+    if light_shadow_is_cube(light) {
         return light.shadow_index + point_light_face(p - light.position_range.xyz);
     }
     return light.shadow_index;

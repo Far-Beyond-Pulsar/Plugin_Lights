@@ -1,0 +1,1049 @@
+//! The lights' direct pass: direct light at the pixels from every local
+//! light and emitter, by ReSTIR DI over the frame's light contract
+//! (Helio's `docs/architecture/rendering.md`, section 8 part 5, "As built:
+//! step 6"). It names no light kind: the frame's light tree chooses among
+//! every kind's lights and each kind's sampler evaluates its own, a kept
+//! sample is asked for again by an "at" query (its light and its point in
+//! the light's own coordinates), visibility is an occlusion stream every
+//! tracer answers, the receivers are the G-buffer's, reuse goes through the
+//! frame's history and resampling (`frame_reservoir`).
+//!
+//! A frame, a traced texel (`shaders/direct.wgsl`), four passes with the
+//! frame's answers between them:
+//!
+//! 1. [`Stage::Candidates`]: presamples 32 light candidates per depth bucket
+//!    per 8x8 traced screen tile (`direct_tile_presample`: 32 unsplit on warp
+//!    0, 32 + 32 across warps 0 and 1 on depth-split tiles) over conservative
+//!    3D AABB(s) with no normal culling (`light_tree_choose_box`), then draws
+//!    `C` distinct candidates per pixel from the tile's shared-memory table,
+//!    evaluates them inline (`light_evaluate_draw`) over
+//!    `//!use frame_light_evaluate`, resamples them into 1 kept candidate,
+//!    evaluates the previous reservoir's light at `x` (`light_evaluate_at`),
+//!    and writes visibility stream `direct_visibility` (2 rays/traced pixel).
+//! 2. [`Stage::Reuse`]: evaluates temporal "at" answers inline, combines
+//!    candidate + temporal into `current`, selects `k` spatial neighbours and
+//!    writes visibility stream `direct_spatial` (`2k` rays/traced pixel).
+//! 3. [`Stage::Combine`]: evaluates spatial "at" answers inline, combines `own`
+//!    with its neighbours, and writes 1 exact-emission "at" row per traced
+//!    pixel into light batch `direct_exact` (`light_samples::sample`).
+//! 4. [`Stage::Shade`]: shades the diffuse and specular denoiser signals from
+//!    `direct_exact`.
+//!
+//! **What scales with what.** Between stages, a traced texel transfers only
+//! `2 + 2k` occlusion rays and 1 `"at"` row (`direct_exact`: 64 bytes/texel)
+//! regardless of `C` (`4, 8, 16`); candidates and resampling work stay in
+//! registers over `//!use frame_light_evaluate`. Memory: two 36-byte
+//! reservoirs, picks (32 B), texels (48 B), neighbours (16 B), 6 visibility
+//! rays at `k = 2` (288 B), and 1 `direct_exact` row (64 B) = 520 bytes per
+//! traced texel, plus signals.
+//!
+//! **Membership.** The node builds where a sampler answers light batches
+//! and the frame publishes its history, for the primary view; its passes are
+//! members while any sampler holds a light in the scene
+//! (`light_samples::content`).
+
+pub mod infinite;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bytemuck::{Pod, Zeroable};
+use glam::DVec3;
+use helio_core::graph::ResourceBuilder;
+use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_feature_api::{
+    BuildEnv, Feature, FeatureRegistrar, NodeBuild, NodeDescriptor, ParamDesc,
+};
+use helio_frame_api::denoise::{self, Signal, TraceBlock};
+use helio_frame_api::history::{self, Need};
+use helio_frame_api::rays::light_samples::{
+    self, LightBatch, LightBatchBuffers, LightEvaluation, ShaderResourceCounts,
+};
+use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, StreamHeader};
+use helio_frame_api::sampling::HASH_SNIPPET;
+use helio_frame_api::view::view_of;
+use helio_frame_api::{FrameNode, Slot};
+use helio_light_api::DirectSettings;
+
+/// The snippets `direct.wgsl` is built with.
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
+    HASH_SNIPPET,
+    stream::SNIPPET,
+    light_samples::SNIPPET,
+    helio_frame_api::gbuffer::SURFACE_SNIPPET,
+    helio_frame_api::gbuffer::BSDF_SNIPPET,
+    history::SNIPPET,
+    history::SURFACE_STOPS_SNIPPET,
+    history::SURFACE_SEEN_SNIPPET,
+    denoise::IRRADIANCE_SNIPPET,
+    helio_frame_api::reservoir::SNIPPET,
+];
+
+/// A reservoir's bytes (`DirectReservoir`).
+pub const RESERVOIR_BYTES: u64 = 36;
+/// The most neighbours a texel's spatial reuse takes (`DIRECT_MAX_NEIGHBOURS`).
+pub const MAX_NEIGHBOURS: u32 = 4;
+/// The spatial neighbours' radius (traced texels): within the denoiser's
+/// own reach at full history, as GI's gather (its `SPATIAL_RADIUS`).
+pub const SPATIAL_RADIUS: f32 = 3.0;
+/// Traced texels per screen tile side for presampled candidate sets (`DIRECT_TILE_SIDE`).
+pub const TILE_SIDE: u32 = 8;
+/// `vec2<u32>` entries per screen tile in `tile_samples` (`DIRECT_TILE_STRIDE`:
+/// 1 header + 64 presampled `(light, probability)` entries).
+pub const TILE_STRIDE: u64 = 65;
+
+const HAS_PREVIOUS: u32 = 1;
+const REUSE: u32 = 2;
+
+/// Graph keys between the pass's stages.
+const STATE: &str = "direct_state";
+const PICKS: &str = "direct_picks";
+const RESERVOIRS: &str = "direct_reservoirs";
+
+/// The direct pass's diffuse signal (irradiance, with a confidence).
+pub fn diffuse_signal(block: TraceBlock) -> Signal {
+    Signal::irradiance("direct_diffuse", block).with_confidence()
+}
+
+/// The direct pass's specular signal: a lobe-estimate radiance signal
+/// (`RadianceSample::Lobe`, with a confidence). Input 0: rgb demodulated by the
+/// lobe's split-sum albedo and the light's distance; input 1: the light's
+/// direction and confidence.
+pub fn specular_signal(block: TraceBlock) -> Signal {
+    Signal::radiance_lobe("direct_specular", block).with_confidence()
+}
+
+/// `DirectFrame` (`direct.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct GpuDirectFrame {
+    size: [u32; 4],
+    info: [u32; 4],
+    reuse: [f32; 4],
+    forward: [f32; 4],
+    eye: [f32; 4],
+    previous_eye: [f32; 4],
+}
+
+const FRAME_BYTES: u64 = std::mem::size_of::<GpuDirectFrame>() as u64;
+
+/// How the pass runs, from [`DirectSettings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectConfig {
+    pub block: TraceBlock,
+    pub candidates: u32,
+    pub reuse: bool,
+    pub neighbours: u32,
+    pub history: u32,
+    pub infinite_budget: u32,
+}
+
+impl DirectConfig {
+    pub fn of(settings: &DirectSettings) -> Self {
+        Self {
+            block: TraceBlock::of_pixels(settings.block).unwrap_or(TraceBlock::One),
+            candidates: settings.candidates.clamp(1, 32),
+            reuse: settings.reuse,
+            neighbours: settings.neighbours.min(MAX_NEIGHBOURS),
+            history: settings.history.max(1),
+            infinite_budget: settings
+                .infinite_budget
+                .min(helio_light_api::MAX_DIRECTIONAL_LIGHTS as u32),
+        }
+    }
+
+    /// Rays a texel: the visibility stream, the spatial one.
+    fn rays(&self) -> [u32; 2] {
+        [2, 2 * self.neighbours.max(1)]
+    }
+}
+
+/// The pass's exact-emission batch and visibility streams.
+#[derive(Clone, Copy)]
+struct Names {
+    exact: LightBatch,
+    streams: [Stream; 2],
+    diffuse: Signal,
+    specular: Signal,
+}
+
+impl Names {
+    fn new(config: &DirectConfig, traced: u32) -> Self {
+        let rays = config.rays();
+        Self {
+            exact: LightBatch::new("direct_exact", traced),
+            streams: [
+                Stream::new("direct_visibility", RayClass::Occlusion, traced * rays[0]),
+                Stream::new("direct_spatial", RayClass::Occlusion, traced * rays[1]),
+            ],
+            diffuse: diffuse_signal(config.block),
+            specular: specular_signal(config.block),
+        }
+    }
+}
+
+/// The buffers of one traced size.
+struct Buffers {
+    traced: [u32; 2],
+    /// The two reservoir sets: this frame's is `latest`.
+    reservoirs: [wgpu::Buffer; 2],
+    latest: usize,
+    picks: wgpu::Buffer,
+    texels: wgpu::Buffer,
+    neighbours: wgpu::Buffer,
+    tile_samples: wgpu::Buffer,
+    exact: LightBatchBuffers,
+    streams: [StreamBuffers; 2],
+    signals: [wgpu::Texture; 4],
+    views: [wgpu::TextureView; 4],
+    /// The reservoirs hold the previous frame's.
+    primed: bool,
+}
+
+fn storage_buffer(device: &wgpu::Device, label: &str, bytes: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: bytes.max(16),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
+
+impl Buffers {
+    fn new(device: &wgpu::Device, names: &Names, config: &DirectConfig, traced: [u32; 2]) -> Self {
+        let n = traced[0].max(1) * traced[1].max(1);
+        let rays = config.rays();
+        let exact = LightBatchBuffers::new(
+            device,
+            &LightBatch {
+                capacity: n,
+                ..names.exact
+            },
+        );
+        let stream = |k: usize| {
+            StreamBuffers::new(
+                device,
+                &Stream {
+                    capacity: n * rays[k],
+                    ..names.streams[k]
+                },
+            )
+        };
+        let n = u64::from(n);
+        let tiles =
+            u64::from(traced[0].max(1).div_ceil(TILE_SIDE) * traced[1].max(1).div_ceil(TILE_SIDE));
+        let signals = [0, 1, 2, 3].map(|_| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Direct signal"),
+                size: wgpu::Extent3d {
+                    width: traced[0].max(1),
+                    height: traced[1].max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
+        let views = [0, 1, 2, 3].map(|i| signals[i].create_view(&Default::default()));
+        Self {
+            traced,
+            reservoirs: [0, 1]
+                .map(|_| storage_buffer(device, "Direct reservoirs", n * RESERVOIR_BYTES)),
+            latest: 0,
+            picks: storage_buffer(device, "Direct picks", n * 32),
+            texels: storage_buffer(device, "Direct texels", n * 48),
+            neighbours: storage_buffer(
+                device,
+                "Direct neighbours",
+                n * 4 * u64::from(MAX_NEIGHBOURS),
+            ),
+            tile_samples: storage_buffer(device, "Direct tile samples", tiles * TILE_STRIDE * 8),
+            exact,
+            streams: [stream(0), stream(1)],
+            signals,
+            views,
+            primed: false,
+        }
+    }
+}
+
+/// What the stages share: the buffers, the frame's uniform, the bindings.
+struct State {
+    config: DirectConfig,
+    names: Names,
+    buffers: Option<Buffers>,
+    frame: wgpu::Buffer,
+    gpu: GpuDirectFrame,
+    layout: wgpu::BindGroupLayout,
+    evaluation: LightEvaluation,
+    pipelines: [helio_core::shader::DeferredCompute; 6],
+    stand_in: wgpu::TextureView,
+    cache: helio_core::gpu_cache::GpuCache,
+    /// The frame's origin when the view last rendered, its eye then.
+    origin: DVec3,
+    eye: glam::Vec3,
+    /// Widest roughness traced by an indirect-specular layer (e.g. GI
+    /// reflections), or `0.0` when none is active.
+    traced_specular_roughness: f32,
+    stats: helio_core::FrameStats,
+    stat: [helio_core::StatSlot; 2],
+}
+
+/// `direct.wgsl`'s entry points, in the order of [`State::pipelines`].
+const ENTRIES: [&str; 6] = [
+    "direct_tile_presample",
+    "direct_candidates",
+    "direct_temporal",
+    "direct_spatial_rows",
+    "direct_combine",
+    "direct_shade",
+];
+
+fn layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+    let compute = wgpu::ShaderStages::COMPUTE;
+    let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: compute,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let storage =
+        |binding, read_only| buffer(binding, wgpu::BufferBindingType::Storage { read_only });
+    let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: compute,
+        ty: wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    let float = wgpu::TextureSampleType::Float { filterable: false };
+    let mut entries = vec![
+        buffer(0, wgpu::BufferBindingType::Uniform),
+        storage(1, true),
+        texture(2, wgpu::TextureSampleType::Depth),
+    ];
+    entries.extend((3..10).map(|b| texture(b, float)));
+    entries.extend((10..21).map(|b| storage(b, b == 16)));
+    entries.extend((21..25).map(|binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: compute,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: wgpu::TextureFormat::Rgba16Float,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }));
+    entries.push(storage(25, false));
+    entries
+}
+
+impl State {
+    fn new(
+        env: &mut BuildEnv<'_>,
+        config: DirectConfig,
+        names: Names,
+        evaluation: LightEvaluation,
+    ) -> Result<Self, String> {
+        evaluation.check_limits(
+            env.device,
+            ShaderResourceCounts {
+                bind_groups: 2,
+                storage_buffers: 13,
+                uniform_buffers: 1,
+                sampled_textures: 8,
+                storage_textures: 4,
+                samplers: 0,
+            },
+        )?;
+        let traced_specular_roughness =
+            helio_frame_api::lighting::traced_specular::roughness(env);
+        let surface_met = light_samples::surface_met_samplers(env);
+        let device = env.device;
+        let stats = &env.stats;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Direct light"),
+            entries: &layout_entries(),
+        });
+        let source = helio_core::shader::source_text(
+            "Direct light",
+            helio_core::include_wgsl!("../shaders/direct.wgsl"),
+        );
+        let resolved = evaluation.resolve(&source, &SNIPPETS);
+        let module = helio_core::shader::module(device, "Direct light", resolved.as_str());
+        let eval_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Direct light"),
+            bind_group_layouts: &[Some(&layout), Some(evaluation.layout())],
+            immediate_size: 0,
+        });
+        let shade_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Direct shade"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        let shade_constants = [
+            ("DIRECT_SURFACE_MET", f64::from(surface_met)),
+            (
+                "DIRECT_TRACED_SPECULAR_BLEND_FROM",
+                f64::from(helio_frame_api::lighting::traced_specular::BLEND_FROM),
+            ),
+        ];
+        let pipelines = std::array::from_fn(|i| {
+            let entry = ENTRIES[i];
+            let (pipeline_layout, constants) = if entry == "direct_shade" {
+                (&shade_pipeline_layout, &shade_constants[..])
+            } else {
+                (&eval_pipeline_layout, &[][..])
+            };
+            helio_core::shader::create_compute_pipeline_deferred(
+                device,
+                wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(pipeline_layout),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
+                    cache: None,
+                },
+            )
+        });
+        let stand_in = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Direct light no G-buffer target"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        Ok(Self {
+            stat: names.streams.map(|s| s.stat(stats)),
+            config,
+            names,
+            buffers: None,
+            frame: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Direct frame"),
+                size: FRAME_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            gpu: GpuDirectFrame::default(),
+            layout,
+            evaluation,
+            pipelines,
+            stand_in,
+            cache: helio_core::gpu_cache::GpuCache::new(),
+            origin: DVec3::ZERO,
+            eye: glam::Vec3::ZERO,
+            traced_specular_roughness,
+            stats: env.stats.clone(),
+        })
+    }
+
+    /// The frame's sizes, buffers, uniform and the batch's and streams'
+    /// counts (the first stage's `prepare`).
+    fn prepare(&mut self, ctx: &PrepareContext) {
+        self.evaluation.prepare(ctx);
+        let size = [ctx.width.max(1), ctx.height.max(1)];
+        let traced = self.names.diffuse.traced_size(size);
+        if self.buffers.as_ref().is_none_or(|b| b.traced != traced) {
+            self.buffers = Some(Buffers::new(ctx.device, &self.names, &self.config, traced));
+        }
+        let Some(buffers) = self.buffers.as_mut() else {
+            return;
+        };
+        let has_previous = buffers.primed;
+        if has_previous {
+            buffers.latest ^= 1;
+        }
+        // A point of the previous frame's space is this frame's plus the
+        // origin's move back (whole 1024 m steps: exact in f32).
+        let eye = glam::Vec3::from_slice(&ctx.camera_data.position_near[..3]);
+        let previous_eye = if has_previous {
+            self.eye + (self.origin - ctx.world_origin).as_vec3()
+        } else {
+            eye
+        };
+        self.origin = ctx.world_origin;
+        self.eye = eye;
+        let n = traced[0] * traced[1];
+        helio_core::upload::write_buffer(
+            ctx.queue,
+            &buffers.exact.header,
+            0,
+            bytemuck::bytes_of(&StreamHeader::of(n)),
+        );
+        for ((stream, rays), stat) in buffers
+            .streams
+            .iter()
+            .zip(self.config.rays())
+            .zip(self.stat)
+        {
+            stream.set_count(ctx.queue, n * rays);
+            self.stats.add(stat, u64::from(n * rays));
+        }
+        let config = &self.config;
+        let flags = (u32::from(has_previous) * HAS_PREVIOUS) | (u32::from(config.reuse) * REUSE);
+        let p = ctx.camera_data.proj;
+        let forward = ctx.camera_data.forward_far;
+        self.gpu = GpuDirectFrame {
+            size: [size[0], size[1], traced[0], traced[1]],
+            info: [
+                config.block.side(),
+                ctx.frame_num as u32,
+                flags,
+                ctx.camera_data.view_info[3],
+            ],
+            reuse: [
+                config.candidates as f32,
+                config.neighbours as f32,
+                config.history as f32,
+                SPATIAL_RADIUS,
+            ],
+            forward: [
+                forward[0],
+                forward[1],
+                forward[2],
+                2.0 / (p[5].abs().max(1e-12) * size[1] as f32),
+            ],
+            eye: [eye.x, eye.y, eye.z, self.traced_specular_roughness],
+            previous_eye: [
+                previous_eye.x,
+                previous_eye.y,
+                previous_eye.z,
+                f32::from(config.infinite_budget > 0),
+            ],
+        };
+        helio_core::upload::write_buffer(ctx.queue, &self.frame, 0, bytemuck::bytes_of(&self.gpu));
+    }
+
+    /// The stages' `@group(0)` (and `@group(1)` when `with_evaluation` is
+    /// `true`) bind groups this frame, or `None` before the G-buffer and the
+    /// history are there.
+    fn bind(
+        &mut self,
+        ctx: &PassContext,
+        with_evaluation: bool,
+    ) -> Option<(wgpu::BindGroup, Option<wgpu::BindGroup>)> {
+        let buffers = self.buffers.as_ref()?;
+        let group = ctx
+            .registry
+            .get::<helio_core::ViewGroup<'_, 4>>(ResourceKey::new(
+                helio_frame_api::gbuffer::GROUP,
+            ))?;
+        let pixels = ctx
+            .registry
+            .texture_view(ResourceKey::new(history::PIXELS))?;
+        let optional = |name: &'static str| {
+            ctx.registry
+                .texture_view(ResourceKey::new(name))
+                .unwrap_or(&self.stand_in)
+        };
+        let sss = optional(helio_frame_api::gbuffer::SSS);
+        let extra = optional(helio_frame_api::gbuffer::EXTRA);
+        let view = |binding, view| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        };
+        let [v1, v2] = &buffers.streams;
+        let entries = [
+            entry(0, &self.frame),
+            entry(1, ctx.camera),
+            view(2, ctx.depth),
+            view(3, group.views[0]),
+            view(4, group.views[1]),
+            view(5, group.views[2]),
+            view(6, group.views[3]),
+            view(7, sss),
+            view(8, extra),
+            view(9, pixels),
+            entry(10, &buffers.reservoirs[buffers.latest ^ 1]),
+            entry(11, &buffers.reservoirs[buffers.latest]),
+            entry(12, &buffers.picks),
+            entry(13, &buffers.texels),
+            entry(14, &buffers.neighbours),
+            entry(15, &buffers.exact.queries),
+            entry(16, &buffers.exact.samples),
+            entry(17, &v1.rays),
+            entry(18, &v1.hits),
+            entry(19, &v2.rays),
+            entry(20, &v2.hits),
+            view(21, &buffers.views[0]),
+            view(22, &buffers.views[1]),
+            view(23, &buffers.views[2]),
+            view(24, &buffers.views[3]),
+            entry(25, &buffers.tile_samples),
+        ];
+        let g0 = self.cache.bind_group(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("Direct light"),
+                layout: &self.layout,
+                entries: &entries,
+            },
+        );
+        let g1 = with_evaluation.then(|| self.evaluation.bind_group(ctx));
+        Some((g0, g1))
+    }
+}
+
+/// The pass's stages (module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Candidates,
+    Reuse,
+    Combine,
+    Shade,
+}
+
+/// One stage of the direct pass.
+pub struct DirectPass {
+    stage: Stage,
+    state: Arc<Mutex<State>>,
+    /// Whether any sampler holds a light (set by the first stage's
+    /// membership, read by the other stages' member gate).
+    present: Arc<AtomicBool>,
+    content: light_samples::ContentFn,
+    reads: &'static [&'static str],
+    writes: &'static [&'static str],
+    optional_reads: &'static [&'static str],
+    scene_buffers: &'static [&'static str],
+}
+
+impl DirectPass {
+    /// The stage's GPU scope name and pipeline indices.
+    fn scopes(&self) -> &'static [(&'static str, usize)] {
+        match self.stage {
+            Stage::Candidates => &[("Direct: tile presample", 0), ("Direct: candidates", 1)],
+            Stage::Reuse => &[("Direct: temporal", 2), ("Direct: spatial rows", 3)],
+            Stage::Combine => &[("Direct: combine", 4)],
+            Stage::Shade => &[("Direct: shade", 5)],
+        }
+    }
+
+    /// The signals' four textures as the last frame wrote them (diffuse 0
+    /// and 1, specular 0 and 1), a texel a traced block: for tests and tools
+    /// that read them back.
+    pub fn signal_textures(&self) -> Option<[wgpu::Texture; 4]> {
+        let state = self.state.lock().unwrap();
+        state.buffers.as_ref().map(|b| b.signals.clone())
+    }
+
+    /// This frame's reservoirs (`DirectReservoir` rows), for tests.
+    pub fn reservoirs(&self) -> Option<wgpu::Buffer> {
+        let state = self.state.lock().unwrap();
+        state
+            .buffers
+            .as_ref()
+            .map(|b| b.reservoirs[b.latest].clone())
+    }
+
+    pub fn stage(&self) -> Stage {
+        self.stage
+    }
+}
+
+impl RenderPass for DirectPass {
+    fn name(&self) -> &'static str {
+        match self.stage {
+            Stage::Candidates => "DirectCandidates",
+            Stage::Reuse => "DirectReuse",
+            Stage::Combine => "DirectCombine",
+            Stage::Shade => "DirectShade",
+        }
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        self.reads
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        self.writes
+    }
+
+    fn scene_buffers(&self) -> &'static [&'static str] {
+        self.scene_buffers
+    }
+
+    fn declare_resources(&self, builder: &mut ResourceBuilder) {
+        builder.read(helio_frame_api::gbuffer::GROUP);
+        builder.read_optional(helio_frame_api::gbuffer::SSS);
+        builder.read_optional(helio_frame_api::gbuffer::EXTRA);
+        for &name in self.optional_reads {
+            builder.read_optional(name);
+        }
+    }
+
+    fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        if self.stage == Stage::Candidates {
+            let holds = (self.content)(scene);
+            self.present.store(holds, Ordering::Relaxed);
+            return holds;
+        }
+        true
+    }
+
+    fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::graph::RenderSize) {
+        if self.stage == Stage::Candidates {
+            if let Some(buffers) = self.state.lock().unwrap().buffers.as_mut() {
+                buffers.primed = false;
+            }
+        }
+    }
+
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        if self.stage == Stage::Candidates {
+            let mut state = self.state.lock().unwrap();
+            state.buffers = None;
+        }
+    }
+
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        if self.stage == Stage::Candidates {
+            self.state.lock().unwrap().prepare(ctx);
+        }
+        Ok(())
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let mut state = self.state.lock().unwrap();
+        if self.stage == Stage::Candidates {
+            state.cache.end_frame();
+        }
+        let Some((group0, group1)) = state.bind(ctx, self.stage != Stage::Shade) else {
+            return Ok(());
+        };
+        let Some(buffers) = state.buffers.as_ref() else {
+            return Ok(());
+        };
+        let traced = buffers.traced;
+        let groups = [traced[0].div_ceil(8), traced[1].div_ceil(8)];
+        let tile_groups = [traced[0].div_ceil(TILE_SIDE), traced[1].div_ceil(TILE_SIDE)];
+        let mut cmds = ctx.graphics_cmds();
+        if self.stage == Stage::Combine {
+            buffers.exact.clear(&mut cmds);
+        }
+        for &(scope, pipeline) in self.scopes() {
+            let dispatch = if pipeline == 0 { tile_groups } else { groups };
+            ctx.begin_gpu_scope(&mut cmds, scope);
+            {
+                let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(scope),
+                    timestamp_writes: None,
+                });
+                pass.set_bind_group(0, Some(&group0), &[]);
+                if let Some(group1) = group1.as_ref() {
+                    pass.set_bind_group(1, Some(group1), &[]);
+                }
+                pass.set_pipeline(&state.pipelines[pipeline]);
+                pass.dispatch_workgroups(dispatch[0], dispatch[1], 1);
+            }
+            ctx.end_gpu_scope(&mut cmds, scope);
+        }
+        drop(cmds);
+        if self.stage == Stage::Shade {
+            if let Some(buffers) = state.buffers.as_mut() {
+                buffers.primed = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+        let state = self.state.lock().unwrap();
+        let Some(buffers) = state.buffers.as_ref() else {
+            return;
+        };
+        let names = &state.names;
+        let writer = self.name();
+        match self.stage {
+            Stage::Candidates => {
+                buffers.streams[0].publish(&names.streams[0], frame, writer);
+                frame.write_buffer_binding(PICKS, &buffers.picks, writer);
+                frame.write_buffer_binding(STATE, &buffers.texels, writer);
+            }
+            Stage::Reuse => {
+                buffers.streams[1].publish(&names.streams[1], frame, writer);
+                frame.write_buffer_binding(RESERVOIRS, &buffers.reservoirs[buffers.latest], writer);
+            }
+            Stage::Combine => {
+                buffers.exact.publish(&names.exact, frame, writer);
+            }
+            Stage::Shade => {
+                let inputs = names.diffuse.inputs.iter().chain(&names.specular.inputs);
+                for (name, view) in inputs.zip(&buffers.views) {
+                    frame.write_texture_binding(*name, view, writer);
+                }
+            }
+        }
+    }
+}
+
+fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: buffer.as_entire_binding(),
+    }
+}
+
+fn batch_names(batch: &LightBatch) -> [&'static str; 3] {
+    [batch.header, batch.queries, batch.samples]
+}
+
+fn stream_names(stream: &Stream) -> [&'static str; 3] {
+    [stream.header, stream.rays, stream.hits]
+}
+
+/// Adds the direct pass's stages, the occlusion traces, and the final exact-emission
+/// resolve between them (module docs). Builds nothing where no sampler answers or
+/// the frame publishes no history.
+pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result<(), String> {
+    if !settings.enabled
+        || !view_of(build.env).is_primary()
+        || stream::traced_occlusion(build.env) == 0
+    {
+        return Ok(());
+    }
+    let Some(evaluation) = light_samples::evaluation(build.env, 1) else {
+        return Ok(());
+    };
+    if !history::request(build, Need::Pixels)? {
+        log::warn!("the direct pass needs the frame's history, which nothing publishes: off");
+        return Ok(());
+    }
+    let config = DirectConfig::of(settings);
+    if settings.quality == helio_light_api::DirectQuality::Analytic {
+        infinite::build(build, &config)?;
+        build
+            .env
+            .shared(helio_light_api::DirectInfiniteActive::default)
+            .set(true);
+        return Ok(());
+    }
+    let frame = build.env.frame;
+    let signal = diffuse_signal(config.block);
+    let traced = signal.traced_size([frame.internal_width.max(1), frame.internal_height.max(1)]);
+    let names = Names::new(&config, traced[0] * traced[1]);
+    let eval_reads = evaluation.reads();
+    let eval_optional = evaluation.optional_reads();
+    let eval_scene_buffers = evaluation.scene_buffers();
+    let state = Arc::new(Mutex::new(State::new(
+        build.env, config, names, evaluation,
+    )?));
+    let present = Arc::new(AtomicBool::new(false));
+    let content = light_samples::content(build.env);
+    let exact = names.exact;
+    let [v1, v2] = names.streams;
+    let gbuffer = [
+        helio_frame_api::gbuffer::GROUP,
+        helio_frame_api::gbuffer::DEPTH,
+        history::PIXELS,
+    ];
+    let stage = |stage: Stage, reads: &[&'static str], writes: &[&'static str]| {
+        let mut all = gbuffer.to_vec();
+        all.extend_from_slice(reads);
+        if matches!(stage, Stage::Candidates | Stage::Reuse | Stage::Combine) {
+            for &r in eval_reads {
+                if !all.contains(&r) {
+                    all.push(r);
+                }
+            }
+        }
+        let uses_eval = matches!(stage, Stage::Candidates | Stage::Reuse | Stage::Combine);
+        Box::new(DirectPass {
+            stage,
+            state: state.clone(),
+            present: present.clone(),
+            content: content.clone(),
+            reads: helio_frame_api::static_names(&all),
+            writes: helio_frame_api::static_names(writes),
+            optional_reads: if uses_eval { eval_optional } else { &[] },
+            scene_buffers: if uses_eval { eval_scene_buffers } else { &[] },
+        })
+    };
+    let candidates = stage(
+        Stage::Candidates,
+        &[],
+        &[&stream_names(&v1)[..], &[PICKS, STATE]].concat(),
+    );
+    let reuse = stage(
+        Stage::Reuse,
+        &[v1.hits, PICKS, STATE],
+        &[&stream_names(&v2)[..], &[RESERVOIRS]].concat(),
+    );
+    let combine = stage(
+        Stage::Combine,
+        &[v2.hits, RESERVOIRS, STATE, PICKS],
+        &batch_names(&exact),
+    );
+    let outputs: Vec<&'static str> = names
+        .diffuse
+        .inputs
+        .iter()
+        .chain(&names.specular.inputs)
+        .copied()
+        .collect();
+    let shade = stage(
+        Stage::Shade,
+        &[exact.samples, RESERVOIRS, STATE, PICKS],
+        &outputs,
+    );
+    // Ensure the frame's light tree builds before `DirectCandidates` reads it.
+    light_samples::tree(build)?;
+    build.graph.add_pass(candidates);
+    let outer = build.graph.member_gate();
+    let inner = outer.clone();
+    let gate: helio_core::MemberGate = Arc::new(move || {
+        present.load(Ordering::Relaxed) && inner.as_ref().is_none_or(|open| open())
+    });
+    build.graph.set_member_gate(Some(gate));
+    let built = (|| {
+        stream::trace(build, &v1)?;
+        build.graph.add_pass(reuse);
+        stream::trace(build, &v2)?;
+        build.graph.add_pass(combine);
+        light_samples::sample(build, &exact)?;
+        build.graph.add_pass(shade);
+        denoise::filter(build, &names.diffuse)?;
+        denoise::filter(build, &names.specular)?;
+        infinite::build(build, &config)?;
+        build
+            .env
+            .shared(helio_light_api::DirectInfiniteActive::default)
+            .set(true);
+        Ok::<(), String>(())
+    })();
+    build.graph.set_member_gate(outer);
+    built
+}
+
+/// The lights' direct pass as a feature (module docs).
+pub struct DirectLightFeature;
+
+impl Feature for DirectLightFeature {
+    fn id(&self) -> &'static str {
+        "helio.lights.direct"
+    }
+
+    fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
+        registrar.node(
+            NodeDescriptor::new(
+                "helio.pass.lights_direct",
+                "Lights: Direct Light",
+                "Passes: Lighting",
+                "Direct light at the pixels from every local light and emitter: light samples \
+                 drawn through the frame's light tree, resampled, reused across frames and \
+                 neighbours and traced for visibility through every kind's tracer (ReSTIR DI), \
+                 written as the frame's denoiser's diffuse and specular signals. Builds nothing \
+                 where no kind samples lights or the frame has no history; the primary view only.",
+                |build| {
+                    if !view_of(build.env).is_primary() {
+                        return Ok(());
+                    }
+                    let settings = build
+                        .env
+                        .setting::<DirectSettings>()
+                        .copied()
+                        .unwrap_or_default();
+                    self::build(build, &settings)
+                },
+            )
+            .with_param(ParamDesc::boolean("enabled", "Enabled", true))
+            .with_generated_pins()
+            .in_slot(Slot::LightingInputs, 1),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shader parses and validates as the passes compose it, reflects all
+    /// entry points cleanly, and its rows have the sizes the Rust side gives them.
+    #[test]
+    fn the_shader_validates_and_its_rows_have_their_sizes() {
+        let noop_eval = light_samples::SamplerEvaluation {
+            prefix: "noop",
+            source: "fn noop_draw(q: LightQuery, light: u32) -> LightDraw { return light_draw_none(); }\n\
+                     fn noop_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\n\
+                     fn noop_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n",
+            snippets: &[],
+            bindings: &[],
+            make_binder: Arc::new(|_, _| panic!("unused in shader validation")),
+        };
+        let text = light_samples::resolve_evaluation_for_test(
+            1,
+            &[(light_samples::SamplerId(1), "noop", &noop_eval)],
+            include_str!("../shaders/direct.wgsl"),
+            &SNIPPETS,
+        );
+        let module = wgpu::naga::front::wgsl::parse_str(&text)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+        let copies = helio_core::shader::value_array_copies(&text).unwrap();
+        assert!(copies.is_empty(), "{copies:#?}");
+        let reservoir = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("DirectReservoir"))
+            .map(|(_, t)| t.inner.size(module.to_ctx()))
+            .unwrap();
+        assert_eq!(u64::from(reservoir), RESERVOIR_BYTES);
+        let frame = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("DirectFrame"))
+            .map(|(_, t)| t.inner.size(module.to_ctx()))
+            .unwrap();
+        assert_eq!(u64::from(frame), FRAME_BYTES);
+        assert_eq!(text.matches("@compute").count(), ENTRIES.len());
+        for entry in ENTRIES {
+            assert!(text.contains(&format!("fn {entry}(")), "{entry}");
+            helio_core::shader::reflection::reflect_entry(&text, entry)
+                .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        }
+        assert!(text.contains(&format!(
+            "const DIRECT_MAX_NEIGHBOURS: u32 = {MAX_NEIGHBOURS}u;"
+        )));
+        assert!(text.contains(&format!("const DIRECT_TILE_SIDE: u32 = {TILE_SIDE}u;")));
+        assert!(text.contains(&format!("const DIRECT_TILE_STRIDE: u32 = {TILE_STRIDE}u;")));
+    }
+
+    #[test]
+    fn the_rows_follow_the_settings() {
+        let config = DirectConfig::of(&DirectSettings::default());
+        assert_eq!(config.rays(), [2, 4]);
+        let names = Names::new(&config, 64);
+        assert_eq!(names.exact.capacity, 64);
+    }
+}

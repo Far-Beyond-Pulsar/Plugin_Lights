@@ -1,0 +1,29 @@
+[package]
+name = "helio-pass-light-direct"
+version = "0.1.0"
+edition = "2021"
+description = "Helio pass: the lights' direct pass, direct light at the pixels from every local light and emitter by ReSTIR DI over the frame's light contract"
+license = "MPL-2.0"
+
+[dependencies]
+helio-light-api = { workspace = true }
+helio-frame-api = { workspace = true }
+helio-feature-api = { workspace = true }
+helio-core = { workspace = true }
+wgpu = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"] }
+glam = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+pollster = "=0.4.0"
+# The tests render mesh scenes over Helio's deferred preset with the meshes'
+# and the lights' features (their samplers, the meshes' tracer), the rows as
+# the plugins' host components.
+helio = { workspace = true }
+helio-presets = { workspace = true }
+helio-mats = { workspace = true, features = ["host-rows"] }
+helio-light-host = { workspace = true }
+helio-mesh-api = { workspace = true }
+helio-mesh-host = { workspace = true }
+pulsar_scenedb = { workspace = true }

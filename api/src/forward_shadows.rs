@@ -1,9 +1,10 @@
 //! Shadows for drawers that light what they draw (the forward and transparent
-//! phases): [`ForwardShadows`] is their bind group 3, the shadow views'
-//! resources with the quality's filtering, and
-//! [`FORWARD_SHADOWS_SNIPPET`] its WGSL. A device whose per-stage limits
-//! leave no room beside a drawer's own bindings (WebGPU's defaults) draws
-//! with [`LIGHT_UNSHADOWED_SNIPPET`] and no group 3 instead.
+//! phases): [`ForwardShadows`] is their bind group 3, and
+//! [`FORWARD_SHADOWS_SNIPPET`] implements `light_visibility` reading it. A
+//! device whose per-stage limits leave no room beside a drawer's own bindings
+//! draws with [`LIGHT_UNSHADOWED_SNIPPET`] and no group 3 instead. Terrain sun
+//! occlusion (`//!use sun_occlusion`) is bound directly by the forward drawers
+//! and applied once in `light_forward.wgsl`.
 
 use helio_core::graph::ResourceBuilder;
 use helio_core::{PassContext, ResourceKey};
@@ -13,8 +14,8 @@ use crate::{
     SHADOW_SAMPLER, SHADOW_TRANSMITTANCE, STATIC_SHADOW_ATLAS,
 };
 
-/// `light_visibility` reading the shadow maps through [`ForwardShadows`]'
-/// bind group (`//!use light_visibility`).
+/// `light_visibility` reading the shadow maps through [`ForwardShadows`]' bind
+/// group (`//!use light_visibility`).
 pub const FORWARD_SHADOWS_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use light_visibility", "shaders/forward_shadows.wgsl");
 
@@ -85,11 +86,20 @@ impl ForwardShadows {
             label: Some("Forward shadows BGL"),
             entries: &[
                 entry(0, buffer(wgpu::BufferBindingType::Uniform)),
-                entry(1, buffer(wgpu::BufferBindingType::Storage { read_only: true })),
+                entry(
+                    1,
+                    buffer(wgpu::BufferBindingType::Storage { read_only: true }),
+                ),
                 entry(2, depth),
                 entry(3, depth),
-                entry(4, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
-                entry(5, texture(wgpu::TextureSampleType::Float { filterable: true })),
+                entry(
+                    4,
+                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                ),
+                entry(
+                    5,
+                    texture(wgpu::TextureSampleType::Float { filterable: true }),
+                ),
             ],
         });
         let config = wgpu::util::DeviceExt::create_buffer_init(
@@ -100,7 +110,6 @@ impl ForwardShadows {
                 usage: wgpu::BufferUsages::UNIFORM,
             },
         );
-        // One zeroed row: its matrix projects nothing, so every point is lit.
         let no_matrices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Forward shadows: no views"),
             size: std::mem::size_of::<crate::GpuShadowMatrix>() as u64,
@@ -132,8 +141,10 @@ impl ForwardShadows {
             layout,
             config,
             no_matrices,
-            no_atlas: empty(wgpu::TextureFormat::Depth32Float, "Forward shadows: no atlas"),
-            // Zero: no translucent caster filters any light.
+            no_atlas: empty(
+                wgpu::TextureFormat::Depth32Float,
+                "Forward shadows: no atlas",
+            ),
             no_transmittance: empty(
                 wgpu::TextureFormat::Rgba16Float,
                 "Forward shadows: no transmittance",
@@ -164,8 +175,8 @@ impl ForwardShadows {
         }
     }
 
-    /// The group for this frame's shadow views, rebuilt when what they
-    /// publish changes.
+    /// The group for this frame's shadow views, rebuilt when what they publish
+    /// changes.
     pub fn bind_group(&mut self, ctx: &PassContext) -> &wgpu::BindGroup {
         let view = |name, absent: &wgpu::TextureView| {
             ctx.registry

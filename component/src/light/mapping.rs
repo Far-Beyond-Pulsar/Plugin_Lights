@@ -1,4 +1,6 @@
-use helio_light_api::GpuLight;
+use std::f32::consts::PI;
+
+use helio_light_api::{GpuLight, LightShape, LightType as HelioLightType};
 use serde_json::Value;
 
 use super::LightComponent;
@@ -20,6 +22,13 @@ impl super::LightComponentGpuMirror {
     /// layout choice, unrelated to units or semantics) plus the one piece
     /// that structurally cannot happen any earlier:
     ///
+    /// The shape (`GpuLight::shape`, `tangent`): a directional light's disc
+    /// when its emitter disk is on; a point or spot light's sphere of
+    /// `source_radius`, a tube where `source_length` is set; an area light's
+    /// `area_shape`. The tangent is the light's own X (the tube's axis, the
+    /// rect's width); `LightSourceRow::of` turns it with the light's
+    /// rotation offset and the join with its owner.
+    ///
     /// `position_range`'s xyz is always `[0.0; 0.0; 0.0]` here -- `GpuLight`
     /// bakes in world-space position, which lives on a COMPLETELY SEPARATE
     /// component (`Transform`, updated every frame the object moves, on no
@@ -33,6 +42,8 @@ impl super::LightComponentGpuMirror {
     /// `general.enabled == 0`, and consumers skip it.
     pub fn to_helio_gpu_light(&self) -> GpuLight {
         let [x, y, z] = super::LOCAL_LIGHT_DIRECTION;
+        let shape = self.shape();
+        let two_sided = self.attenuation.two_sided.0 != 0;
         GpuLight {
             position_range: [0.0, 0.0, 0.0, self.attenuation.range.0],
             direction_outer: [x, y, z, self.attenuation.outer_cone_angle.0],
@@ -45,6 +56,8 @@ impl super::LightComponentGpuMirror {
                     self.intensity.intensity_units.0,
                     self.general.light_type.0,
                     self.attenuation.outer_cone_angle.0,
+                    shape,
+                    two_sided,
                 ),
             ],
             shadow_index: self.shadows.cast_shadows.0,
@@ -67,7 +80,41 @@ impl super::LightComponentGpuMirror {
             // longer a per-step decay. Absorption is still medium-owned.
             god_rays_decay: self.shadows.cast_volumetric_shadow.0,
             god_rays_exposure: 1.0,
+            shape,
+            tangent: [1.0, 0.0, 0.0, if two_sided { 1.0 } else { 0.0 }],
             ..Default::default()
+        }
+    }
+
+    /// The row's `shape` (see [`Self::to_helio_gpu_light`]).
+    fn shape(&self) -> [f32; 4] {
+        let a = &self.attenuation;
+        let radius = nonnegative(a.source_radius.0);
+        let length = nonnegative(a.source_length.0);
+        let kind = self.general.light_type.0;
+        let tube = [LightShape::Tube as u32 as f32, radius, length, 0.0];
+        let sphere = [LightShape::Sphere as u32 as f32, radius, 0.0, 0.0];
+        if kind == HelioLightType::Directional as u32 {
+            let disc = if self.emitter_disk.disk_enabled.0 != 0 {
+                nonnegative(self.emitter_disk.angular_radius_degrees.0)
+            } else {
+                0.0
+            };
+            return [LightShape::Sphere as u32 as f32, disc, 0.0, 0.0];
+        }
+        if kind != HelioLightType::Area as u32 {
+            return if length > 0.0 { tube } else { sphere };
+        }
+        match a.area_shape.0 {
+            s if s == LightShape::Rect as u32 => [
+                s as f32,
+                0.0,
+                nonnegative(a.source_width.0),
+                nonnegative(a.source_height.0),
+            ],
+            s if s == LightShape::Disk as u32 => [s as f32, radius, 0.0, 0.0],
+            s if s == LightShape::Tube as u32 => tube,
+            _ => sphere,
         }
     }
 }
@@ -80,28 +127,64 @@ fn nonnegative(value: f32) -> f32 {
     }
 }
 
-/// Point/spot shaders consume candela; directional shaders consume lux.
-/// Lumens use an isotropic sphere for points and a uniform outer cone for
-/// spots: cd = lm / (2*pi*(1-cos(theta))). The shader's inner-cone falloff is
-/// artistic shaping after that normalization, so it does not preserve flux.
-/// Directional values are always interpreted as lux, including legacy scenes
-/// whose unit selector remained at its default (lumens). Unitless/candela are
-/// passed through; local lux/nits remain legacy numeric values because a
-/// distance/emitter area would be needed to convert those physically.
-fn physical_intensity(value: f32, units: u32, kind: u32, outer_cos: f32) -> f32 {
+/// The area of a shape projected along its axis (across a tube's), m^2: what
+/// the row's axial intensity is spread over (WGSL `light_projected_area`).
+fn projected_area(shape: [f32; 4]) -> f32 {
+    let r = shape[1];
+    match shape[0] as u32 {
+        s if s == LightShape::Rect as u32 => shape[2] * shape[3],
+        s if s == LightShape::Tube as u32 => 2.0 * r * shape[2] + PI * r * r,
+        _ => PI * r * r,
+    }
+}
+
+/// Lighting shaders consume a local light's axial intensity in candela (a
+/// shape's radiance is that over its projected area) and a directional
+/// light's illuminance in lux. Lumens: a point or sphere spreads them over
+/// the full sphere (cd = lm / 4 pi); a spot over a uniform outer cone,
+/// cd = lm / (2 pi (1 - cos theta)) (the inner-cone falloff is artistic
+/// shaping after that normalisation, so it does not preserve flux); a flat
+/// Lambertian shape over its hemisphere, lm = pi cd (both faces: 2 pi cd); a
+/// tube over its surface, lm = pi L (2 pi r l + 4 pi r^2) with cd = L (2 r l
+/// + pi r^2). Nits (luminance) are a shaped light's radiance: cd = nits times
+/// its projected area. Directional values are always lux, including legacy
+/// scenes whose unit selector remained at its default (lumens). Unitless and
+/// candela pass through; a local light's lux, and nits for a point, remain
+/// legacy numeric values (a distance or an area would be needed).
+fn physical_intensity(
+    value: f32,
+    units: u32,
+    kind: u32,
+    outer_cos: f32,
+    shape: [f32; 4],
+    two_sided: bool,
+) -> f32 {
     let value = nonnegative(value);
-    if units != super::IntensityUnits::Lumens as u32
-        || kind == helio_light_api::LightType::Directional as u32
-    {
+    if kind == HelioLightType::Directional as u32 {
         return value;
     }
-    let solid_angle = if kind == helio_light_api::LightType::Spot as u32 {
+    let area = projected_area(shape);
+    if units == super::IntensityUnits::Nits as u32 && area > 0.0 {
+        return (value * area).min(f32::MAX);
+    }
+    if units != super::IntensityUnits::Lumens as u32 {
+        return value;
+    }
+    let shape_kind = shape[0] as u32;
+    let lumens_per_candela = if kind == HelioLightType::Spot as u32 {
         // Bound a degenerate cone so imported zero-angle lights stay finite.
-        2.0 * std::f32::consts::PI * (1.0 - outer_cos.clamp(-1.0, 1.0)).max(1e-6)
+        2.0 * PI * (1.0 - outer_cos.clamp(-1.0, 1.0)).max(1e-6)
+    } else if kind == HelioLightType::Area as u32
+        && (shape_kind == LightShape::Rect as u32 || shape_kind == LightShape::Disk as u32)
+    {
+        if two_sided { 2.0 * PI } else { PI }
+    } else if shape_kind == LightShape::Tube as u32 && area > 0.0 {
+        let (r, l) = (shape[1], shape[2]);
+        PI * (2.0 * PI * r * l + 4.0 * PI * r * r) / area
     } else {
-        4.0 * std::f32::consts::PI
+        4.0 * PI
     };
-    (value / solid_angle).min(f32::MAX)
+    (value / lumens_per_candela).min(f32::MAX)
 }
 
 impl LightComponent {
@@ -125,9 +208,8 @@ impl LightComponent {
 
 #[cfg(test)]
 mod tests {
-    use super::super::LightType;
+    use super::super::{AreaShape, IntensityUnits, LightType};
     use super::*;
-    use helio_light_api::LightType as HelioLightType;
     use pulsar_world_registry::GpuMirrored;
 
     // NOTE: "a disabled light produces no GpuLight" is not this function's
@@ -167,8 +249,7 @@ mod tests {
             (LightType::Directional, HelioLightType::Directional),
             (LightType::Point, HelioLightType::Point),
             (LightType::Spot, HelioLightType::Spot),
-            // helio has no Area light type; Area falls back to Point.
-            (LightType::Area, HelioLightType::Point),
+            (LightType::Area, HelioLightType::Area),
         ];
         for (editor_type, expected) in cases {
             let mut light = LightComponent::default();
@@ -226,5 +307,64 @@ mod tests {
         // the inner cone, falling off to the outer cone): radians-as-cosines
         // inverted this ordering, which WAS the #172 artifact.
         assert!(gpu.inner_angle > gpu.direction_outer[3]);
+    }
+
+    #[test]
+    fn area_lights_carry_their_shape_and_lumens_by_it() {
+        let mut light = LightComponent::default();
+        light.general.light_type = LightType::Area;
+        light.intensity.intensity = 100.0;
+        // The default shape is the sphere a level saved before shapes had:
+        // its lumens spread as a point's.
+        light.attenuation.source_radius = 0.25;
+        let gpu = light.to_gpu_mirror().to_helio_gpu_light();
+        assert_eq!(gpu.light_type, HelioLightType::Area as u32);
+        assert_eq!(
+            gpu.shape,
+            [LightShape::Sphere as u32 as f32, 0.25, 0.0, 0.0]
+        );
+        assert!((gpu.color_intensity[3] - 100.0 / (4.0 * PI)).abs() < 1e-4);
+
+        light.attenuation.area_shape = AreaShape::Rect;
+        light.attenuation.source_width = 2.0;
+        light.attenuation.source_height = 0.5;
+        let gpu = light.to_gpu_mirror().to_helio_gpu_light();
+        assert_eq!(gpu.shape, [LightShape::Rect as u32 as f32, 0.0, 2.0, 0.5]);
+        assert_eq!(gpu.tangent, [1.0, 0.0, 0.0, 0.0]);
+        // A one-sided Lambertian rect: lm = pi cd.
+        assert!((gpu.color_intensity[3] - 100.0 / PI).abs() < 1e-4);
+        light.attenuation.two_sided = true;
+        let gpu = light.to_gpu_mirror().to_helio_gpu_light();
+        assert_eq!(gpu.tangent[3], 1.0);
+        assert!((gpu.color_intensity[3] - 100.0 / (2.0 * PI)).abs() < 1e-4);
+
+        // Nits are its radiance: cd = nits times the area.
+        light.intensity.intensity_units = IntensityUnits::Nits;
+        let gpu = light.to_gpu_mirror().to_helio_gpu_light();
+        assert!((gpu.color_intensity[3] - 100.0).abs() < 1e-4);
+
+        light.attenuation.area_shape = AreaShape::Disk;
+        light.attenuation.source_radius = 0.5;
+        let gpu = light.to_gpu_mirror().to_helio_gpu_light();
+        assert_eq!(gpu.shape, [LightShape::Disk as u32 as f32, 0.5, 0.0, 0.0]);
+        assert!((gpu.color_intensity[3] - 100.0 * PI * 0.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn point_lights_with_a_length_are_tubes_and_suns_take_their_disc() {
+        let mut light = LightComponent::default();
+        light.attenuation.source_radius = 0.05;
+        light.attenuation.source_length = 1.0;
+        let gpu = light.to_gpu_mirror().to_helio_gpu_light();
+        assert_eq!(gpu.light_type, HelioLightType::Point as u32);
+        assert_eq!(gpu.shape, [LightShape::Tube as u32 as f32, 0.05, 1.0, 0.0]);
+
+        let mut sun = LightComponent::default();
+        sun.general.light_type = LightType::Directional;
+        assert_eq!(sun.to_gpu_mirror().to_helio_gpu_light().shape, [0.0; 4]);
+        sun.emitter_disk.disk_enabled = true;
+        sun.emitter_disk.angular_radius_degrees = 0.5;
+        let shape = sun.to_gpu_mirror().to_helio_gpu_light().shape;
+        assert!((shape[1] - 0.5f32.to_radians()).abs() < 1e-7);
     }
 }

@@ -50,14 +50,119 @@ pub const SUN_OCCLUSION_PAGES_BYTES: u64 =
 /// Texel format of the atlas.
 pub const SUN_OCCLUSION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 
-/// Bytes of a request bitmap: a bit a page of each level's window.
+/// Words of [`SunOcclusionRequestHeader`] before the request bitmap.
+pub const SUN_OCCLUSION_REQUEST_HEADER_WORDS: usize = 4 + 2 * SUN_OCCLUSION_LEVELS;
+/// Bytes of [`SunOcclusionRequestHeader`] before the request bitmap.
+pub const SUN_OCCLUSION_REQUEST_HEADER_BYTES: u64 = (SUN_OCCLUSION_REQUEST_HEADER_WORDS * 4) as u64;
+/// Words of the request bitmap (one bit per window page of each level).
+pub const SUN_OCCLUSION_REQUEST_BITSET_WORDS: usize =
+    (SUN_OCCLUSION_LEVELS * SUN_OCCLUSION_WINDOW as usize * SUN_OCCLUSION_WINDOW as usize) / 32;
+/// Bytes of a self-describing request buffer: [`SunOcclusionRequestHeader`]
+/// followed by the request bitmap (a bit a page of each level's window).
 pub const SUN_OCCLUSION_REQUEST_BYTES: u64 =
-    (SUN_OCCLUSION_LEVELS as u64) * (SUN_OCCLUSION_WINDOW as u64) * (SUN_OCCLUSION_WINDOW as u64) / 8;
+    SUN_OCCLUSION_REQUEST_HEADER_BYTES + (SUN_OCCLUSION_REQUEST_BITSET_WORDS * 4) as u64;
 /// The bit of page `page` (the window's coordinates, from 0) of level
 /// `level` in a request bitmap.
 pub const fn sun_occlusion_request_bit(level: usize, page: [u32; 2]) -> usize {
     (level * SUN_OCCLUSION_WINDOW as usize + page[1] as usize) * SUN_OCCLUSION_WINDOW as usize
         + page[0] as usize
+}
+
+/// Stand-in `(maps, pages, frame)` bindings for passes that opt into
+/// `//!use sun_occlusion` when no terrain occlusion pass publishes them.
+/// The zeroed frame (`info.x = 0`) makes `sun_occlusion()` return 1.0.
+pub fn sun_occlusion_stand_in(
+    device: &wgpu::Device,
+) -> (wgpu::TextureView, wgpu::Buffer, wgpu::Buffer) {
+    let maps = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("Sun occlusion stand-in maps"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SUN_OCCLUSION_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let pages = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Sun occlusion stand-in pages"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let frame = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Sun occlusion stand-in frame"),
+        size: SUN_OCCLUSION_FRAME_BYTES,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    (maps, pages, frame)
+}
+
+/// Header carried at the start of the `sun_requests` buffer
+/// (`SunOcclusionRequests` in `sun_occlusion_requests.wgsl`): the epoch, frame
+/// and per-level eye pages the bitmap was stamped for. Writers check their
+/// live [`SunOcclusionFrame`] against this header before setting bits, and the
+/// page manager decodes readbacks directly from it so marks never land one
+/// page off when the eye crosses a page boundary.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct SunOcclusionRequestHeader {
+    /// Current epoch id (`[lo, hi]`, matching `SunOcclusionFrame::atlas[2..4]`;
+    /// `[u32::MAX, u32::MAX]` when unstamped / no epoch).
+    pub epoch: [u32; 2],
+    /// Frame index the buffer was stamped for (`[lo, hi]`).
+    pub frame: [u32; 2],
+    /// The eye's page `[x, y]` in each level when the buffer was stamped.
+    pub eye_pages: [[i32; 2]; SUN_OCCLUSION_LEVELS],
+}
+
+const _: () = assert!(
+    std::mem::size_of::<SunOcclusionRequestHeader>() as u64 == SUN_OCCLUSION_REQUEST_HEADER_BYTES
+);
+
+impl SunOcclusionRequestHeader {
+    /// An unstamped header (`is_valid() == false`).
+    pub const fn empty() -> Self {
+        Self {
+            epoch: [u32::MAX, u32::MAX],
+            frame: [0, 0],
+            eye_pages: [[0; 2]; SUN_OCCLUSION_LEVELS],
+        }
+    }
+
+    /// Stamps a header matching `frame_data`'s current epoch and per-level eye
+    /// pages for `frame_num` (returns [`Self::empty`] when no epoch is active).
+    pub fn for_frame(frame_data: &SunOcclusionFrame, frame_num: u64) -> Self {
+        let ep = &frame_data.epochs[0];
+        if ep.right[3] == 0.0 {
+            return Self::empty();
+        }
+        let shift = SUN_OCCLUSION_PAGE.trailing_zeros();
+        Self {
+            epoch: [frame_data.atlas[2], frame_data.atlas[3]],
+            frame: [frame_num as u32, (frame_num >> 32) as u32],
+            eye_pages: std::array::from_fn(|level| ep.levels[level].texel.map(|t| t >> shift)),
+        }
+    }
+
+    pub const fn is_valid(&self) -> bool {
+        !(self.epoch[0] == u32::MAX && self.epoch[1] == u32::MAX)
+    }
+
+    pub const fn epoch_id(&self) -> u64 {
+        (self.epoch[0] as u64) | ((self.epoch[1] as u64) << 32)
+    }
+
+    pub const fn frame_num(&self) -> u64 {
+        (self.frame[0] as u64) | ((self.frame[1] as u64) << 32)
+    }
 }
 
 /// Marker opting a shader into [`SUN_OCCLUSION_SNIPPET`].
@@ -73,10 +178,8 @@ pub const SUN_OCCLUSION_REQUESTS_MARKER: &str = "//!use sun_occlusion_requests";
 /// `sun_occlusion_request(p, footprint)` (`sun_occlusion_requests.wgsl`): sets
 /// the request bits of the pages a point reads; the reader binds
 /// `sun_requests`.
-pub const SUN_OCCLUSION_REQUESTS_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
-    SUN_OCCLUSION_REQUESTS_MARKER,
-    "sun_occlusion_requests.wgsl"
-);
+pub const SUN_OCCLUSION_REQUESTS_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!(SUN_OCCLUSION_REQUESTS_MARKER, "sun_occlusion_requests.wgsl");
 
 /// A level of a [`SunOcclusionEpoch`]: the eye's texel in it, counted from
 /// the epoch's anchor along right and down, as a whole texel and the
@@ -108,7 +211,8 @@ pub struct SunOcclusionFrame {
     /// texels along a page, w: pages along a window.
     pub info: [f32; 4],
     /// x: physical pages along the atlas's side, y: the first near plane's
-    /// word in [`SUN_OCCLUSION_PAGES`].
+    /// word in [`SUN_OCCLUSION_PAGES`], z/w: current epoch id `[lo, hi]`
+    /// (`[u32::MAX, u32::MAX]` when no epoch is active).
     pub atlas: [u32; 4],
     /// The current epoch, then the last one.
     pub epochs: [SunOcclusionEpoch; SUN_OCCLUSION_EPOCHS],
@@ -193,7 +297,10 @@ impl SunOcclusionFrame {
         let l = epoch.levels[level];
         let texel = finest * (level as f32).exp2();
         let dot = |a: [f32; 4]| a[0] * p[0] + a[1] * p[1] + a[2] * p[2];
-        let c = [dot(epoch.right) / texel + l.frac[0], dot(epoch.down) / texel + l.frac[1]];
+        let c = [
+            dot(epoch.right) / texel + l.frac[0],
+            dot(epoch.down) / texel + l.frac[1],
+        ];
         let whole = c.map(f32::floor);
         let frac = [c[0] - whole[0], c[1] - whole[1]];
         let at = [l.texel[0] + whole[0] as i32, l.texel[1] + whole[1] as i32];

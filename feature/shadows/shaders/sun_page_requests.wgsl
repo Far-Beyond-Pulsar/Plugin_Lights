@@ -26,7 +26,7 @@ struct RequestParams {
 @group(1) @binding(0) var<uniform> sun_occlusion_frame: SunOcclusionFrame;
 @group(1) @binding(1) var sun_occlusion_maps: texture_2d<f32>;
 @group(1) @binding(2) var<storage, read> sun_occlusion_pages: array<u32>;
-@group(1) @binding(3) var<storage, read_write> sun_requests: array<atomic<u32>>;
+@group(1) @binding(3) var<storage, read_write> sun_requests: SunOcclusionRequests;
 
 @compute @workgroup_size(8, 8)
 fn cs_sun_page_requests(@builtin(global_invocation_id) gid: vec3<u32>) {

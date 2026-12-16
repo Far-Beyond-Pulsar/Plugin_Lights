@@ -23,6 +23,25 @@ pub const SHADOW_TRANSMITTANCE: &str = "shadow_transmittance";
 pub const SHADOW_SAMPLER: &str = "shadow_sampler";
 /// Graph key of the casters' per-face counts.
 pub const SHADOW_CASTER_COUNTS: &str = "shadow_caster_counts";
+/// Graph key of the frame's shadow atlas render targets and face schedule
+/// ([`ShadowAtlasFrameData`]), published by `ShadowAtlasPass` for shadow
+/// caster drawers in `Phase::ShadowCasters`.
+pub const SHADOW_ATLAS_TARGET: &str = "shadow_atlas_target";
+/// Format of [`SHADOW_TRANSMITTANCE`].
+pub const SHADOW_TRANSMITTANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Regions of [`ShadowDirtyBuffers::face_geom_count`], each
+/// [`MAX_SHADOW_FACES`] `u32`s: movable, static, and transmissive casters.
+pub const FACE_GEOM_COUNT_REGIONS: usize = 3;
+pub const MOVABLE_COUNTS_REGION: usize = 0;
+pub const STATIC_COUNTS_REGION: usize = 1;
+pub const TRANSMISSIVE_COUNTS_REGION: usize = 2;
+
+/// [`SHADOW_ATLAS_TARGET`] as a typed key.
+#[inline]
+pub const fn shadow_atlas_target<T>() -> helio_core::ResourceKey<T> {
+    helio_core::ResourceKey::new(SHADOW_ATLAS_TARGET)
+}
 
 /// Frame demand (`helio_core::FrameDemands`): some pass samples the sun's
 /// shadow maps this frame. While rays shadow the sun and nobody demands this,
@@ -38,6 +57,30 @@ pub const SHADOW_MATRICES: &str = "shadow_matrices";
 #[inline]
 pub const fn shadow_matrices<T>() -> helio_core::ResourceKey<T> {
     helio_core::ResourceKey::new(SHADOW_MATRICES)
+}
+
+/// Opt-in demand for the shadow atlas at graph build time (either supplied as a
+/// renderer feature setting or shared via `BuildEnv::shared` by a feature
+/// preparer whose pass requires `SHADOW_ATLAS` even on the ray tier with
+/// `DirectQuality::Resampled`).
+#[derive(Clone, Default)]
+pub struct ShadowAtlasDemand(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ShadowAtlasDemand {
+    /// A demand that is already active (suitable for `RendererConfig::with_feature`).
+    pub fn required() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))
+    }
+
+    pub fn request(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_demanded(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// The shadow views' dirty flags, one word a caster: the shadow views set bit
@@ -60,5 +103,184 @@ impl LightDirtyFlags {
                 mapped_at_creation: false,
             },
         )))
+    }
+}
+
+/// Per-face GPU dirty tracking buffers owned by the lights plugin's shadow
+/// atlas and shared via `BuildEnv::shared` with caster invalidation and drawer
+/// passes (`ShadowDirtyPass`, `MeshShadowDrawer`).
+#[derive(Clone)]
+pub struct ShadowDirtyBuffers {
+    /// `array<u32, MAX_SHADOW_FACES>`: bit 0 = dynamic dirty, bit 1 = static dirty.
+    pub face_dirty: std::sync::Arc<wgpu::Buffer>,
+    /// `array<u32, 3 * MAX_SHADOW_FACES>`: per-face indirect draw counts for
+    /// movable, static, and transmissive regions.
+    pub face_geom_count: std::sync::Arc<wgpu::Buffer>,
+    /// `array<vec2<u32>, MAX_SHADOW_FACES>`: 8x8 dynamic dirty page masks.
+    pub face_pages: std::sync::Arc<wgpu::Buffer>,
+}
+
+impl ShadowDirtyBuffers {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let face_dirty = std::sync::Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ShadowAtlas/FaceDirty"),
+            size: (MAX_SHADOW_FACES * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        let face_geom_count = std::sync::Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ShadowAtlas/FaceGeomCount"),
+            size: (FACE_GEOM_COUNT_REGIONS * MAX_SHADOW_FACES * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        let face_pages = std::sync::Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ShadowAtlas/FacePages"),
+            size: (MAX_SHADOW_FACES * 8) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        Self {
+            face_dirty,
+            face_geom_count,
+            face_pages,
+        }
+    }
+}
+
+/// How a serviced face is drawn this frame, matching `retire.wgsl`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ShadowFaceMode {
+    /// Drawn in place against the light's desired matrix.
+    InPlace = 0,
+    /// Static layer is being rebuilt across frames into the spread back tile;
+    /// only the dynamic layer draws in place against the published matrix.
+    Held = 1,
+    /// Final slice of a spread static rebuild reaches the atlas; dynamic layer
+    /// and transmittance draw against the spread frozen matrix.
+    Swapped = 2,
+}
+
+/// One serviced shadow face scheduled by `ShadowAtlasPass` for the current frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowFaceService {
+    pub face: usize,
+    pub static_dirty: bool,
+    pub mode: ShadowFaceMode,
+}
+
+/// Active multi-frame spread redraw job for one static shadow face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowSpreadJob {
+    pub face: usize,
+    pub tile: ShadowTile,
+    pub next: u32,
+    pub slices: u32,
+    pub swap: bool,
+}
+
+/// Frame-scoped targets and schedule published by `ShadowAtlasPass` under
+/// [`SHADOW_ATLAS_TARGET`] for shadow caster drawers in `Phase::ShadowCasters`.
+#[derive(Clone, Copy)]
+pub struct ShadowAtlasFrameData<'a> {
+    pub atlas_size: u32,
+    pub dynamic_face_view: &'a wgpu::TextureView,
+    pub static_face_view: &'a wgpu::TextureView,
+    pub static_array_view: &'a wgpu::TextureView,
+    pub transmittance_face_view: &'a wgpu::TextureView,
+    pub spread_back_view: Option<&'a wgpu::TextureView>,
+    pub spread_matrices: Option<&'a wgpu::Buffer>,
+    pub spread: Option<ShadowSpreadJob>,
+    pub selected: &'a [ShadowFaceService],
+    pub pending_bits: &'a [u32],
+    pub static_work: bool,
+    pub static_jobs: u32,
+    pub has_transmissive: bool,
+}
+
+/// Snapshot of caster-supplied hints read by `ShadowAtlasPass` each frame.
+#[derive(Clone, Debug)]
+pub struct ShadowAtlasHints {
+    pub static_generation: u64,
+    pub has_transmissive: bool,
+    pub spread_capable: bool,
+    pub invalidate_static: bool,
+    pub textures_changed: bool,
+    pub triangles: Vec<u64>,
+}
+
+struct ShadowAtlasControlState {
+    static_generation: u64,
+    has_transmissive: bool,
+    spread_capable: bool,
+    invalidate_static: bool,
+    textures_changed: bool,
+    triangles: Vec<u64>,
+}
+
+impl Default for ShadowAtlasControlState {
+    fn default() -> Self {
+        Self {
+            static_generation: 0,
+            has_transmissive: false,
+            spread_capable: false,
+            invalidate_static: false,
+            textures_changed: false,
+            triangles: vec![0; MAX_SHADOW_FACES],
+        }
+    }
+}
+
+/// Kind-neutral control channel shared via `BuildEnv::shared` between
+/// `ShadowAtlasPass` (owner) and caster invalidation / drawer passes.
+#[derive(Clone, Default)]
+pub struct ShadowAtlasControl(std::sync::Arc<std::sync::Mutex<ShadowAtlasControlState>>);
+
+impl ShadowAtlasControl {
+    pub fn set_static_generation(&self, generation: u64) {
+        self.0.lock().unwrap().static_generation = generation;
+    }
+
+    pub fn set_has_transmissive(&self, has: bool) {
+        self.0.lock().unwrap().has_transmissive = has;
+    }
+
+    pub fn set_spread_capable(&self, capable: bool) {
+        self.0.lock().unwrap().spread_capable = capable;
+    }
+
+    pub fn invalidate_static(&self) {
+        self.0.lock().unwrap().invalidate_static = true;
+    }
+
+    pub fn notify_textures_changed(&self) {
+        self.0.lock().unwrap().textures_changed = true;
+    }
+
+    pub fn set_face_triangles(&self, face: usize, triangles: u64) {
+        let mut s = self.0.lock().unwrap();
+        if face < s.triangles.len() {
+            s.triangles[face] = triangles;
+        }
+    }
+
+    pub fn take_hints(&self) -> ShadowAtlasHints {
+        let mut s = self.0.lock().unwrap();
+        let invalidate_static = std::mem::take(&mut s.invalidate_static);
+        let textures_changed = std::mem::take(&mut s.textures_changed);
+        ShadowAtlasHints {
+            static_generation: s.static_generation,
+            has_transmissive: s.has_transmissive,
+            spread_capable: s.spread_capable,
+            invalidate_static,
+            textures_changed,
+            triangles: s.triangles.clone(),
+        }
     }
 }

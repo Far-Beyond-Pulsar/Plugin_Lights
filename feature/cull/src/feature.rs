@@ -1,16 +1,13 @@
 //! Light binning as a feature: the scene's lights binned into 16 px screen
 //! tiles once the depth pyramid is built, for what lights per pixel from a
 //! tile's list (deferred lighting, the forward function's drawers,
-//! transparency, a terrain's local shadows). Light-field shading bins its
-//! own lights, so under it this builds nothing.
+//! transparency, a terrain's local shadows).
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::lighting::{
-    lighting_model, model, InputsOrder, LightingModel, RegisterLightingModel, Shading,
-    SpecularLayers,
+    model, InputsOrder, LightingModel, RegisterLightingModel, Shading, SpecularLayers,
 };
 use helio_frame_api::{FrameNode, Slot};
-use helio_light_api::LIGHT_FIELD_MODEL;
 
 use crate::LightCullPass;
 
@@ -45,9 +42,6 @@ impl Feature for LightCullFeature {
                 "Passes: Scene Prep",
                 "Bins the scene's lights into screen tiles.",
                 |build| {
-                    if lighting_model(build.env) == Some(LIGHT_FIELD_MODEL) {
-                        return Ok(());
-                    }
                     let (iw, ih) = build.env.internal_size();
                     let pass = LightCullPass::new(build.env.device, iw, ih);
                     build.graph.add_pass(Box::new(pass));

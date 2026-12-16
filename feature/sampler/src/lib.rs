@@ -1,86 +1,226 @@
-//! The lights' sampler: the lights' answer to the frame's direct-light
-//! contract (`helio_frame_api::rays::light_samples`). For each point of a
-//! consumer's light batch (GI's probe hits, the reference path tracer's
-//! bounces, a reflection's hits) it offers one of the lights that can reach
-//! the point, chosen in proportion to the light's unshadowed contribution
-//! there, evaluated as the deferred lighting evaluates it (`light_incidence`:
-//! the one falloff, cone, IES profile, light function and the air a sun
-//! crosses) over the chance it was chosen. Every light here is a delta light
-//! (point, spot, directional): the sample's density is 0, and a consumer's
-//! BSDF sample never meets one.
+//! The lights' sampler: the lights' answer to the frame's light contract
+//! (`helio_frame_api::rays::light_samples`). The frame's light tree chooses
+//! which light a point samples, over every kind's lights; the lights publish
+//! theirs to it and evaluate what it chose.
 //!
-//! **The choice** (`light_sampler.wgsl`). A world-space light grid, built
-//! before the first batch is sampled ([`LightGridPass`]) and again only when
-//! the light list's contents or size, the eye's finest cell or the frame's
-//! origin change; a member while any batch's pass can be:
-//! six nested levels of 32^3 cells about the eye, level `l`'s cells
-//! `2^l` metres across. A local light lives in the finest level whose cells
-//! are at least its range wide and whose box holds its sphere (at most 27
-//! cells); directional lights and local lights no level holds are globals. A
-//! point weighs the globals and the lights of the cell holding it at each
-//! level, each by `light_arrival` times the cosine to its normal, and keeps one
-//! by weighted reservoir sampling. The choice is isolated in that kernel:
-//! r5's resampled choice (ReSTIR, a light tree) replaces it behind the same
-//! contract.
+//! - **Records** ([`LightRecordsPass`], once a graph): one record a
+//!   light-list row at its row (a light's stable id is its row: the light
+//!   instance's, kept while the light lives), frame space: the box of its
+//!   shape, its axial intensity's luminance as power, its range from the
+//!   centre, its emission cones (a point, sphere or tube light every way; a
+//!   spot within its outer cone; a rect or disk over the hemisphere of its
+//!   face, both faces when two-sided; a directional light infinite, from its
+//!   disc), its coordinate space. Written on frames the light list or the
+//!   frame's origin changed, each row compared with the record it replaces
+//!   (shifted by the origin move), the changed rows listed for the tree's
+//!   refit and a light appearing, leaving or turning between local and
+//!   directional flagged as a change of the set. Frames nothing changed it
+//!   records nothing.
+//! - **Evaluation** (`LightsBinder` via `//!use frame_light_evaluate`, called
+//!   inline by consumer kernels and by `LightSamplePass`): for every
+//!   query whose chosen record is a light's, a point on that light drawn by
+//!   the lights' one evaluation of a sampled light (`light_sample_evaluate`,
+//!   `//!use light_shapes`: a delta light's `light_incidence`, the one
+//!   falloff, cone, IES profile, light function and the air a sun crosses; a
+//!   rect, disk, sphere or tube light, or a sun's disc, over its shape),
+//!   over the tree's probability of the choice. A delta light's sample has
+//!   density 0; a shaped light's, the solid-angle density of its direction
+//!   times the choice's probability.
+//! - **Densities** ([`tracer`]): the lights' tracer answers the rays of
+//!   streams that meet lights (a rect light's face, a sun's disc), and the
+//!   sampler answers density questions about those hits: the tree's
+//!   probability of the light times its density of the direction.
 //!
-//! **What scales with what.** The build is three dispatches over the light
-//! list's rows and the grid's 196,608 cells, once however many batches
-//! ask; memory is 1.5 MiB of cells and 27 words a light row. A
-//! point's cost is the lights that can reach it (the globals, one cell a
-//! level), never every light. What the grid does not bound: a scene of many
-//! lights whose ranges exceed a kilometre, or far from the eye, are globals
-//! every point weighs.
+//! **What scales with what.** Records: one dispatch over the light list's
+//! rows on a frame it changed (the light join's own cadence), nothing
+//! otherwise; the tree's refit then costs the rows that changed. Evaluation:
+//! inline `lights_draw` / `lights_at` / `lights_density` inside consumer
+//! kernels and `LightSamplePass` batches, one light a query. Nothing a
+//! frame scans every light for every point.
 
+pub mod tracer;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
+use helio_core::gpu_cache::{PooledBuffer, ReadbackPool};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_feature_api::{Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::lighting::sky::{SKY_FRAME, SKY_FRAME_BYTES, SKY_SNIPPET};
 use helio_frame_api::lighting::sun_transmittance::{self, SunTransmittance};
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightSampler, RegisterLightSampler, SamplerId,
+    self, LightRecord, LightRecords, LightSampler, RecordsFrame, RegisterLightSampler,
+    SamplerBinding, SamplerEvaluation, SamplerId, CHANGES_HEADER_WORDS,
 };
-use helio_frame_api::rays::stream;
-use helio_light_api::{IesProfiles, LIGHT_LIST, SCENE_LIGHTS};
+use helio_frame_api::rays::stream::{self, RegisterRayTracer};
+use helio_light_api::{DirectSettings, IesProfiles, LIGHT_LIST, SCENE_LIGHTS};
 use pulsar_scenedb::gpu::BufferKey;
 
-/// The grid's levels, cells a side, and its finest cells' size (metres);
-/// `light_sampler.wgsl`'s `GRID_LEVELS` and `GRID_SIDE`.
-pub const GRID_LEVELS: u32 = 6;
-pub const GRID_SIDE: u32 = 32;
-pub const FINEST_CELL: f32 = 1.0;
-const CELLS: u32 = GRID_LEVELS * GRID_SIDE * GRID_SIDE * GRID_SIDE;
-/// Cells a light covers at most: its entries a row.
-const CELLS_A_LIGHT: u64 = 27;
-
-/// The grid's buffers, as its build publishes them for the batches' passes.
-const GRID_COUNTS: &str = "light_sample_grid_counts";
-const GRID_OFFSETS: &str = "light_sample_grid_offsets";
-const GRID_LIGHTS: &str = "light_sample_grid_lights";
-const GRID_GLOBALS: &str = "light_sample_grid_globals";
-const GRID_PARAMS: &str = "light_sample_grid_params";
-
-/// The snippets `light_sampler.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+/// The snippets the sampler's shaders are built with.
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
+    helio_frame_api::sampling::HASH_SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
     helio_light_api::LIGHT_INCIDENCE_SNIPPET,
+    helio_light_api::LIGHT_SHAPES_SNIPPET,
     SKY_SNIPPET,
     stream::SNIPPET,
     light_samples::SNIPPET,
+    light_samples::RECORDS_SNIPPET,
     sun_transmittance::SNIPPET,
 ];
 
-/// `GridParams` (`light_sampler.wgsl`).
+/// `Params` (`sampler_records.wgsl`).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GridParams {
-    eye: [f32; 4],
-    info: [u32; 4],
+struct RecordsParams {
+    rows: u32,
+    sampler: u32,
+    moved: u32,
+    direct_budget: u32,
+    delta: [f32; 4],
 }
 
-/// The lights' sampler as a feature: it registers the sampler every graph's
-/// light batches are answered by.
+const EVAL_SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
+    helio_light_api::LIGHT_LIST_SNIPPET,
+    helio_light_api::LIGHT_INCIDENCE_SNIPPET,
+    helio_light_api::LIGHT_SHAPES_SNIPPET,
+    SKY_SNIPPET,
+    sun_transmittance::SNIPPET,
+];
+
+const EVAL_BINDINGS: [SamplerBinding; 6] = [
+    SamplerBinding {
+        name: "lights",
+        wgsl: "var<storage, read> lights: array<GpuLight>",
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+    },
+    SamplerBinding {
+        name: "sky_frame",
+        wgsl: "var<uniform> sky_frame: SkyFrame",
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+    },
+    SamplerBinding {
+        name: "ies_textures",
+        wgsl: "var ies_textures: texture_2d_array<f32>",
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+    },
+    SamplerBinding {
+        name: "ies_sampler",
+        wgsl: "var ies_sampler: sampler",
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+    },
+    SamplerBinding {
+        name: "sun_transmittance_map",
+        wgsl: "var sun_transmittance_map: texture_2d<f32>",
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+    },
+    SamplerBinding {
+        name: "sun_transmittance_frame",
+        wgsl: "var<uniform> sun_transmittance_frame: SunTransmittanceFrame",
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+    },
+];
+
+struct LightsBinder {
+    sun: Option<SunTransmittance>,
+    no_sun: (wgpu::TextureView, wgpu::Buffer),
+    no_sky: wgpu::Buffer,
+    no_lights: wgpu::Buffer,
+    ies: wgpu::TextureView,
+    ies_sampler: wgpu::Sampler,
+    optional_reads: &'static [&'static str],
+}
+
+impl light_samples::SamplerBinder for LightsBinder {
+    fn optional_reads(&self) -> &[&'static str] {
+        self.optional_reads
+    }
+
+    fn scene_buffers(&self) -> &[&'static str] {
+        const BUFFERS: &[&str] = &[LIGHT_LIST];
+        BUFFERS
+    }
+
+    fn bind<'a>(
+        &'a mut self,
+        ctx: &'a PassContext<'_>,
+        first_binding: u32,
+    ) -> Vec<wgpu::BindGroupEntry<'a>> {
+        let lights = ctx
+            .scene_buffers
+            .get(BufferKey::of(LIGHT_LIST))
+            .map(|handle| handle.buffer.as_entire_buffer_binding())
+            .unwrap_or_else(|| self.no_lights.as_entire_buffer_binding());
+        let sky = ctx
+            .registry
+            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(SKY_FRAME))
+            .unwrap_or(&self.no_sky)
+            .as_entire_buffer_binding();
+        let (sun_map, sun_frame) = self
+            .sun
+            .and_then(|sun| {
+                ctx.registry
+                    .texture_binding(sun.map)
+                    .zip(ctx.registry.buffer_binding(sun.frame))
+            })
+            .map(|(m, f)| (m, f.as_entire_buffer_binding()))
+            .unwrap_or((&self.no_sun.0, self.no_sun.1.as_entire_buffer_binding()));
+        vec![
+            wgpu::BindGroupEntry {
+                binding: first_binding,
+                resource: wgpu::BindingResource::Buffer(lights),
+            },
+            wgpu::BindGroupEntry {
+                binding: first_binding + 1,
+                resource: wgpu::BindingResource::Buffer(sky),
+            },
+            wgpu::BindGroupEntry {
+                binding: first_binding + 2,
+                resource: wgpu::BindingResource::TextureView(&self.ies),
+            },
+            wgpu::BindGroupEntry {
+                binding: first_binding + 3,
+                resource: wgpu::BindingResource::Sampler(&self.ies_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: first_binding + 4,
+                resource: wgpu::BindingResource::TextureView(sun_map),
+            },
+            wgpu::BindGroupEntry {
+                binding: first_binding + 5,
+                resource: wgpu::BindingResource::Buffer(sun_frame),
+            },
+        ]
+    }
+}
+
+/// The lights' sampler's name (`light_samples::id_of`).
+pub const SAMPLER: &str = "lights";
+
+/// The lights' sampler as a feature: it registers the sampler that
+/// publishes the lights to the frame's light tree and evaluates its choices,
+/// and the tracer of the lights' own surfaces.
 pub struct LightSamplerFeature;
 
 impl Feature for LightSamplerFeature {
@@ -90,9 +230,8 @@ impl Feature for LightSamplerFeature {
 
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(SCENE_LIGHTS);
-        registrar.swappable::<LightGridPass>();
-        registrar.swappable::<LightSamplePass>();
         registrar.light_sampler(sampler());
+        registrar.light_tracer(tracer::tracer());
     }
 }
 
@@ -101,58 +240,73 @@ impl Feature for LightSamplerFeature {
 /// [`light_samples::offer`]).
 pub fn sampler() -> LightSampler {
     LightSampler {
-        name: "lights",
+        name: SAMPLER,
         supported: Arc::new(|_| true),
-        sample: Arc::new(build_sample),
+        records: Arc::new(
+            |build: &mut NodeBuild<'_, '_>, records: &LightRecords, id: SamplerId| {
+                let met = tracer::hittable(build.env);
+                let direct = build
+                    .env
+                    .setting::<DirectSettings>()
+                    .copied()
+                    .unwrap_or_default();
+                let direct_budget = if direct.enabled {
+                    direct.infinite_budget
+                } else {
+                    0
+                };
+                let pass = LightRecordsPass::new(
+                    build.env.device,
+                    records.clone(),
+                    id,
+                    met,
+                    direct_budget,
+                );
+                build.graph.add_pass(Box::new(pass));
+                Ok(())
+            },
+        ),
+        evaluation: SamplerEvaluation {
+            prefix: "lights",
+            source: include_str!("../shaders/sampler_eval_snippet.wgsl"),
+            snippets: &EVAL_SNIPPETS,
+            bindings: &EVAL_BINDINGS,
+            make_binder: Arc::new(|env, _| {
+                let sun = sun_transmittance::current(env);
+                let ies = env
+                    .setting::<IesProfiles>()
+                    .map(|profiles| profiles.0.clone())
+                    .unwrap_or_else(|| helio_light_api::ies_stand_in(env.device, env.queue));
+                let mut optional = vec![SKY_FRAME];
+                if let Some(sun) = sun {
+                    optional.extend([sun.map, sun.frame]);
+                }
+                Box::new(LightsBinder {
+                    sun,
+                    no_sun: sun_transmittance::stand_in(env.device),
+                    no_sky: buffer(
+                        env.device,
+                        "Light evaluation no sky",
+                        SKY_FRAME_BYTES,
+                        wgpu::BufferUsages::UNIFORM,
+                    ),
+                    no_lights: buffer(
+                        env.device,
+                        "Light evaluation empty lights",
+                        256,
+                        wgpu::BufferUsages::STORAGE,
+                    ),
+                    ies,
+                    ies_sampler: helio_light_api::ies_sampler(env.device),
+                    optional_reads: helio_frame_api::static_names(&optional),
+                })
+            }),
+        },
+        resolve: None,
+        pdf: Some(Arc::new(tracer::build_pdf)),
+        met_by_surface_rays: false,
+        content: Arc::new(|scene| scene.holds_rows(LIGHT_LIST)),
     }
-}
-
-/// This graph's light grid: whether its pass is added, and the member
-/// gates its batches were added under (`None`: always a member). The grid
-/// is a member while any batch's pass can be: a consumer that runs only on
-/// request (the reference) does not keep it for the others, nor do the
-/// others drop it from under that consumer.
-#[derive(Default)]
-struct Grid {
-    added: bool,
-    users: Arc<std::sync::Mutex<Vec<Option<helio_core::MemberGate>>>>,
-}
-
-fn build_sample(
-    build: &mut NodeBuild<'_, '_>,
-    batch: &LightBatch,
-    id: SamplerId,
-) -> Result<(), String> {
-    let gate = build.graph.member_gate();
-    let grid = build.env.shared(Grid::default);
-    grid.users.lock().unwrap().push(gate);
-    let added = std::mem::replace(&mut grid.added, true);
-    let users = grid.users.clone();
-    let device = build.env.device.clone();
-    if !added {
-        let any: helio_core::MemberGate = Arc::new(move || {
-            users
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|gate| gate.as_ref().is_none_or(|open| open()))
-        });
-        let outer = build.graph.set_member_gate(Some(any));
-        build
-            .graph
-            .add_pass(Box::new(LightGridPass::new(&device, id)));
-        build.graph.set_member_gate(outer);
-    }
-    let sun = sun_transmittance::current(build.env);
-    let ies = build
-        .env
-        .setting::<IesProfiles>()
-        .map(|profiles| profiles.0.clone());
-    let queue = build.env.queue.clone();
-    build.graph.add_pass(Box::new(LightSamplePass::new(
-        &device, &queue, *batch, sun, ies,
-    )));
-    Ok(())
 }
 
 fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -202,32 +356,14 @@ fn buffer(
     })
 }
 
-/// Group 0 of both pipelines: the grid's parameters and the light list.
-fn common_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Light sampler common"),
-        entries: &[
-            uniform(0, std::mem::size_of::<GridParams>() as u64),
-            storage(1, true),
-        ],
-    })
-}
-
-fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
-    helio_core::shader::module_with(
-        device,
-        "Light sampler",
-        helio_core::include_wgsl!("../shaders/light_sampler.wgsl"),
-        &SNIPPETS,
-    )
-}
-
-fn pipeline(
+fn pipeline<'a>(
     device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
+    label: &str,
+    source: impl Into<helio_core::shader::ShaderSource<'a>>,
     layouts: &[Option<&wgpu::BindGroupLayout>],
     entry: &str,
 ) -> helio_core::shader::DeferredCompute {
+    let module = helio_core::shader::module_with(device, label, source, &SNIPPETS);
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(entry),
         bind_group_layouts: layouts,
@@ -238,7 +374,7 @@ fn pipeline(
         wgpu::ComputePipelineDescriptor {
             label: Some(entry),
             layout: Some(&layout),
-            module,
+            module: &module,
             entry_point: Some(entry),
             compilation_options: Default::default(),
             cache: None,
@@ -246,98 +382,153 @@ fn pipeline(
     )
 }
 
-/// The light grid's build (module docs), once a graph's frame, before the
-/// first batch's samples. Its buffers persist over graph rebuilds and grow
-/// with the light list.
-pub struct LightGridPass {
-    common: wgpu::BindGroupLayout,
+/// Maximum infinite-light candidates tracked for `LIGHT_RECORD_DIRECT_INFINITE`
+/// budget flagging per light-list upload.
+const MAX_INFINITE_CANDIDATES: u64 = 1024;
+
+/// The lights' records (module docs), once a graph, before the frame's
+/// light tree. Its buffers persist over graph rebuilds and grow with the
+/// light list.
+pub struct LightRecordsPass {
+    published: LightRecords,
+    sampler: SamplerId,
+    direct_budget: u32,
     layout: wgpu::BindGroupLayout,
-    count: helio_core::shader::DeferredCompute,
-    allocate: helio_core::shader::DeferredCompute,
-    fill: helio_core::shader::DeferredCompute,
+    pipeline: helio_core::shader::DeferredCompute,
+    budget_pipeline: helio_core::shader::DeferredCompute,
     params: wgpu::Buffer,
-    counts: wgpu::Buffer,
-    offsets: wgpu::Buffer,
-    entries: wgpu::Buffer,
-    globals: wgpu::Buffer,
-    alloc: wgpu::Buffer,
+    records: wgpu::Buffer,
+    changes: wgpu::Buffer,
+    infinite_candidates: wgpu::Buffer,
+    /// Rows the buffers hold.
+    capacity: u32,
+    /// Bumped whenever the buffers are made anew.
+    generation: u64,
     /// The light list's rows this frame (none: no list).
     rows: u32,
-    sampler: SamplerId,
-    /// What the grid in the buffers was built from (the light list's
-    /// contents and size, the eye's finest cell, the frame's origin), and
-    /// this frame's: the grid is rebuilt only when they differ.
-    built: Option<[u64; 8]>,
-    wanted: [u64; 8],
+    /// What the records were last written from (the list's epoch, contents,
+    /// rows and direct budget), and the frame's origin then.
+    written: Option<(u64, u64, u32, u32)>,
+    origin: Option<glam::DVec3>,
+    /// Whether this frame writes.
+    write: bool,
+    /// The lights a ray can meet, counted on every write (word 0) and read
+    /// back without waiting into `hittable` (the tracer's membership).
+    met: wgpu::Buffer,
+    hittable: tracer::Hittable,
+    readbacks: ReadbackPool,
+    pending: Option<(PooledBuffer, bool, Arc<AtomicBool>)>,
     cache: helio_core::gpu_cache::GpuCache,
 }
 
-impl LightGridPass {
-    /// The build, for samples sampler `sampler` writes.
-    pub fn new(device: &wgpu::Device, sampler: SamplerId) -> Self {
-        let common = common_layout(device);
+impl LightRecordsPass {
+    /// The records of sampler `sampler`, published under `published`'s
+    /// names.
+    pub fn new(
+        device: &wgpu::Device,
+        published: LightRecords,
+        sampler: SamplerId,
+        hittable: tracer::Hittable,
+        direct_budget: u32,
+    ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Light grid build"),
+            label: Some("Light records"),
             entries: &[
-                storage(0, false),
-                storage(1, false),
+                uniform(0, std::mem::size_of::<RecordsParams>() as u64),
+                storage(1, true),
                 storage(2, false),
                 storage(3, false),
                 storage(4, false),
+                storage(5, false),
             ],
         });
-        let module = module(device);
-        let layouts = [Some(&common), Some(&layout)];
-        let storage_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let shader_src = helio_core::include_wgsl!("../shaders/sampler_records.wgsl");
+        let records_pipeline = pipeline(
+            device,
+            "Light records",
+            shader_src,
+            &[Some(&layout)],
+            "light_records",
+        );
+        let budget_pipeline = pipeline(
+            device,
+            "Light records budget",
+            shader_src,
+            &[Some(&layout)],
+            "light_records_budget",
+        );
+        let usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
         Self {
-            count: pipeline(device, &module, &layouts, "grid_count"),
-            allocate: pipeline(device, &module, &layouts, "grid_allocate"),
-            fill: pipeline(device, &module, &layouts, "grid_fill"),
+            published,
+            sampler,
+            direct_budget,
+            layout,
+            pipeline: records_pipeline,
+            budget_pipeline,
             params: buffer(
                 device,
-                "Light grid params",
-                std::mem::size_of::<GridParams>() as u64,
+                "Light records params",
+                std::mem::size_of::<RecordsParams>() as u64,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
-            counts: buffer(
+            records: buffer(device, "Light records", LightRecord::BYTES, usage),
+            changes: buffer(
                 device,
-                "Light grid counts",
-                u64::from(CELLS) * 4,
-                storage_usage,
+                "Light record changes",
+                u64::from(CHANGES_HEADER_WORDS + 1) * 4,
+                usage,
             ),
-            offsets: buffer(
+            infinite_candidates: buffer(
                 device,
-                "Light grid offsets",
-                u64::from(CELLS) * 4,
-                storage_usage,
+                "Light infinite candidates",
+                MAX_INFINITE_CANDIDATES * 16,
+                wgpu::BufferUsages::STORAGE,
             ),
-            entries: buffer(device, "Light grid entries", 16, storage_usage),
-            globals: buffer(device, "Light grid globals", 16, storage_usage),
-            alloc: buffer(device, "Light grid allocation", 16, storage_usage),
-            common,
-            layout,
+            capacity: 0,
+            generation: 0,
             rows: 0,
-            sampler,
-            built: None,
-            wanted: [0; 8],
+            written: None,
+            origin: None,
+            write: false,
+            met: buffer(device, "Lights a ray meets", 16, usage),
+            hittable,
+            readbacks: ReadbackPool::new("Lights a ray meets read-back"),
+            pending: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
         }
     }
+
+    /// The count of lights a ray meets, once its read-back is back.
+    fn read_back(&mut self) {
+        let Some((buffer, mapping, ready)) = self.pending.as_mut() else {
+            return;
+        };
+        if !*mapping {
+            buffer.map_read(ready.clone());
+            *mapping = true;
+            return;
+        }
+        if !ready.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mapped) = buffer.slice(..).get_mapped_range() {
+            let count = bytemuck::pod_read_unaligned::<u32>(&mapped[..4]);
+            self.hittable.0.store(count, Ordering::Relaxed);
+        }
+        buffer.unmap();
+        self.pending = None;
+    }
 }
 
-impl RenderPass for LightGridPass {
+impl RenderPass for LightRecordsPass {
     fn name(&self) -> &'static str {
-        "LightSampleGrid"
+        "LightRecords"
     }
 
     fn writes(&self) -> &'static [&'static str] {
-        &[
-            GRID_PARAMS,
-            GRID_COUNTS,
-            GRID_OFFSETS,
-            GRID_LIGHTS,
-            GRID_GLOBALS,
-        ]
+        helio_frame_api::static_names(&[self.published.records, self.published.changes])
     }
 
     fn scene_buffers(&self) -> &'static [&'static str] {
@@ -348,60 +539,87 @@ impl RenderPass for LightGridPass {
         let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
             return false;
         };
-        std::mem::swap(&mut self.entries, &mut previous.entries);
-        std::mem::swap(&mut self.globals, &mut previous.globals);
-        std::mem::swap(&mut self.counts, &mut previous.counts);
-        std::mem::swap(&mut self.offsets, &mut previous.offsets);
-        self.built = previous.built.take();
+        std::mem::swap(&mut self.records, &mut previous.records);
+        std::mem::swap(&mut self.changes, &mut previous.changes);
+        self.capacity = previous.capacity;
+        self.generation = previous.generation;
+        self.written = previous.written.take();
+        self.origin = previous.origin;
+        std::mem::swap(&mut self.met, &mut previous.met);
+        self.pending = previous.pending.take();
+        self.hittable
+            .0
+            .store(previous.hittable.count(), Ordering::Relaxed);
         true
     }
 
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        // No light batch: the tracer's passes leave with it.
+        self.hittable.0.store(0, Ordering::Relaxed);
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        self.read_back();
         let list = ctx.scene_buffers.get(BufferKey::of(LIGHT_LIST));
         self.rows = list.map_or(0, |lights| lights.row_capacity());
-        let storage_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        let rows = u64::from(self.rows.max(1));
-        if self.entries.size() < rows * CELLS_A_LIGHT * 4 {
-            self.entries = buffer(
+        if self.rows > self.capacity {
+            let capacity = self.rows.next_power_of_two();
+            let usage = wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC;
+            self.records = buffer(
                 ctx.device,
-                "Light grid entries",
-                (rows * CELLS_A_LIGHT * 4).next_power_of_two(),
-                storage_usage,
+                "Light records",
+                u64::from(capacity) * LightRecord::BYTES,
+                usage,
             );
-        }
-        if self.globals.size() < (rows + 1) * 4 {
-            self.globals = buffer(
+            self.changes = buffer(
                 ctx.device,
-                "Light grid globals",
-                ((rows + 1) * 4).next_power_of_two(),
-                storage_usage,
+                "Light record changes",
+                u64::from(capacity + CHANGES_HEADER_WORDS) * 4,
+                usage,
             );
+            self.capacity = capacity;
+            self.generation += 1;
+            self.written = None;
         }
-        let eye = &ctx.camera_data.position_near;
-        // The grid's levels are placed on the eye's finest cell (every
-        // coarser level's cell follows from it), so the eye moving within
-        // that cell changes no cell's lights.
-        let cell = |i: usize| (f64::from(eye[i]) / f64::from(FINEST_CELL)).floor() as i64 as u64;
         let origin = ctx.world_origin;
-        self.wanted = [
-            list.map_or(0, |l| l.epoch),
-            list.map_or(0, |l| l.content_generation),
-            u64::from(self.rows) | (u64::from(self.sampler.0) << 32),
-            cell(0),
-            cell(1),
-            cell(2),
-            origin.x.to_bits() ^ origin.y.to_bits().rotate_left(21),
-            origin.z.to_bits(),
-        ];
-        let params = GridParams {
-            eye: [eye[0], eye[1], eye[2], FINEST_CELL],
-            info: [self.rows, self.sampler.0, 0, 0],
+        let moved = self.origin.is_some_and(|o| o != origin);
+        let delta = self.origin.map_or(glam::DVec3::ZERO, |o| o - origin);
+        let from = list.map(|l| (l.epoch, l.content_generation, self.rows, self.direct_budget));
+        self.write = from.is_some() && (self.written != from || moved);
+        if self.write {
+            self.written = from;
+            self.origin = Some(origin);
+            let params = RecordsParams {
+                rows: self.rows,
+                sampler: self.sampler.0,
+                moved: u32::from(moved),
+                direct_budget: self.direct_budget,
+                delta: [delta.x as f32, delta.y as f32, delta.z as f32, 0.0],
+            };
+            helio_core::upload::write_buffer(
+                ctx.queue,
+                &self.params,
+                0,
+                bytemuck::bytes_of(&params),
+            );
+        } else if self.origin.is_none() {
+            self.origin = Some(origin);
+        }
+        *self.published.frame.lock().unwrap() = RecordsFrame {
+            capacity: self.rows,
+            written: self.write,
+            generation: self.generation,
         };
-        helio_core::upload::write_buffer(ctx.queue, &self.params, 0, bytemuck::bytes_of(&params));
         Ok(())
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        self.cache.end_frame();
+        if !self.write {
+            return Ok(());
+        }
         let Some(lights) = ctx
             .scene_buffers
             .get(BufferKey::of(LIGHT_LIST))
@@ -409,297 +627,55 @@ impl RenderPass for LightGridPass {
         else {
             return Ok(());
         };
-        self.cache.end_frame();
-        // The grid in the buffers is this frame's: nothing to build.
-        if self.built == Some(self.wanted) {
-            return Ok(());
-        }
-        self.built = Some(self.wanted);
-        let common = self.cache.bind_group(
-            ctx.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("Light sampler common"),
-                layout: &self.common,
-                entries: &[entry(0, &self.params), entry(1, &lights)],
-            },
-        );
         let group = self.cache.bind_group(
             ctx.device,
             &wgpu::BindGroupDescriptor {
-                label: Some("Light grid build"),
+                label: Some("Light records"),
                 layout: &self.layout,
                 entries: &[
-                    entry(0, &self.counts),
-                    entry(1, &self.offsets),
-                    entry(2, &self.entries),
-                    entry(3, &self.globals),
-                    entry(4, &self.alloc),
+                    entry(0, &self.params),
+                    entry(1, &lights),
+                    entry(2, &self.records),
+                    entry(3, &self.changes),
+                    entry(4, &self.met),
+                    entry(5, &self.infinite_candidates),
                 ],
             },
         );
         let mut cmds = ctx.graphics_cmds();
-        cmds.clear_buffer(&self.counts, 0, None);
-        cmds.clear_buffer(&self.globals, 0, Some(16));
-        cmds.clear_buffer(&self.alloc, 0, None);
-        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Light grid build"),
-            timestamp_writes: None,
-        });
-        pass.set_bind_group(0, Some(&common), &[]);
-        pass.set_bind_group(1, Some(&group), &[]);
-        let light_groups = self.rows.div_ceil(64);
-        pass.set_pipeline(&self.count);
-        pass.dispatch_workgroups(light_groups, 1, 1);
-        pass.set_pipeline(&self.allocate);
-        pass.dispatch_workgroups(CELLS.div_ceil(64), 1, 1);
-        pass.set_pipeline(&self.fill);
-        pass.dispatch_workgroups(light_groups, 1, 1);
+        cmds.clear_buffer(&self.changes, 0, Some(u64::from(CHANGES_HEADER_WORDS) * 4));
+        cmds.clear_buffer(&self.met, 0, None);
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Light records"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, Some(&group), &[]);
+            pass.set_pipeline(&self.pipeline);
+            pass.dispatch_workgroups(self.rows.div_ceil(64), 1, 1);
+        }
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Light records budget"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, Some(&group), &[]);
+            pass.set_pipeline(&self.budget_pipeline);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        // The count back without waiting (one read-back at a time: a later
+        // write's count is taken when the slot is free again).
+        if self.pending.is_none() {
+            let staging = self.readbacks.get(ctx.device, 16);
+            cmds.copy_buffer_to_buffer(&self.met, 0, &staging, 0, 16);
+            self.pending = Some((staging, false, Arc::new(AtomicBool::new(false))));
+        }
         Ok(())
     }
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        frame.write_buffer_binding(GRID_PARAMS, &self.params, "LightSampleGrid");
-        frame.write_buffer_binding(GRID_COUNTS, &self.counts, "LightSampleGrid");
-        frame.write_buffer_binding(GRID_OFFSETS, &self.offsets, "LightSampleGrid");
-        frame.write_buffer_binding(GRID_LIGHTS, &self.entries, "LightSampleGrid");
-        frame.write_buffer_binding(GRID_GLOBALS, &self.globals, "LightSampleGrid");
-    }
-}
-
-/// One batch's samples (module docs): an indirect dispatch over the batch's
-/// header, after the grid's build and the consumer's queries.
-pub struct LightSamplePass {
-    batch: LightBatch,
-    common: wgpu::BindGroupLayout,
-    layout: wgpu::BindGroupLayout,
-    empty: wgpu::BindGroupLayout,
-    pipeline: helio_core::shader::DeferredCompute,
-    sun: Option<SunTransmittance>,
-    no_sun: (wgpu::TextureView, wgpu::Buffer),
-    no_sky: wgpu::Buffer,
-    ies: wgpu::TextureView,
-    ies_sampler: wgpu::Sampler,
-    cache: helio_core::gpu_cache::GpuCache,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
-}
-
-impl LightSamplePass {
-    /// The pass sampling `batch`, the sun through the media `sun`
-    /// published (none: no medium), the lights' profiles `ies` (none: the
-    /// stand-in).
-    pub fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        batch: LightBatch,
-        sun: Option<SunTransmittance>,
-        ies: Option<wgpu::TextureView>,
-    ) -> Self {
-        let common = common_layout(device);
-        let texture = |binding, sample_type, view_dimension| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type,
-                view_dimension,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Light samples"),
-            entries: &[
-                storage(0, true),
-                storage(1, true),
-                storage(2, true),
-                storage(3, true),
-                storage(4, true),
-                storage(5, true),
-                storage(6, false),
-                uniform(7, SKY_FRAME_BYTES),
-                texture(
-                    8,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                    wgpu::TextureViewDimension::D2Array,
-                ),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                texture(
-                    10,
-                    wgpu::TextureSampleType::Float { filterable: false },
-                    wgpu::TextureViewDimension::D2,
-                ),
-                uniform(11, sun_transmittance::FRAME_BYTES),
-            ],
-        });
-        let empty = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Light samples (no build)"),
-            entries: &[],
-        });
-        let pipeline = pipeline(
-            device,
-            &module(device),
-            &[Some(&common), Some(&empty), Some(&layout)],
-            "light_sample",
-        );
-        let mut reads = vec![
-            GRID_PARAMS,
-            GRID_COUNTS,
-            GRID_OFFSETS,
-            GRID_LIGHTS,
-            GRID_GLOBALS,
-            batch.header,
-            batch.queries,
-            batch.samples,
-            SKY_FRAME,
-        ];
-        if let Some(sun) = sun {
-            reads.extend([sun.map, sun.frame]);
-        }
-        Self {
-            batch,
-            common,
-            layout,
-            empty,
-            pipeline,
-            sun,
-            no_sun: sun_transmittance::stand_in(device),
-            no_sky: buffer(
-                device,
-                "Light samples no sky",
-                SKY_FRAME_BYTES,
-                wgpu::BufferUsages::UNIFORM,
-            ),
-            ies: ies.unwrap_or_else(|| helio_light_api::ies_stand_in(device, queue)),
-            ies_sampler: helio_light_api::ies_sampler(device),
-            cache: helio_core::gpu_cache::GpuCache::new(),
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&[batch.samples]),
-        }
-    }
-}
-
-impl RenderPass for LightSamplePass {
-    fn name(&self) -> &'static str {
-        "LightSamples"
-    }
-
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        &[LIGHT_LIST]
-    }
-
-    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (
-            Some(lights),
-            Some(params),
-            Some(counts),
-            Some(offsets),
-            Some(entries),
-            Some(globals),
-            Some(header),
-            Some(queries),
-            Some(samples),
-        ) = (
-            ctx.scene_buffers
-                .get(BufferKey::of(LIGHT_LIST))
-                .map(|handle| handle.buffer.clone()),
-            binding(GRID_PARAMS),
-            binding(GRID_COUNTS),
-            binding(GRID_OFFSETS),
-            binding(GRID_LIGHTS),
-            binding(GRID_GLOBALS),
-            binding(self.batch.header),
-            binding(self.batch.queries),
-            binding(self.batch.samples),
-        )
-        else {
-            // No light list: no light to offer.
-            return Ok(());
-        };
-        let sky = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(SKY_FRAME))
-            .unwrap_or(&self.no_sky);
-        let (sun_map, sun_frame) = self
-            .sun
-            .and_then(|sun| {
-                ctx.registry
-                    .texture_binding(sun.map)
-                    .zip(binding(sun.frame))
-            })
-            .unwrap_or((&self.no_sun.0, &self.no_sun.1));
-        self.cache.end_frame();
-        let common = self.cache.bind_group(
-            ctx.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("Light sampler common"),
-                layout: &self.common,
-                entries: &[entry(0, params), entry(1, &lights)],
-            },
-        );
-        let group = self.cache.bind_group(
-            ctx.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("Light samples"),
-                layout: &self.layout,
-                entries: &[
-                    entry(0, counts),
-                    entry(1, offsets),
-                    entry(2, entries),
-                    entry(3, globals),
-                    entry(4, header),
-                    entry(5, queries),
-                    entry(6, samples),
-                    entry(7, sky),
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::TextureView(&self.ies),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: wgpu::BindingResource::Sampler(&self.ies_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: wgpu::BindingResource::TextureView(sun_map),
-                    },
-                    entry(11, sun_frame),
-                ],
-            },
-        );
-        let empty = self.cache.bind_group(
-            ctx.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("Light samples (no build)"),
-                layout: &self.empty,
-                entries: &[],
-            },
-        );
-        let header = header.clone();
-        let mut cmds = ctx.graphics_cmds();
-        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Light samples"),
-            timestamp_writes: None,
-        });
-        pass.set_bind_group(0, Some(&common), &[]);
-        pass.set_bind_group(1, Some(&empty), &[]);
-        pass.set_bind_group(2, Some(&group), &[]);
-        pass.set_pipeline(&self.pipeline);
-        pass.dispatch_workgroups_indirect(&header, 0);
-        Ok(())
+        frame.write_buffer_binding(self.published.records, &self.records, "LightRecords");
+        frame.write_buffer_binding(self.published.changes, &self.changes, "LightRecords");
     }
 }
 
@@ -707,32 +683,48 @@ impl RenderPass for LightSamplePass {
 mod tests {
     use super::*;
 
-    /// The sampler's WGSL parses and validates as its passes compose it, and
-    /// copies no per-frame table into invocation memory.
+    /// The sampler's records shader and inline evaluation snippet parse and
+    /// validate as composed, reflect cleanly, and copy no per-frame table into
+    /// invocation memory.
     #[test]
-    fn the_shader_validates() {
-        let text = helio_core::shader::resolve_with(
-            include_str!("../shaders/light_sampler.wgsl"),
+    fn the_shaders_validate() {
+        let records_text = helio_core::shader::resolve_with(
+            include_str!("../shaders/sampler_records.wgsl"),
             &SNIPPETS,
         );
-        let module = wgpu::naga::front::wgsl::parse_str(&text)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+        let module = wgpu::naga::front::wgsl::parse_str(&records_text)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&records_text)));
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),
         )
         .validate(&module)
-        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
-        let copies = helio_core::shader::value_array_copies(&text).unwrap();
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&records_text)));
+        let copies = helio_core::shader::value_array_copies(&records_text).unwrap();
         assert!(copies.is_empty(), "{copies:#?}");
-    }
 
-    /// The shader's grid constants are this crate's.
-    #[test]
-    fn grid_constants_match() {
-        let source = include_str!("../shaders/light_sampler.wgsl");
-        assert!(source.contains(&format!("const GRID_LEVELS: u32 = {GRID_LEVELS}u;")));
-        assert!(source.contains(&format!("const GRID_SIDE: u32 = {GRID_SIDE}u;")));
-        assert_eq!(std::mem::size_of::<GridParams>(), 32);
+        let s = sampler();
+        let consumer = "\
+            //!use frame_light_evaluate\n\
+            @group(0) @binding(0) var<storage, read_write> out_buf: array<LightSample>;\n\
+            @compute @workgroup_size(1)\n\
+            fn main() {\n\
+                let q = LightQuery(vec3<f32>(0.0), 0.0, 0u, 0u, 0u, 0u);\n\
+                let d = light_evaluate_draw(q, 1u);\n\
+                let a = light_evaluate_at(q, 1u, 0u);\n\
+                let pdf = light_evaluate_density(q, 1u, 0u);\n\
+                out_buf[0] = LightSample(d.radiance + a.radiance, pdf, 0u, 0.0, d.point, 0u);\n\
+            }\n";
+        let resolved = light_samples::resolve_evaluation_for_test(
+            1,
+            &[(SamplerId(1), s.name, &s.evaluation)],
+            consumer,
+            &[],
+        );
+        helio_core::shader::reflection::reflect_entry(&resolved, "main")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let copies = helio_core::shader::value_array_copies(&resolved).unwrap();
+        assert!(copies.is_empty(), "{copies:#?}");
+        assert_eq!(std::mem::size_of::<RecordsParams>(), 32);
     }
 }

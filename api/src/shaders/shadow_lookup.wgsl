@@ -18,11 +18,26 @@ struct ShadowCsmSelection {
 /// Without it, a cascade boundary is a hard line across the floor.
 const SHADOW_CSM_BLEND_ZONE: f32 = 0.1;
 
+/// Returns the four live view-depth PSSM cascade split distances computed on
+/// GPU by `ShadowMatrixPass` and stored in slot 4 (`shadow_index + 4`) of a
+/// directional light's six-slot matrix block (`mat[0]`). Falls back to a valid
+/// ascending PSSM distribution if slot 4 has not been populated yet.
+fn shadow_csm_splits(shadow_index: u32) -> vec4<f32> {
+    let idx = shadow_index + 4u;
+    if idx < arrayLength(&shadow_matrices) {
+        let s = shadow_matrices[idx].mat[0];
+        if s.w > 0.0 && s.x > 0.0 && s.y > s.x && s.z > s.y {
+            return s;
+        }
+    }
+    return vec4<f32>(31.4, 80.4, 261.1, 1400.0);
+}
+
 /// Pick CSM cascades for a view distance.
 ///
-/// `splits` is `Globals.csm_splits`: xyz are the three cascade boundaries
-/// (cascade 3 runs from splits.z to the far plane). `view_dist` is the distance
-/// from the camera to the shaded point, not its depth-buffer value.
+/// `splits` comes from `shadow_csm_splits(light.shadow_index)`: xyz are the
+/// three interior cascade boundaries (cascade 3 runs from splits.z to splits.w).
+/// `view_dist` is the distance from the camera to the shaded point.
 fn shadow_csm_select(view_dist: f32, splits: vec4<f32>) -> ShadowCsmSelection {
     var s: ShadowCsmSelection;
     s.cascade_a = 3u;

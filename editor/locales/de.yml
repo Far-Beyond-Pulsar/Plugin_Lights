@@ -1,5 +1,6 @@
 # lights plugin, level editor UI - de
 
 LevelEditor.Create.DirectionalLight: "Gerichtetes Licht"
+LevelEditor.Create.RectLight: "Rechtecklicht"
 LevelEditor.Create.PointLight: "Punktlicht"
 LevelEditor.Create.SpotLight: "Spotlicht"

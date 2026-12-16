@@ -10,9 +10,10 @@ use helio_frame_api::lighting::sky::{
     SKY_TABLE_SNIPPET,
 };
 use helio_frame_api::lighting::{
-    DIRECTIONAL_VISIBILITY, ENVIRONMENT_CUBES, ENVIRONMENT_CUBES_SAMPLER, ENVIRONMENT_PROBES,
-    INDIRECT_DIFFUSE, INDIRECT_SPECULAR_LAYERS, SUN_VISIBILITY, TRANSMISSION, VIEW_REMAPS,
-    VIEW_REMAPS_BYTES, VIEW_REMAP_SPACES, VIEW_REMAP_SPACES_BYTES,
+    DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS, DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
+    ENVIRONMENT_CUBES, ENVIRONMENT_CUBES_SAMPLER, ENVIRONMENT_PROBES, INDIRECT_DIFFUSE,
+    INDIRECT_SPECULAR_LAYERS, SUN_VISIBILITY, TRANSMISSION, VIEW_REMAPS, VIEW_REMAPS_BYTES,
+    VIEW_REMAP_SPACES, VIEW_REMAP_SPACES_BYTES,
 };
 use helio_light_api::LIGHT_LIST;
 use pulsar_scenedb::gpu::BufferKey;
@@ -22,7 +23,6 @@ pub mod feature;
 pub mod gpu_types;
 #[cfg(feature = "host-rows")]
 pub mod host_rows;
-mod remapped_tiles;
 pub use components::REFLECTION_CAPTURES;
 pub use components::{ReflectionCaptureRow, MAX_REFLECTION_CAPTURES};
 pub use feature::DeferredLightingFeature;
@@ -31,17 +31,21 @@ pub use gpu_types::*;
 /// Sampled textures visible to each deferred-light fragment entry point
 /// (their pipeline layouts; a test counts them).
 ///
-/// Base lighting uses eleven G-buffer inputs (the depth, the sun's
-/// visibility and the indirect occlusion, near and far, included) and four scene textures (the dynamic and static
-/// shadow atlases, the IES profiles, the shadow transmittance). Reflection
-/// composition uses seven G-buffer inputs (the indirect occlusion, near and
-/// far, included), the environment cubes, two
-/// indirect-specular layers and the transmission. Both also read the sky's
-/// radiance table (one more: a surface's sky specular and a coat's sky
-/// reflection where no cube holds the sky).
+/// Base lighting uses eleven G-buffer/occlusion inputs (the depth, sun's
+/// visibility and the indirect occlusion, near and far, included) and five
+/// scene textures (the dynamic and static shadow atlases, the IES profiles,
+/// the shadow transmittance, the shaped lights' closed-form table).
+/// Composite lighting uses the same eleven group-1 inputs and four direct
+/// textures (the denoised diffuse/specular signals and the directional
+/// visibility array). Reflection composition uses nine G-buffer/occlusion
+/// inputs (SSS and extra surface flags included for clearcoat sky
+/// reflection), the environment cubes, two indirect-specular layers,
+/// the transmission and the sky's radiance table.
 pub const BASE_SAMPLED_TEXTURE_COUNT: u32 = 16;
-pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 12;
+pub const COMPOSITE_SAMPLED_TEXTURE_COUNT: u32 = 15;
+pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 14;
 const _: () = assert!(BASE_SAMPLED_TEXTURE_COUNT <= 16);
+const _: () = assert!(COMPOSITE_SAMPLED_TEXTURE_COUNT <= 16);
 const _: () = assert!(REFLECTION_SAMPLED_TEXTURE_COUNT <= 16);
 
 /// The snippets the lighting shader opts into: the frame's surface and its
@@ -50,7 +54,11 @@ const _: () = assert!(REFLECTION_SAMPLED_TEXTURE_COUNT <= 16);
 const SHADER_SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
+    helio_frame_api::denoise::IRRADIANCE_SNIPPET,
     helio_light_api::LIGHT_INCIDENCE_SNIPPET,
+    helio_frame_api::rays::stream::SNIPPET,
+    helio_light_api::LIGHT_SHAPES_SNIPPET,
+    helio_light_api::LIGHT_LTC_SNIPPET,
     SKY_SNIPPET,
     SKY_TABLE_SNIPPET,
     SKY_RADIANCE_SNIPPET,
@@ -58,6 +66,7 @@ const SHADER_SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
     helio_frame_api::lighting::indirect_occlusion::SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
+    helio_light_api::LIGHT_ZBINS_SNIPPET,
     helio_light_api::SHADOW_ATLAS_SNIPPET,
     helio_light_api::SHADOW_LOOKUP_SNIPPET,
     helio_light_api::SHADOW_FILTER_SNIPPET,
@@ -72,7 +81,6 @@ struct DeferredGlobals {
     light_count: u32,
     ambient_intensity: f32,
     ambient_color: [f32; 4],
-    csm_splits: [f32; 4],
     debug_mode: u32,
     /// Number of tiles in the X dimension for tiled light culling.
     num_tiles_x: u32,
@@ -110,6 +118,7 @@ struct DeferredGlobals {
 
 pub struct DeferredLightPass {
     pipeline: helio_core::shader::DeferredRender,
+    composite_pipeline: helio_core::shader::DeferredRender,
     reflection_pipeline: helio_core::shader::DeferredRender,
     reflection_debug_pipeline: helio_core::shader::DeferredRender,
     globals_buf: wgpu::Buffer,
@@ -123,16 +132,20 @@ pub struct DeferredLightPass {
     fallback_atmosphere: wgpu::Buffer,
     fallback_sky_table: wgpu::Buffer,
     fallback_view_remaps: wgpu::Buffer,
-    /// The camera, caster counts, sky data and remap tables bound in group 0.
-    bind_group_0_key: Option<[wgpu::Buffer; 6]>,
+    fallback_dir_vis_lights: wgpu::Buffer,
+    fallback_dir_vis_view: wgpu::TextureView,
+    /// The camera, caster counts, sky data, remap tables and directional visibility IDs bound in group 0.
+    bind_group_0_key: Option<[wgpu::Buffer; 7]>,
     bgl_1: wgpu::BindGroupLayout,
     bgl_2: wgpu::BindGroupLayout,
+    composite_bgl_2: wgpu::BindGroupLayout,
     bgl_3: wgpu::BindGroupLayout,
     reflection_bgl_1: wgpu::BindGroupLayout,
     reflection_bgl_2: wgpu::BindGroupLayout,
     bind_group_0: wgpu::BindGroup,
     bind_group_1: Option<wgpu::BindGroup>,
     bind_group_2: Option<wgpu::BindGroup>,
+    composite_bind_group_2: Option<wgpu::BindGroup>,
     bind_group_3: Option<wgpu::BindGroup>,
     reflection_bind_group_1: Option<wgpu::BindGroup>,
     reflection_bind_group_2: Option<wgpu::BindGroup>,
@@ -142,19 +155,16 @@ pub struct DeferredLightPass {
     bind_group_1_key: Option<Vec<wgpu::TextureView>>,
     bind_group_2_key: Option<(
         usize,
-        [wgpu::TextureView; 5],
+        [wgpu::TextureView; 4],
         [wgpu::Sampler; 3],
         wgpu::Buffer,
     )>,
-    bind_group_3_key: Option<[wgpu::Buffer; 7]>,
+    composite_bind_group_2_key: Option<(usize, [wgpu::TextureView; 4])>,
+    bind_group_3_key: Option<[wgpu::Buffer; 3]>,
     reflection_bind_group_1_key: Option<Vec<wgpu::TextureView>>,
     reflection_bind_group_2_key: Option<([wgpu::TextureView; 5], wgpu::Sampler, wgpu::Buffer)>,
+    fallback_zbin_data: wgpu::Buffer,
     fallback_tile_counts: wgpu::Buffer,
-    fallback_tile_offsets: wgpu::Buffer,
-    fallback_binned_tile_lights: wgpu::Buffer,
-    fallback_active_light_indices: wgpu::Buffer,
-    /// One word, every light seen: no terrain shadows local lights.
-    fallback_local_visibility: wgpu::Buffer,
     /// One pixel's indirect diffuse (none held): nothing publishes it.
     fallback_indirect_diffuse: wgpu::Buffer,
     pre_aa_format: wgpu::TextureFormat,
@@ -181,7 +191,10 @@ pub struct DeferredLightPass {
     /// (no coverage) and the sun's visibility.
     fallback_ssr_view: wgpu::TextureView,
     fallback_planar_view: wgpu::TextureView,
+    fallback_direct_view: wgpu::TextureView,
     fallback_ies_view: wgpu::TextureView,
+    /// The shaped lights' closed-form table (`helio_light_api::ltc_table`).
+    ltc_table: wgpu::TextureView,
     /// The lights' IES profiles ([`helio_light_api::IesProfiles`]); the
     /// stand-in without.
     ies_profiles: Option<wgpu::TextureView>,
@@ -202,43 +215,14 @@ impl DeferredLightPass {
         camera_buf: &wgpu::Buffer,
         pre_aa_format: wgpu::TextureFormat,
     ) -> Self {
-        // Fallback 1-entry storage buffers used when LightCullPass is absent.
+        // Fallback storage buffers used when LightCullPass is absent.
+        let fallback_zbin_data = helio_light_api::zbin_stand_in(device);
         let fallback_tile_counts = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Deferred Fallback TileCounts"),
             size: 4,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let fallback_tile_offsets = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Deferred Fallback Tile Offsets"),
-            size: 4,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let fallback_binned_tile_lights = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Deferred Fallback Binned Tile Lights"),
-            size: 4,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let fallback_active_light_indices = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Deferred Fallback Active Light Indices"),
-            size: 4,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let fallback_local_visibility = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Deferred Fallback Local Visibility"),
-            size: 4,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: true,
-        });
-        fallback_local_visibility
-            .slice(..)
-            .get_mapped_range_mut()
-            .expect("mapped at creation")
-            .copy_from_slice(&u32::MAX.to_le_bytes());
-        fallback_local_visibility.unmap();
         let fallback_indirect_diffuse = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Deferred Fallback Indirect Diffuse"),
             size: 8,
@@ -274,93 +258,7 @@ impl DeferredLightPass {
 
         let bgl_0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("DeferredLight BGL0"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // Per-atlas shadow-caster counts (see `shadow_caster_counts`).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(16),
-                    },
-                    count: None,
-                },
-                // The resolved atmosphere (see `atmosphere` in the shader).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(SKY_FRAME_BYTES),
-                    },
-                    count: None,
-                },
-                // The sky over each surface (`sky_table`).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 10,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(SKY_TABLE_BYTES),
-                    },
-                    count: None,
-                },
-                // Per remap chain: host world -> the world its pixels show
-                // (`view_remaps` in the shader).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 11,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(VIEW_REMAPS_BYTES),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 12,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(VIEW_REMAP_SPACES_BYTES),
-                    },
-                    count: None,
-                },
-            ],
+            entries: &group_0_layout(),
         });
         // Bound until view remaps are published; never read then, because only
         // remapped pixels index it.
@@ -370,6 +268,31 @@ impl DeferredLightPass {
             usage: wgpu::BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });
+        let fallback_dir_vis_lights = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("DeferredLight No Directional Visibility Lights"),
+            size: DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let fallback_dir_vis_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("DeferredLight No Directional Visibility"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
         let fallback_atmosphere = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("DeferredLight No Atmosphere"),
             size: SKY_FRAME_BYTES,
@@ -404,20 +327,16 @@ impl DeferredLightPass {
             label: Some("DeferredLight BGL2"),
             entries: &base_group_2_layout(),
         });
+        let composite_bgl_2 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("DeferredComposite BGL2"),
+            entries: &composite_group_2_layout(),
+        });
 
-        // Group 3: tiled light culling results and the compact live-light list.
-        // These are storage buffers written by LightCullPass and consumed here.
+        // Group 3: Z-binned light culling buffer, per-tile light counts (for
+        // debug view 38), and per-pixel indirect diffuse.
         let bgl_3 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("DeferredLight BGL3"),
-            entries: &[
-                storage_entry(0), // remapped tile lights
-                storage_entry(1), // tile_light_counts
-                storage_entry(2), // local_visibility (terrain shadows of the tile's lights)
-                storage_entry(3), // indirect diffuse a pixel
-                storage_entry(4), // exact per-tile offsets
-                storage_entry(5), // variable-length binned tile lights
-                storage_entry(6), // compact active-list overflow fallback
-            ],
+            entries: &group_3_layout(),
         });
 
         // Reflection composition is a second draw in the same render pass. Its
@@ -468,6 +387,10 @@ impl DeferredLightPass {
                     binding: 12,
                     resource: fallback_view_remaps.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: fallback_dir_vis_lights.as_entire_binding(),
+                },
             ],
         });
 
@@ -477,7 +400,7 @@ impl DeferredLightPass {
             immediate_size: 0,
         });
         let pipeline = helio_core::shader::create_render_pipeline_deferred(
-            &device,
+            device,
             wgpu::RenderPipelineDescriptor {
                 label: Some("DeferredLight Pipeline"),
                 layout: Some(&pipeline_layout),
@@ -507,6 +430,48 @@ impl DeferredLightPass {
                 cache: None,
             },
         );
+        let composite_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("DeferredComposite PL"),
+                bind_group_layouts: &[
+                    Some(&bgl_0),
+                    Some(&bgl_1),
+                    Some(&composite_bgl_2),
+                    Some(&bgl_3),
+                ],
+                immediate_size: 0,
+            });
+        let composite_pipeline = helio_core::shader::create_render_pipeline_deferred(
+            device,
+            wgpu::RenderPipelineDescriptor {
+                label: Some("DeferredComposite Pipeline"),
+                layout: Some(&composite_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_composite"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: pre_aa_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            },
+        );
         let reflection_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("DeferredReflection PL"),
@@ -514,11 +479,12 @@ impl DeferredLightPass {
                     Some(&bgl_0),
                     Some(&reflection_bgl_1),
                     Some(&reflection_bgl_2),
+                    Some(&bgl_3),
                 ],
                 immediate_size: 0,
             });
         let reflection_pipeline = helio_core::shader::create_render_pipeline_deferred(
-            &device,
+            device,
             wgpu::RenderPipelineDescriptor {
                 label: Some("DeferredReflection Additive Pipeline"),
                 layout: Some(&reflection_pipeline_layout),
@@ -560,7 +526,7 @@ impl DeferredLightPass {
             },
         );
         let reflection_debug_pipeline = helio_core::shader::create_render_pipeline_deferred(
-            &device,
+            device,
             wgpu::RenderPipelineDescriptor {
                 label: Some("DeferredReflection Debug Pipeline"),
                 layout: Some(&reflection_pipeline_layout),
@@ -633,6 +599,7 @@ impl DeferredLightPass {
 
         // Without the lights' IES profiles: their stand-in (the sampler's too).
         let fallback_ies_view = helio_light_api::ies_stand_in(device, queue);
+        let ltc_table = helio_light_api::ltc_table(device, queue);
         let ies_sampler = helio_light_api::ies_sampler(device);
 
         let fallback_reflection_captures = device.create_buffer(&wgpu::BufferDescriptor {
@@ -649,6 +616,10 @@ impl DeferredLightPass {
         // Fallback 1×1 black Rgba16Float planar reflection texture.
         let (_fallback_planar_texture, fallback_planar_view) =
             black_2d_texture(device, queue, "Deferred Fallback Planar");
+
+        // Fallback 1×1 black Rgba16Float direct denoised signal texture.
+        let (_fallback_direct_texture, fallback_direct_view) =
+            black_2d_texture(device, queue, "Deferred No Direct Signal");
 
         // Fallback 1×1 Rg16Float surface channel holding the plain tag.
         let fallback_surface_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -689,6 +660,7 @@ impl DeferredLightPass {
 
         Self {
             pipeline,
+            composite_pipeline,
             reflection_pipeline,
             reflection_debug_pipeline,
             globals_buf,
@@ -698,28 +670,30 @@ impl DeferredLightPass {
             fallback_view_remaps,
             fallback_atmosphere,
             fallback_sky_table,
+            fallback_dir_vis_lights,
+            fallback_dir_vis_view,
             bind_group_0_key: None,
             bgl_1,
             bgl_2,
+            composite_bgl_2,
             bgl_3,
             reflection_bgl_1,
             reflection_bgl_2,
             bind_group_0,
             bind_group_1: None,
             bind_group_2: None,
+            composite_bind_group_2: None,
             bind_group_3: None,
             reflection_bind_group_1: None,
             reflection_bind_group_2: None,
             bind_group_1_key: None,
             bind_group_2_key: None,
+            composite_bind_group_2_key: None,
             bind_group_3_key: None,
             reflection_bind_group_1_key: None,
             reflection_bind_group_2_key: None,
+            fallback_zbin_data,
             fallback_tile_counts,
-            fallback_tile_offsets,
-            fallback_binned_tile_lights,
-            fallback_active_light_indices,
-            fallback_local_visibility,
             fallback_indirect_diffuse,
             pre_aa_format,
             fallback_shadow_view,
@@ -736,12 +710,15 @@ impl DeferredLightPass {
             fallback_surface_view,
             fallback_ssr_view,
             fallback_planar_view,
+            fallback_direct_view,
             fallback_ies_view,
+            ltc_table,
             ies_profiles: None,
             ies_sampler,
             contact_reach: helio_light_api::ShadowSettings::default().contact_distance,
             sun_traced: false,
-            leaf_transmission_lobe: helio_light_api::ShadowSettings::default().leaf_transmission_lobe,
+            leaf_transmission_lobe: helio_light_api::ShadowSettings::default()
+                .leaf_transmission_lobe,
             debug_mode: 0,
             unlit_debug_view: false,
             measured_lighting_ms: 0.0,
@@ -833,14 +810,10 @@ impl RenderPass for DeferredLightPass {
             helio_frame_api::gbuffer::SSS,
             helio_frame_api::gbuffer::EXTRA,
             helio_frame_api::gbuffer::DEPTH,
-            helio_light_api::SHADOW_ATLAS,
-            helio_light_api::STATIC_SHADOW_ATLAS,
-            helio_light_api::SHADOW_SAMPLER,
-            helio_light_api::SHADOW_TRANSMITTANCE,
-            helio_light_api::SHADOW_CASTER_COUNTS,
             SKY_FRAME,
             SKY_TABLE,
             SUN_VISIBILITY,
+            helio_light_api::LIGHT_ZBIN_DATA,
             helio_light_api::TILE_LIGHT_COUNTS,
             INDIRECT_DIFFUSE,
             helio_core::resource_keys::RENDER_ENVIRONMENT,
@@ -852,7 +825,18 @@ impl RenderPass for DeferredLightPass {
     }
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read_optional(helio_light_api::REMAPPED_TILE_LIGHTS);
+        builder.read_optional(helio_light_api::SHADOW_ATLAS);
+        builder.read_optional(helio_light_api::STATIC_SHADOW_ATLAS);
+        builder.read_optional(helio_light_api::SHADOW_SAMPLER);
+        builder.read_optional(helio_light_api::SHADOW_TRANSMITTANCE);
+        builder.read_optional(helio_light_api::SHADOW_CASTER_COUNTS);
+        builder.read_optional(helio_light_api::SHADOW_MATRICES);
+        builder.read_optional(helio_light_api::LIGHT_ZBINS);
+        builder.read_optional(DIRECTIONAL_VISIBILITY);
+        builder.read_optional(DIRECTIONAL_VISIBILITY_LIGHTS);
+        builder.read_optional("direct_diffuse_denoised0");
+        builder.read_optional("direct_diffuse_denoised1");
+        builder.read_optional("direct_specular_denoised0");
         builder.read_optional(SKY_RADIANCE);
         builder.read_optional(helio_frame_api::lighting::indirect_occlusion::TEXTURE);
         builder.read_optional(helio_frame_api::lighting::indirect_occlusion::FAR);
@@ -887,10 +871,6 @@ impl RenderPass for DeferredLightPass {
                 .map_or(0, |lights| lights.row_capacity()),
             ambient_intensity,
             ambient_color: [ambient_color[0], ambient_color[1], ambient_color[2], 1.0],
-            // Must match CSM_SPLITS constant in shadow_matrices.wgsl ([16,80,300,1400]).
-            // The shadow matrices are computed for these distances, so cascade selection
-            // must use the same values or shadow maps will be sampled outside their valid range.
-            csm_splits: helio_light_api::CSM_SPLITS,
             debug_mode: self.debug_mode,
             num_tiles_x: ctx.width.div_ceil(16),
             // SceneDB is the only reflection-capture source: fixed capacity,
@@ -981,13 +961,16 @@ impl RenderPass for DeferredLightPass {
                 helio_frame_api::gbuffer::EXTRA,
             ))
             .unwrap_or(&self.fallback_surface_view);
-        // The sun's visibility at each pixel: occluders' and media's together
-        // (`sun_visibility`), or the occluders' alone.
-        let directional_visibility_view = ctx
+        // The sun's cloud-combined visibility (`sun_visibility`) and the
+        // budgeted infinite lights' visibility array (`directional_visibility`).
+        let sun_visibility_view = ctx
             .registry
             .texture_binding(SUN_VISIBILITY)
-            .or_else(|| ctx.registry.texture_binding(DIRECTIONAL_VISIBILITY))
             .unwrap_or(&self.fallback_ssr_view);
+        let directional_visibility_view = ctx
+            .registry
+            .texture_binding(DIRECTIONAL_VISIBILITY)
+            .unwrap_or(&self.fallback_dir_vis_view);
         // The frame's indirect occlusion; the 1x1 stand-in reads as nothing occluded.
         let occlusion_view = ctx
             .registry
@@ -1008,7 +991,7 @@ impl RenderPass for DeferredLightPass {
             surface_view,
             sss_view,
             extra_view,
-            directional_visibility_view,
+            sun_visibility_view,
             occlusion_view,
             far_occlusion_view,
         ]
@@ -1034,7 +1017,7 @@ impl RenderPass for DeferredLightPass {
                     texture_view_entry(8, sss_view),
                     // Extra surface data (binding 9)
                     texture_view_entry(9, extra_view),
-                    texture_view_entry(10, directional_visibility_view),
+                    texture_view_entry(10, sun_visibility_view),
                     texture_view_entry(11, occlusion_view),
                     texture_view_entry(12, far_occlusion_view),
                 ],
@@ -1048,6 +1031,8 @@ impl RenderPass for DeferredLightPass {
             gbuffer.views[3],
             ctx.depth,
             surface_view,
+            sss_view,
+            extra_view,
             occlusion_view,
             far_occlusion_view,
         ]
@@ -1068,6 +1053,8 @@ impl RenderPass for DeferredLightPass {
                             resource: wgpu::BindingResource::TextureView(ctx.depth),
                         },
                         texture_view_entry(7, surface_view),
+                        texture_view_entry(8, sss_view),
+                        texture_view_entry(9, extra_view),
                         texture_view_entry(11, occlusion_view),
                         texture_view_entry(12, far_occlusion_view),
                     ],
@@ -1143,85 +1130,138 @@ impl RenderPass for DeferredLightPass {
             .get(helio_core::ResourceKey::new(INDIRECT_SPECULAR_LAYERS[1]))
             .unwrap_or(&self.fallback_planar_view);
 
+        let use_composite = ctx
+            .registry
+            .texture_view(helio_core::ResourceKey::new("direct_diffuse_denoised0"))
+            .is_some()
+            && ctx
+                .registry
+                .texture_view(helio_core::ResourceKey::new(DIRECTIONAL_VISIBILITY))
+                .is_some()
+            && !matches!(self.debug_mode, 10 | 11 | 38 | 50 | 51 | 52);
+
         let lights_handle = ctx.scene_buffers.get(BufferKey::of(LIGHT_LIST));
+        let lights_epoch = lights_handle.map_or(usize::MAX, |handle| handle.epoch as usize);
         let lights_buf = lights_handle
             .map(|handle| &handle.buffer)
             .unwrap_or(ctx.camera);
-        let shadow_matrices_buf = ctx
-            .registry
-            .get::<helio_light_api::ShadowMatricesFrameData<'_>>(helio_light_api::shadow_matrices())
-            .map(|s| s.shadow_matrices)
-            .unwrap_or(ctx.camera);
-        let scene_key = (
-            // SceneDB epoch, not this frame's handle address: a reallocated
-            // lights buffer can land at the same address.
-            lights_handle.map_or(usize::MAX, |handle| handle.epoch as usize),
-            [
-                shadow_view.clone(),
-                static_shadow_view.clone(),
-                ies_view.clone(),
-                transmittance_view.clone(),
-                sky_view.clone(),
-            ],
-            [
-                shadow_sampler.clone(),
-                self.shadow_depth_sampler.clone(),
-                self.ies_sampler.clone(),
-            ],
-            shadow_matrices_buf.clone(),
-        );
-        if self.bind_group_2_key.as_ref() != Some(&scene_key) {
-            self.bind_group_2 = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("DeferredLight BG2"),
-                layout: &self.bgl_2,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: lights_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(shadow_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(shadow_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: shadow_matrices_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::Sampler(&self.shadow_depth_sampler),
-                    },
-                    // Static shadow atlas (binding 11) — cached, only changes with Static topology
-                    texture_view_entry(11, static_shadow_view),
-                    // IES textures (binding 18) — from frame resources, fallback to identity
-                    wgpu::BindGroupEntry {
-                        binding: 18,
-                        resource: wgpu::BindingResource::TextureView(ies_view),
-                    },
-                    // IES sampler (binding 19)
-                    wgpu::BindGroupEntry {
-                        binding: 19,
-                        resource: wgpu::BindingResource::Sampler(&self.ies_sampler),
-                    },
-                    texture_view_entry(20, transmittance_view),
-                    wgpu::BindGroupEntry {
-                        binding: 21,
-                        resource: wgpu::BindingResource::Sampler(&self.fallback_env_sampler),
-                    },
-                    // The sky's radiance table and its sampler (the clear coat's
-                    // sky reflection).
-                    texture_view_entry(22, sky_view),
-                    wgpu::BindGroupEntry {
-                        binding: 23,
-                        resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
-                    },
+        if use_composite {
+            let dd0_view = ctx
+                .registry
+                .texture_view(helio_core::ResourceKey::new("direct_diffuse_denoised0"))
+                .unwrap_or(&self.fallback_direct_view);
+            let dd1_view = ctx
+                .registry
+                .texture_view(helio_core::ResourceKey::new("direct_diffuse_denoised1"))
+                .unwrap_or(&self.fallback_direct_view);
+            let ds0_view = ctx
+                .registry
+                .texture_view(helio_core::ResourceKey::new("direct_specular_denoised0"))
+                .unwrap_or(&self.fallback_direct_view);
+            let composite_key = (
+                lights_epoch,
+                [
+                    dd0_view.clone(),
+                    dd1_view.clone(),
+                    ds0_view.clone(),
+                    directional_visibility_view.clone(),
                 ],
-            }));
-            self.bind_group_2_key = Some(scene_key);
+            );
+            if self.composite_bind_group_2_key.as_ref() != Some(&composite_key) {
+                self.composite_bind_group_2 =
+                    Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("DeferredComposite BG2"),
+                        layout: &self.composite_bgl_2,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: lights_buf.as_entire_binding(),
+                            },
+                            texture_view_entry(24, dd0_view),
+                            texture_view_entry(25, dd1_view),
+                            texture_view_entry(26, ds0_view),
+                            texture_view_entry(27, directional_visibility_view),
+                        ],
+                    }));
+                self.composite_bind_group_2_key = Some(composite_key);
+            }
+        } else {
+            let shadow_matrices_buf = ctx
+                .registry
+                .get::<helio_light_api::ShadowMatricesFrameData<'_>>(
+                    helio_light_api::shadow_matrices(),
+                )
+                .map(|s| s.shadow_matrices)
+                .unwrap_or(ctx.camera);
+            let scene_key = (
+                // SceneDB epoch, not this frame's handle address: a reallocated
+                // lights buffer can land at the same address.
+                lights_epoch,
+                [
+                    shadow_view.clone(),
+                    static_shadow_view.clone(),
+                    ies_view.clone(),
+                    transmittance_view.clone(),
+                ],
+                [
+                    shadow_sampler.clone(),
+                    self.shadow_depth_sampler.clone(),
+                    self.ies_sampler.clone(),
+                ],
+                shadow_matrices_buf.clone(),
+            );
+            if self.bind_group_2_key.as_ref() != Some(&scene_key) {
+                self.bind_group_2 =
+                    Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("DeferredLight BG2"),
+                        layout: &self.bgl_2,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: lights_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(shadow_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: shadow_matrices_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: wgpu::BindingResource::Sampler(
+                                    &self.shadow_depth_sampler,
+                                ),
+                            },
+                            // Static shadow atlas (binding 11) — cached, only changes with Static topology
+                            texture_view_entry(11, static_shadow_view),
+                            // IES textures (binding 18) — from frame resources, fallback to identity
+                            wgpu::BindGroupEntry {
+                                binding: 18,
+                                resource: wgpu::BindingResource::TextureView(ies_view),
+                            },
+                            // IES sampler (binding 19)
+                            wgpu::BindGroupEntry {
+                                binding: 19,
+                                resource: wgpu::BindingResource::Sampler(&self.ies_sampler),
+                            },
+                            texture_view_entry(20, transmittance_view),
+                            wgpu::BindGroupEntry {
+                                binding: 21,
+                                resource: wgpu::BindingResource::Sampler(
+                                    &self.fallback_env_sampler,
+                                ),
+                            },
+                            texture_view_entry(28, &self.ltc_table),
+                        ],
+                    }));
+                self.bind_group_2_key = Some(scene_key);
+            }
         }
 
         let reflection_scene_key = (
@@ -1263,54 +1303,26 @@ impl RenderPass for DeferredLightPass {
             self.reflection_bind_group_2_key = Some(reflection_scene_key);
         }
 
-        // ── Bind group 3: tile light culling results ──────────────────────────
-        let remapped_lights = ctx
+        // ── Bind group 3: Z-binned light culling + indirect diffuse ───────────
+        let zbin_data = ctx
             .registry
-            .buffer_binding(helio_light_api::REMAPPED_TILE_LIGHTS)
-            .unwrap_or(&self.fallback_tile_counts);
+            .buffer_binding(helio_light_api::LIGHT_ZBIN_DATA)
+            .unwrap_or(&self.fallback_zbin_data);
         let tile_counts = ctx
             .registry
             .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
                 helio_light_api::TILE_LIGHT_COUNTS,
             ))
             .unwrap_or(&self.fallback_tile_counts);
-        // The voxel terrain's shadows of each pixel's tile lights (a word a
-        // pixel; none: every light seen).
-        let local_visibility = ctx
-            .registry
-            .buffer_binding("local_visibility")
-            .unwrap_or(&self.fallback_local_visibility);
         // Indirect diffuse a pixel (the frame's `indirect_diffuse`).
         let gi_irradiance = ctx
             .registry
             .buffer_binding(INDIRECT_DIFFUSE)
             .unwrap_or(&self.fallback_indirect_diffuse);
-        let tile_offsets = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
-                helio_light_api::TILE_LIGHT_OFFSETS,
-            ))
-            .unwrap_or(&self.fallback_tile_offsets);
-        let binned_tile_lights = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
-                helio_light_api::BINNED_TILE_LIGHTS,
-            ))
-            .unwrap_or(&self.fallback_binned_tile_lights);
-        let active_light_indices = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
-                helio_light_api::ACTIVE_LIGHT_INDICES,
-            ))
-            .unwrap_or(&self.fallback_active_light_indices);
         let tile_key = [
-            remapped_lights.clone(),
+            zbin_data.clone(),
             tile_counts.clone(),
-            local_visibility.clone(),
             gi_irradiance.clone(),
-            tile_offsets.clone(),
-            binned_tile_lights.clone(),
-            active_light_indices.clone(),
         ];
         if self.bind_group_3_key.as_ref() != Some(&tile_key) {
             self.bind_group_3 = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1319,31 +1331,15 @@ impl RenderPass for DeferredLightPass {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: remapped_lights.as_entire_binding(),
+                        resource: zbin_data.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: tile_counts.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: local_visibility.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
                         binding: 3,
                         resource: gi_irradiance.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: tile_offsets.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: binned_tile_lights.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: active_light_indices.as_entire_binding(),
                     },
                 ],
             }));
@@ -1379,6 +1375,10 @@ impl RenderPass for DeferredLightPass {
             .registry
             .buffer_binding(VIEW_REMAP_SPACES)
             .unwrap_or(&self.fallback_view_remaps);
+        let dir_vis_lights = ctx
+            .registry
+            .buffer_binding(DIRECTIONAL_VISIBILITY_LIGHTS)
+            .unwrap_or(&self.fallback_dir_vis_lights);
         let key_0 = [
             ctx.camera.clone(),
             caster_counts.clone(),
@@ -1386,6 +1386,7 @@ impl RenderPass for DeferredLightPass {
             sky_table.clone(),
             view_remaps.clone(),
             remap_spaces.clone(),
+            dir_vis_lights.clone(),
         ];
         if self.bind_group_0_key.as_ref() != Some(&key_0) {
             self.bind_group_0 = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1424,17 +1425,29 @@ impl RenderPass for DeferredLightPass {
                         binding: 12,
                         resource: remap_spaces.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: dir_vis_lights.as_entire_binding(),
+                    },
                 ],
             });
             self.bind_group_0_key = Some(key_0);
         }
 
         let mut rp = ctx.render_cmds().unwrap();
-        rp.set_pipeline(&self.pipeline);
-        rp.set_bind_group(0, &self.bind_group_0, &[]);
-        rp.set_bind_group(1, self.bind_group_1.as_ref().unwrap(), &[]);
-        rp.set_bind_group(2, self.bind_group_2.as_ref().unwrap(), &[]);
-        rp.set_bind_group(3, self.bind_group_3.as_ref().unwrap(), &[]);
+        if use_composite {
+            rp.set_pipeline(&self.composite_pipeline);
+            rp.set_bind_group(0, &self.bind_group_0, &[]);
+            rp.set_bind_group(1, self.bind_group_1.as_ref().unwrap(), &[]);
+            rp.set_bind_group(2, self.composite_bind_group_2.as_ref().unwrap(), &[]);
+            rp.set_bind_group(3, self.bind_group_3.as_ref().unwrap(), &[]);
+        } else {
+            rp.set_pipeline(&self.pipeline);
+            rp.set_bind_group(0, &self.bind_group_0, &[]);
+            rp.set_bind_group(1, self.bind_group_1.as_ref().unwrap(), &[]);
+            rp.set_bind_group(2, self.bind_group_2.as_ref().unwrap(), &[]);
+            rp.set_bind_group(3, self.bind_group_3.as_ref().unwrap(), &[]);
+        }
         rp.draw(0..3, 0..1);
 
         let reflection_pipeline = if matches!(self.debug_mode, 30 | 31) {
@@ -1446,6 +1459,7 @@ impl RenderPass for DeferredLightPass {
         rp.set_bind_group(0, &self.bind_group_0, &[]);
         rp.set_bind_group(1, self.reflection_bind_group_1.as_ref().unwrap(), &[]);
         rp.set_bind_group(2, self.reflection_bind_group_2.as_ref().unwrap(), &[]);
+        rp.set_bind_group(3, self.bind_group_3.as_ref().unwrap(), &[]);
         rp.draw(0..3, 0..1);
         Ok(())
     }
@@ -1799,6 +1813,28 @@ fn base_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
     ]
 }
 
+/// Composite lighting, group 2: lights, the direct pass's denoised
+/// diffuse (YCoCg + directional gradients) and demodulated specular outputs,
+/// and the budgeted infinite lights' visibility array.
+fn composite_group_2_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
+    vec![
+        storage_entry(0),
+        texture_entry(24, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(25, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(26, wgpu::TextureSampleType::Float { filterable: false }),
+        wgpu::BindGroupLayoutEntry {
+            binding: 27,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        },
+    ]
+}
+
 /// Base lighting, group 2: lights, shadows, IES profiles.
 fn base_group_2_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
     vec![
@@ -1872,15 +1908,8 @@ fn base_group_2_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         },
-        // The sky's radiance table (22) and its sampler (23): the clear
-        // coat's sky reflection.
-        sky_radiance_entry(22),
-        wgpu::BindGroupLayoutEntry {
-            binding: 23,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        },
+        // The shaped lights' closed-form table (binding 28).
+        helio_light_api::ltc_table_layout_entry(28, wgpu::ShaderStages::FRAGMENT),
     ]
 }
 
@@ -1901,6 +1930,8 @@ fn reflection_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
             count: None,
         },
         texture_entry(7, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(8, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(9, wgpu::TextureSampleType::Float { filterable: false }),
         texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
         texture_entry(12, wgpu::TextureSampleType::Float { filterable: false }),
     ]
@@ -2142,11 +2173,13 @@ mod layout_tests {
     #[test]
     fn each_entry_point_fits_the_portable_texture_limit() {
         let base = sampled_textures(&[base_group_1_layout(), base_group_2_layout()]);
+        let composite = sampled_textures(&[base_group_1_layout(), composite_group_2_layout()]);
         let reflection =
             sampled_textures(&[reflection_group_1_layout(), reflection_group_2_layout()]);
         assert_eq!(base, BASE_SAMPLED_TEXTURE_COUNT);
+        assert_eq!(composite, COMPOSITE_SAMPLED_TEXTURE_COUNT);
         assert_eq!(reflection, REFLECTION_SAMPLED_TEXTURE_COUNT);
-        assert!(base <= 16 && reflection <= 16);
+        assert!(base <= 16 && composite <= 16 && reflection <= 16);
     }
 
     /// Every pixel runs this shader: no per-frame table (the atmosphere's
@@ -2161,4 +2194,140 @@ mod layout_tests {
         let copies = helio_core::shader::value_array_copies(&source).unwrap();
         assert!(copies.is_empty(), "{copies:#?}");
     }
+
+    #[test]
+    fn deferred_entry_points_match_hand_written_layouts() {
+        let source = helio_core::shader::resolve_with(
+            include_str!("../shaders/deferred_lighting.wgsl"),
+            SHADER_SNIPPETS,
+        );
+        let g0 = group_0_layout();
+        let g1 = base_group_1_layout();
+        let g2 = base_group_2_layout();
+        let g2_comp = composite_group_2_layout();
+        let g3 = group_3_layout();
+        let rg1 = reflection_group_1_layout();
+        let rg2 = reflection_group_2_layout();
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "fs_main",
+            &[(0, &g0), (1, &g1), (2, &g2), (3, &g3)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "fs_composite",
+            &[(0, &g0), (1, &g1), (2, &g2_comp), (3, &g3)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "fs_reflection",
+            &[(0, &g0), (1, &rg1), (2, &rg2), (3, &g3)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+fn group_0_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
+    vec![
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 7,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 8,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(16),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 9,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(SKY_FRAME_BYTES),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 10,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(SKY_TABLE_BYTES),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 11,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(VIEW_REMAPS_BYTES),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 12,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(VIEW_REMAP_SPACES_BYTES),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 13,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(DIRECTIONAL_VISIBILITY_LIGHTS_BYTES),
+            },
+            count: None,
+        },
+    ]
+}
+
+fn group_3_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
+    vec![
+        storage_entry(0), // light_zbin_data
+        storage_entry(1), // tile_light_counts
+        storage_entry(3), // indirect diffuse a pixel
+    ]
 }
