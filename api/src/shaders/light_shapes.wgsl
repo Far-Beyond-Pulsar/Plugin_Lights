@@ -319,7 +319,7 @@ fn light_sphere_basis(light: GpuLight) -> mat3x3<f32> {
 }
 
 // Single-basis encode/decode helpers shared by `light_shape_word`,
-// `light_shape_point`, `light_shape_at_width` and `light_sample_evaluate_width`.
+// `light_shape_point`, `light_shape_at` and `light_sample_evaluate`.
 fn light_rect_word_of(f: LightRectFrame, y: vec3<f32>) -> u32 {
     return light_point_word(dot(y - f.corner, f.ex) / f.w, dot(y - f.corner, f.ey) / f.h);
 }
@@ -433,9 +433,9 @@ fn light_shape_at_none() -> LightShapeAt {
     return LightShapeAt(vec3<f32>(0.0, 0.0, 1.0), 0.0, vec3<f32>(0.0), 0.0, 0.0);
 }
 
-fn light_shape_at_width(light: GpuLight, p: vec3<f32>, word: u32, eye: vec3<f32>, width: f32) -> LightShapeAt {
+fn light_shape_at(light: GpuLight, p: vec3<f32>, word: u32, eye: vec3<f32>) -> LightShapeAt {
     if !light_has_extent(light) {
-        let r = light_incidence_at(light, p, eye, width);
+        let r = light_incidence(light, p, eye);
         return LightShapeAt(r.L, select(r.distance, 1e30, light.light_type == LIGHT_DIRECTIONAL), r.radiance, 1.0, 0.0);
     }
     if light.light_type == LIGHT_DIRECTIONAL {
@@ -521,10 +521,6 @@ fn light_shape_at_width(light: GpuLight, p: vec3<f32>, word: u32, eye: vec3<f32>
     return LightShapeAt(L, d, le * light_profile(light, -L, p), measure, pdf);
 }
 
-fn light_shape_at(light: GpuLight, p: vec3<f32>, word: u32, eye: vec3<f32>) -> LightShapeAt {
-    return light_shape_at_width(light, p, word, eye, 0.0);
-}
-
 // ── Sampling ────────────────────────────────────────────────────────────────
 
 // The word of a point drawn on a local light of extent from frame point `p`
@@ -608,13 +604,13 @@ fn light_shape_draw(light: GpuLight, p: vec3<f32>, u: vec2<f32>, random: u32) ->
 // `light_query_position_uniforms`). Builds each shape's basis and spherical
 // parametrization once, encodes the drawn point in the light's own coordinates
 // and evaluates at the decoded lattice point (exact parity with `light_shape_at`).
-fn light_sample_evaluate_width(light: GpuLight, p: vec3<f32>, random: u32, eye: vec3<f32>, width: f32) -> LightShapeSample {
+fn light_sample_evaluate(light: GpuLight, p: vec3<f32>, random: u32, eye: vec3<f32>) -> LightShapeSample {
     if !light_has_extent(light) {
-        let r = light_incidence_at(light, p, eye, width);
+        let r = light_incidence(light, p, eye);
         return LightShapeSample(r.L, r.radiance, select(r.distance, 1e30, light.light_type == LIGHT_DIRECTIONAL), 0.0, 0u);
     }
     if light.light_type == LIGHT_DIRECTIONAL {
-        let at = light_shape_at_width(light, p, random, eye, width);
+        let at = light_shape_at(light, p, random, eye);
         if !(at.pdf > 0.0) || all(at.seen <= vec3<f32>(0.0)) { return light_shape_none(); }
         return LightShapeSample(at.L, at.seen / at.pdf, at.distance, at.pdf, random);
     }
@@ -718,10 +714,6 @@ fn light_sample_evaluate_width(light: GpuLight, p: vec3<f32>, random: u32, eye: 
     let seen = le * light_profile(light, -L, p);
     if all(seen <= vec3<f32>(0.0)) { return light_shape_none(); }
     return LightShapeSample(L, seen / pdf, d, pdf, word);
-}
-
-fn light_sample_evaluate(light: GpuLight, p: vec3<f32>, random: u32, eye: vec3<f32>) -> LightShapeSample {
-    return light_sample_evaluate_width(light, p, random, eye, 0.0);
 }
 
 // ── Densities ───────────────────────────────────────────────────────────────

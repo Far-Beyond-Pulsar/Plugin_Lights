@@ -394,16 +394,6 @@ fn closed_form(@builtin(global_invocation_id) id: vec3<u32>) {
     let e = bsdf_albedo(clamp(dot(c.n.xyz, c.wo.xyz), LIGHT_LTC_MIN_COS, 1.0), bsdf_alphas(specular));
     out[i] = vec4<f32>(light_ltc(light, c.p.xyz, diffuse, c.wo.xyz).x, light_ltc(light, c.p.xyz, specular, c.wo.xyz).x, e.x, bsdf_compensation(e, vec3<f32>(1.0)).x);
 }
-
-@compute @workgroup_size(64)
-fn arrival_widths(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if i >= params.y { return; }
-    let c = cases[i];
-    let width = bitcast<f32>(c.light.y);
-    let r = light_arrival_at(lights[c.light.x], c.p.xyz, width);
-    out[i] = vec4<f32>(r.radiance, r.distance);
-}
 ";
 
 const SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
@@ -1182,67 +1172,4 @@ fn the_closed_form_matches_the_quadrature_within_the_fit() {
             point.name
         );
     }
-}
-
-#[test]
-fn footprint_averaged_arrival_matches_point_and_caps_singularity() {
-    let Some(gpu) = gpu() else {
-        eprintln!("no GPU: skipped");
-        return;
-    };
-    let light = helio_light_api::GpuLight {
-        position_range: [0.0, 0.0, 0.0, 20.0],
-        color_intensity: [1.0, 0.5, 0.25, 10.0],
-        shadow_index: u32::MAX,
-        light_type: 1,
-        ..Default::default()
-    };
-    let lights = [light];
-    // (distance d, width)
-    let specs: [(f32, f32); 4] = [
-        (5.0, 0.0),   // point arrival
-        (5.0, 0.005), // small u <= 1e-4 Taylor fallback
-        (0.02, 0.0),  // singular 1/d^2 point arrival
-        (0.02, 1.0),  // finite footprint averages over disc of radius 0.5
-    ];
-    let rows: Vec<Case> = specs
-        .iter()
-        .map(|&(d, width)| Case {
-            p: [d, 0.0, 0.0, 1.0],
-            n: [1.0, 0.0, 0.0, 0.0],
-            wo: [1.0, 0.0, 0.0, 0.0],
-            light: [0, width.to_bits(), 0, 0],
-        })
-        .collect();
-    let got = run(
-        &gpu,
-        "arrival_widths",
-        &lights,
-        &rows,
-        &[],
-        [0, rows.len() as u32, 0, 0],
-        rows.len() as u32,
-    );
-    // Point vs Taylor fallback at d = 5.0 (u = (0.0025/5)^2 = 2.5e-7 <= 1e-4).
-    assert!(
-        (got[1][0] - got[0][0]).abs() <= 1e-5 * got[0][0],
-        "small-u Taylor branch mismatch: {} vs {}",
-        got[1][0],
-        got[0][0]
-    );
-    // Exact ln(1 + r^2/d2)/r^2 vs point 1/d2 where d2 = d^2 + 1e-4 (`light_arrival_at`).
-    let d2 = f64::from(0.02f32) * f64::from(0.02f32) + 1e-4;
-    let r = 0.5f64;
-    let ratio = (got[3][0] / got[2][0]) as f64;
-    let expected_ratio = ((r * r / d2).ln_1p() / (r * r)) / (1.0 / d2);
-    assert!(
-        (ratio - expected_ratio).abs() <= 1e-3 * expected_ratio,
-        "footprint-averaged arrival ratio {ratio} vs exact {expected_ratio}"
-    );
-    assert!(
-        got[3][0] < 0.05 * got[2][0],
-        "finite footprint must cap 1/d^2 spike: {} vs {}",
-        got[3][0],
-        got[2][0]
-    );
 }

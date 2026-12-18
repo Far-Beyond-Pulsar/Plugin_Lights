@@ -1157,3 +1157,32 @@ fn empty_rows_do_not_crowd_the_sun_out_of_the_infinite_budget() {
         );
     }
 }
+
+/// A query's width (the footprint of the ray that found the point) never
+/// dims a light: averaging its inverse square over that disk took 30% of the
+/// cathedral's indirect light and biased the path tracer past a bounce.
+#[test]
+fn a_wide_query_reads_a_near_light_as_a_point_does() {
+    let Some(gpu) = gpu() else { return };
+    let lights = vec![point_light(
+        Vec3::new(0.0, 0.45, 0.0),
+        Vec3::ONE,
+        20.0,
+        10.0,
+    )];
+    let queries: Vec<LightQuery> = [0.0f32, 4.0]
+        .iter()
+        .map(|&width| LightQuery {
+            position: [0.0, 0.0, 0.0],
+            width,
+            normal: pack_unit([0.0, 1.0, 0.0]),
+            random: hash(7),
+            pick: hash(11),
+            space: 0,
+        })
+        .collect();
+    let (rows, _) = answer(gpu, &lights, &queries, Vec3::ZERO);
+    assert!(rows[0].found() && rows[1].found());
+    assert!(rows[0].radiance[0] > 0.0);
+    assert_eq!(rows[0].radiance, rows[1].radiance);
+}
