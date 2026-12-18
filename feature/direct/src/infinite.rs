@@ -5,7 +5,8 @@
 //! carrying blocker distance), denoises each active slot via
 //! `SignalKind::Visibility`, and packs [`DIRECTIONAL_VISIBILITY`]
 //! (`texture_2d_array<f32>`) and [`DIRECTIONAL_VISIBILITY_LIGHTS`] before
-//! `CloudTracePass`.
+//! `CloudTracePass`. A term an earlier occluder published for the same
+//! direction multiplies into its layer.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -304,6 +305,16 @@ fn pack_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
                 min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: compute,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
             },
             count: None,
         },
@@ -704,6 +715,8 @@ impl RenderPass for DirectInfinitePass {
                 for &r in self.optional_reads {
                     builder.read_optional(r);
                 }
+                // An earlier occluder's term, which the packed layers multiply.
+                builder.read_optional(DIRECTIONAL_VISIBILITY);
             }
         }
     }
@@ -883,6 +896,14 @@ impl RenderPass for DirectInfinitePass {
                                 },
                                 entry(2, &state.pack_uniforms[k]),
                                 entry(3, &state.selection),
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        ctx.registry
+                                            .texture_binding(DIRECTIONAL_VISIBILITY)
+                                            .unwrap_or(&state.stand_in_array),
+                                    ),
+                                },
                             ],
                         },
                     );
@@ -1121,5 +1142,131 @@ mod tests {
         .validate(&pack_mod)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&pack_text)));
         helio_core::shader::reflection::reflect_entry(&pack_text, "direct_infinite_pack").unwrap();
+    }
+
+    /// The packed layer multiplies what an earlier occluder published for the
+    /// same direction (the impostors' traced shadows), and only for it.
+    #[test]
+    fn packing_multiplies_an_earlier_occluder_s_term() {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &pack_layout_entries(),
+        });
+        let module = helio_core::shader::module_with(
+            &device,
+            "pack test",
+            helio_core::include_wgsl!("../shaders/direct_infinite_pack.wgsl"),
+            &[denoise::VISIBILITY_SNIPPET],
+        );
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            })),
+            module: &module,
+            entry_point: Some("direct_infinite_pack"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let usage = wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC;
+        // A zeroed denoiser output reads as fully visible.
+        let (_, _, denoised) = create_d2_array(&device, "denoised", [1, 1], 1, usage);
+        // One selected light, straight up.
+        let selection = storage_buffer(&device, "selection", SELECTION_BYTES);
+        queue.write_buffer(&selection, 0, bytemuck::bytes_of(&[1u32, 0, 0, 0]));
+        queue.write_buffer(&selection, 16, bytemuck::bytes_of(&[0.0f32, 1.0, 0.0, 1.0]));
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &params,
+            0,
+            bytemuck::bytes_of(&GpuPackParams {
+                size: [1, 1],
+                slot: 0,
+                src_scale: 1,
+            }),
+        );
+        let packed = |toward: [f32; 3]| -> u16 {
+            let (prior, prior_view, _) = create_d2_array(&device, "prior", [1, 1], 1, usage);
+            // Half visible towards `toward` (f16: 0.5 = 0x3800, 1 = 0x3c00).
+            let half = |v: f32| match v {
+                v if v == 1.0 => 0x3c00u16,
+                v if v == 0.5 => 0x3800,
+                _ => 0,
+            };
+            let texel = [half(0.5), half(toward[0]), half(toward[1]), half(toward[2])];
+            queue.write_texture(
+                prior.as_image_copy(),
+                bytemuck::cast_slice(&texel),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(8),
+                    rows_per_image: Some(1),
+                },
+                prior.size(),
+            );
+            let (out, _, out_layers) = create_d2_array(&device, "out", [1, 1], 1, usage);
+            let view = wgpu::BindingResource::TextureView;
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: view(&denoised[0]) },
+                    wgpu::BindGroupEntry { binding: 1, resource: view(&out_layers[0]) },
+                    entry(2, &params),
+                    entry(3, &selection),
+                    wgpu::BindGroupEntry { binding: 4, resource: view(&prior_view) },
+                ],
+            });
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 256,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            encoder.copy_texture_to_buffer(
+                out.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
+                out.size(),
+            );
+            queue.submit([encoder.finish()]);
+            staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let bytes = staging.slice(..).get_mapped_range().unwrap();
+            u16::from_le_bytes([bytes[0], bytes[1]])
+        };
+        assert_eq!(packed([0.0, 1.0, 0.0]), 0x3800, "the same sun: multiplied");
+        assert_eq!(packed([1.0, 0.0, 0.0]), 0x3c00, "another direction: ignored");
     }
 }
