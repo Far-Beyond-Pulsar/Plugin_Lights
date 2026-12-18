@@ -121,6 +121,8 @@ struct DeferredGlobals {
 pub struct DeferredLightPass {
     pipeline: helio_core::shader::DeferredRender,
     composite_pipeline: helio_core::shader::DeferredRender,
+    /// `fs_remapped`, drawn over the composite while the frame has view remaps.
+    remapped_pipeline: helio_core::shader::DeferredRender,
     /// `fs_infinite`, added over `fs_main` with the composite's layouts.
     infinite_pipeline: helio_core::shader::DeferredRender,
     reflection_pipeline: helio_core::shader::DeferredRender,
@@ -445,6 +447,38 @@ impl DeferredLightPass {
                 ],
                 immediate_size: 0,
             });
+        // `fs_main`'s bindings, over the composite: only remapped pixels.
+        let remapped_pipeline = helio_core::shader::create_render_pipeline_deferred(
+            device,
+            wgpu::RenderPipelineDescriptor {
+                label: Some("DeferredRemapped Pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_remapped"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: pre_aa_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            },
+        );
         let composite_pipeline = helio_core::shader::create_render_pipeline_deferred(
             device,
             wgpu::RenderPipelineDescriptor {
@@ -697,6 +731,7 @@ impl DeferredLightPass {
         Self {
             pipeline,
             composite_pipeline,
+            remapped_pipeline,
             infinite_pipeline,
             reflection_pipeline,
             reflection_debug_pipeline,
@@ -1244,7 +1279,14 @@ impl RenderPass for DeferredLightPass {
                 self.composite_bind_group_2_key = Some(composite_key);
             }
         }
-        if !use_composite {
+        // The sampled direct light knows no portal remap: remapped pixels are
+        // lit again in closed form over the composite.
+        let draw_remapped = use_composite
+            && ctx
+                .registry
+                .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(VIEW_REMAPS))
+                .is_some();
+        if !use_composite || draw_remapped {
             let shadow_matrices_buf = ctx
                 .registry
                 .get::<helio_light_api::ShadowMatricesFrameData<'_>>(
@@ -1508,6 +1550,11 @@ impl RenderPass for DeferredLightPass {
             rp.set_bind_group(3, self.bind_group_3.as_ref().unwrap(), &[]);
         }
         rp.draw(0..3, 0..1);
+        if draw_remapped {
+            rp.set_pipeline(&self.remapped_pipeline);
+            rp.set_bind_group(2, self.bind_group_2.as_ref().unwrap(), &[]);
+            rp.draw(0..3, 0..1);
+        }
         if draw_infinite {
             rp.set_pipeline(&self.infinite_pipeline);
             rp.set_bind_group(2, self.composite_bind_group_2.as_ref().unwrap(), &[]);
@@ -2275,6 +2322,12 @@ mod layout_tests {
         helio_core::shader::reflection::verify_entry_layout(
             &source,
             "fs_main",
+            &[(0, &g0), (1, &g1), (2, &g2), (3, &g3)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "fs_remapped",
             &[(0, &g0), (1, &g1), (2, &g2), (3, &g3)],
         )
         .unwrap_or_else(|e| panic!("{e}"));

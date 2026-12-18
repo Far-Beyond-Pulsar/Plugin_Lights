@@ -990,8 +990,9 @@ fn shade_deferred_light(
     return out;
 }
 
-@fragment
-fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+// Every light's closed-form terms: the whole frame without the composite
+// (`fs_main`), and the remapped pixels over it (`fs_remapped`).
+fn shade_closed_form(in: VSOut) -> vec4<f32> {
     let pix = vec2<i32>(i32(in.clip_pos.x), i32(in.clip_pos.y));
 
     let depth = textureLoad(gbuf_depth, pix, 0);
@@ -1138,6 +1139,21 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 
     let diffuse_ref = bsdf_diffuse_reflectance(g.lit_surface, g.NdV);
     return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, acc.Lo, acc.Lo_sheen, acc.Lo_coat);
+}
+
+@fragment
+fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+    return shade_closed_form(in);
+}
+
+// Drawn over `fs_composite` while the frame has view remaps: the sampled
+// direct light's signals know no portal remap, so a remapped pixel is lit
+// from its own space's lights here.
+@fragment
+fn fs_remapped(in: VSOut) -> @location(0) vec4<f32> {
+    let tag = textureLoad(gbuf_surface, vec2<i32>(in.clip_pos.xy), 0).rg;
+    if gbuffer_remap_of(tag) < 0 { discard; }
+    return shade_closed_form(in);
 }
 
 // Piece 5 composite entry point: combines the denoised ReSTIR DI diffuse and
