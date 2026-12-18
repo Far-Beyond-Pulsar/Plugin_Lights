@@ -40,12 +40,16 @@ fn shadow_settings(env: &BuildEnv<'_>) -> ShadowSettings {
 /// - the graph uses the forward lighting model (`model::FORWARD`), OR
 /// - the view is a secondary capture (`!is_primary()`) or secondary capture
 ///   views are enabled (`captures_enabled(env)`), OR
-/// - a feature or host explicitly demanded the atlas via [`ShadowAtlasDemand`].
+/// - a feature or host explicitly demanded the atlas via [`ShadowAtlasDemand`], OR
+/// - the build is the render graph pin probe (`PinProbe`).
 ///
 /// On the ray tier with `DirectQuality::Resampled` and no capture/explicit
 /// demand, returns `false` so no shadow atlas VRAM or passes are scheduled.
 pub fn shadow_atlas_needed(env: &BuildEnv<'_>) -> bool {
-    if !helio_feature_api::ray_queries_supported(env) {
+    // The pin probe reads the atlas passes' declarations on any device.
+    if env.setting::<helio_feature_api::PinProbe>().is_some()
+        || !helio_feature_api::ray_queries_supported(env)
+    {
         return true;
     }
     let direct = env.setting::<DirectSettings>().copied().unwrap_or_default();
