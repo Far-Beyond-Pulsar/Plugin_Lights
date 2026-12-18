@@ -84,7 +84,7 @@ impl Default for DirectSettings {
 
 /// The direct pass's host settings: a host lists it with its other settings
 /// groups.
-pub static DIRECT: Group = Group {
+pub const DIRECT: Group = Group {
     key: "direct",
     title: "Direct Light",
     description: "Direct light at the pixels from every local light and emitter: light samples \
@@ -165,7 +165,7 @@ pub static DIRECT: Group = Group {
 impl DirectSettings {
     /// The settings `settings` (of [`DIRECT`]) hold.
     pub fn from_settings(settings: &Resolved) -> Self {
-        debug_assert!(std::ptr::eq(settings.group(), &DIRECT));
+        debug_assert_eq!(settings.group().key, DIRECT.key);
         let int = |key: &str| settings.number(key) as u32;
         Self {
             enabled: settings.bool("enabled"),

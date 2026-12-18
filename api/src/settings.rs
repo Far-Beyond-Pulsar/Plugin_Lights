@@ -15,7 +15,7 @@ const QUALITY_TIERS: &[Choice] = &[
 
 /// The shadows' host settings: a host lists it with its other settings
 /// groups.
-pub static SHADOWS: Group = Group {
+pub const SHADOWS: Group = Group {
     key: "shadows",
     title: "Shadows",
     description: "The lights' shadow maps: their filtering and their atlas budget",
@@ -170,7 +170,7 @@ pub static SHADOWS: Group = Group {
 impl ShadowSettings {
     /// The settings `settings` (of [`SHADOWS`]) hold.
     pub fn from_settings(settings: &Resolved) -> Self {
-        debug_assert!(std::ptr::eq(settings.group(), &SHADOWS));
+        debug_assert_eq!(settings.group().key, SHADOWS.key);
         let mut shadows = Self {
             quality: match settings.text("quality") {
                 "low" => ShadowQuality::Low,
