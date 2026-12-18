@@ -1,6 +1,6 @@
 #![cfg(feature = "editor")]
 
-use engine_backend::scene::{SceneWorldExt, SpawnObject, Transform, attachments};
+use engine_backend::scene::{SceneWorldExt, SpawnObject, TransformValue, attachments};
 use engine_backend::subsystems::render::EditorLinesRegistration;
 use glam::DVec3;
 use lights_plugin::lights_component::{LightComponent, LightType};
@@ -10,7 +10,7 @@ use pulsar_scenedb::World;
 fn guides_follow_multi_selection_and_clear_on_deselect() {
     let mut world = World::new();
     let parent = world
-        .spawn_object(SpawnObject::new("parent").with_transform(Transform {
+        .spawn_object(SpawnObject::new("parent").with_transform(TransformValue {
             position: [1.0e9, 0.0, 0.0],
             ..Default::default()
         }))
@@ -21,7 +21,7 @@ fn guides_follow_multi_selection_and_clear_on_deselect() {
             .spawn_object(
                 SpawnObject::new("light")
                     .with_parent(Some(parent))
-                    .with_transform(Transform {
+                    .with_transform(TransformValue {
                         position: [offset, 0.0, 0.0],
                         scale: [2.0; 3],
                         ..Default::default()

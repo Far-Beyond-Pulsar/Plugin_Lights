@@ -9,7 +9,7 @@ use meshes_plugin as _;
 
 use std::sync::Arc;
 
-use engine_backend::scene::{SceneWorldExt, SpawnObject, Transform, Visibility, attachments};
+use engine_backend::scene::{SceneWorldExt, SpawnObject, Transform, TransformValue, Visibility, attachments};
 use helio_component::components::ObjectMovability;
 use helio_pass_object_batch::scene_join::{
     BufferHandle, BufferKey, ENTITY_GENERATIONS_KEY, SceneBufferProjection, SceneDerivation,
@@ -179,7 +179,7 @@ fn place(scene: &mut SceneDb, name: &str, position: [f64; 3]) -> Entity {
         .world
         .spawn_object(SpawnObject::new(name))
         .expect("spawn object");
-    scene.world.get_mut::<Transform>(object).unwrap().position = position;
+    scene.world.get_mut::<Transform>(object).unwrap().get_mut().position = position;
     object
 }
 
@@ -261,7 +261,7 @@ fn the_join_follows_the_engines_authored_rows() {
         "movable"
     );
 
-    scene.world.get_mut::<Transform>(object).unwrap().position = [-1.0, 2.0, 0.0];
+    scene.world.get_mut::<Transform>(object).unwrap().get_mut().position = [-1.0, 2.0, 0.0];
     let out = join.run(&mut scene);
     assert_eq!(
         join.mesh_rows(&out, instance)[0].transform[3][..3],
@@ -444,9 +444,9 @@ fn parented_lights_are_offset_by_the_origin_once() {
         .spawn_object(
             SpawnObject::new("lamp")
                 .with_parent(Some(folder))
-                .with_transform(Transform {
+                .with_transform(TransformValue {
                     position: [0.25, 2.0, 0.0],
-                    ..Transform::default()
+                    ..TransformValue::default()
                 }),
         )
         .unwrap();

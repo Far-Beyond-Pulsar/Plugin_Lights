@@ -6,7 +6,7 @@
 // The plugin as a game links it: its root, with every registration.
 use lights_plugin as _;
 
-use engine_backend::scene::{SceneWorldExt, SpawnObject, Transform, Visibility};
+use engine_backend::scene::{SceneWorldExt, SpawnObject, TransformValue, Visibility};
 use engine_backend::subsystems::render::helio_renderer::SceneInteraction;
 use glam::{DVec3, Vec2, Vec3};
 use lights_component::LightComponent;
@@ -39,7 +39,7 @@ fn spawn_light(world: &mut World, position: [f64; 3], scale: [f32; 3]) -> Entity
         .spawn_object(
             SpawnObject::new("light")
                 .with_id("light")
-                .with_transform(Transform {
+                .with_transform(TransformValue {
                     position,
                     scale,
                     ..Default::default()
@@ -84,7 +84,7 @@ fn mesh_in_front_occludes_light_icon_selection() {
         .spawn_object(
             SpawnObject::new("mesh")
                 .with_id("mesh")
-                .with_transform(Transform {
+                .with_transform(TransformValue {
                     position: [0.0, 0.0, -10.0],
                     ..Default::default()
                 }),
