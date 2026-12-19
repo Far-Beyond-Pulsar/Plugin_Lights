@@ -17,7 +17,9 @@ use helio_light_api::*;
 struct ShadowMatrixUniforms {
     light_count: u32,
     shadow_atlas_size: u32,
-    _pad: [u32; 2],
+    /// `ShadowBudget::cascade_split_hold` (`view_depth_bounds.wgsl`).
+    split_hold: u32,
+    _pad: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -89,6 +91,8 @@ pub struct ShadowMatrixPass {
     sun_traced: SunTraced,
     /// The primary sun was given no maps by the last solve asked for.
     sun_skipped: bool,
+    /// Whether any sun cascade is read this frame (the depth range is reduced).
+    cascades_live: bool,
     shadow_atlas_size: u32,
     face_capacity: u32,
     caster_pipelines: [helio_core::shader::DeferredCompute; 4],
@@ -223,7 +227,8 @@ impl ShadowMatrixPass {
             device,
             &wgpu::util::BufferInitDescriptor {
                 label: Some("Shadow view depth bounds"),
-                contents: bytemuck::bytes_of(&helio_light_api::default_pssm_splits()),
+                // The splits, then the depth range they hold.
+                contents: bytemuck::bytes_of(&[helio_light_api::default_pssm_splits(), [0.0; 4]]),
                 usage: U::STORAGE | U::COPY_DST,
             },
         );
@@ -266,6 +271,16 @@ impl ShadowMatrixPass {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: rw,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: Uniform,
                             has_dynamic_offset: false,
                             min_binding_size: None,
                         },
@@ -391,6 +406,7 @@ impl ShadowMatrixPass {
             bound_sun: no_sun,
             sun_traced: SunTraced::default(),
             sun_skipped: false,
+            cascades_live: true,
             shadow_atlas_size: atlas_size,
             face_capacity: (matrices.size() / std::mem::size_of::<GpuShadowMatrix>() as u64) as u32,
             caster_pipelines: pipelines,
@@ -582,7 +598,11 @@ impl RenderPass for ShadowMatrixPass {
         _ctx: &PrepareContext,
         demands: &mut helio_core::FrameDemands,
     ) {
-        demands.demand(helio_frame_api::depth::HIZ_NEAREST);
+        // The nearest pyramid only places the cascades: not built while no
+        // cascade is read (last frame's answer; this frame's comes later).
+        if self.cascades_live {
+            demands.demand(helio_frame_api::depth::HIZ_NEAREST);
+        }
     }
 
     fn scene_buffers(&self) -> &'static [&'static str] {
@@ -722,6 +742,14 @@ impl RenderPass for ShadowMatrixPass {
             helio_core::cpu_scope!("ShadowMatrix: poll residency readback");
             self.poll(ctx.queue);
         }
+        // A traced primary sun leaves no cascade to read, unless another
+        // directional light holds tiles.
+        self.cascades_live = !self.sun_skipped
+            || self
+                .residency
+                .residents
+                .iter()
+                .any(|r| r.owner != 0 && r.light_type == 0);
         let camera = &ctx.camera_data;
         let significant = camera
             .view_proj
@@ -812,7 +840,8 @@ impl RenderPass for ShadowMatrixPass {
             bytemuck::bytes_of(&ShadowMatrixUniforms {
                 light_count: self.rows,
                 shadow_atlas_size: self.shadow_atlas_size,
-                _pad: [0; 2],
+                split_hold: self.budget.cascade_split_hold,
+                _pad: 0,
             }),
         );
         self.frame += 1;
@@ -898,21 +927,27 @@ impl RenderPass for ShadowMatrixPass {
                         binding: 3,
                         resource: self.depth_bounds_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.uniform_buf.as_entire_binding(),
+                    },
                 ],
             });
             self.depth_bounds_group = Some((hiz_far, hiz_near, bg));
         }
-        ctx.begin_gpu_scope(&mut cmds, "Shadow Matrix: view depth bounds");
-        {
-            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Shadow view depth bounds"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.depth_bounds_pipeline);
-            pass.set_bind_group(0, &self.depth_bounds_group.as_ref().unwrap().2, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
+        if self.cascades_live {
+            ctx.begin_gpu_scope(&mut cmds, "Shadow Matrix: view depth bounds");
+            {
+                let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Shadow view depth bounds"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.depth_bounds_pipeline);
+                pass.set_bind_group(0, &self.depth_bounds_group.as_ref().unwrap().2, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            ctx.end_gpu_scope(&mut cmds, "Shadow Matrix: view depth bounds");
         }
-        ctx.end_gpu_scope(&mut cmds, "Shadow Matrix: view depth bounds");
 
         ctx.begin_gpu_scope(&mut cmds, "Shadow Matrix: build matrices");
         {

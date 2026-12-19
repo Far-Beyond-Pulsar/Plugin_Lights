@@ -35,6 +35,7 @@ const RETIRE_WORD_CAPACITY: u64 = 2 + MAX_SHADOW_FACES as u64;
 const MAX_SPREAD_SLICES: u32 = 64;
 const MATRIX_ROW_BYTES: u64 = 96;
 const SYNC_SPLITS_BIT: u32 = 0x0100_0000;
+const STATIC_UNDRAWN_BIT: u32 = 0x0200_0000;
 
 fn spread_slices(triangles: u64, limit: u64) -> u32 {
     if limit == 0 {
@@ -84,6 +85,8 @@ struct RetireHandoff {
     schedule_frame: u64,
     static_generation: u64,
     material_epoch: u64,
+    /// The static layer was not opened this frame.
+    static_undrawn: bool,
     desired_matrices: Option<wgpu::Buffer>,
     published_matrices: Option<wgpu::Buffer>,
     frozen_matrices: Option<wgpu::Buffer>,
@@ -113,6 +116,7 @@ impl Default for RetireHandoff {
             schedule_frame: 0,
             static_generation: 0,
             material_epoch: 0,
+            static_undrawn: false,
             desired_matrices: None,
             published_matrices: None,
             frozen_matrices: None,
@@ -1279,6 +1283,7 @@ impl RenderPass for ShadowAtlasPass {
             h.schedule_frame = self.schedule_frame;
             h.static_generation = hints.static_generation;
             h.material_epoch = self.material_refresh.epoch();
+            h.static_undrawn = !static_work;
             h.desired_matrices = Some(desired.clone());
             h.published_matrices = Some(data.shadow_matrices.clone());
             h.frozen_matrices = Some(if self.spread_enabled {
@@ -1328,6 +1333,7 @@ impl RenderPass for ShadowAtlasRetirePass {
             published,
             frozen,
             dirty_gens,
+            static_undrawn,
         ) = {
             let mut h = self.handoff.lock().unwrap();
             if h.selected.is_empty() && h.spread_swap.is_none() {
@@ -1344,6 +1350,7 @@ impl RenderPass for ShadowAtlasRetirePass {
                 h.published_matrices.clone(),
                 h.frozen_matrices.clone(),
                 h.per_caster_dirty_gen.clone(),
+                h.static_undrawn,
             )
         };
 
@@ -1402,7 +1409,12 @@ impl RenderPass for ShadowAtlasRetirePass {
                 } else {
                     0
                 };
-                svc.face as u32 | ((svc.mode as u32) << 16) | sync
+                let undrawn = if static_undrawn && svc.mode == ShadowFaceMode::InPlace {
+                    STATIC_UNDRAWN_BIT
+                } else {
+                    0
+                };
+                svc.face as u32 | ((svc.mode as u32) << 16) | sync | undrawn
             }));
             ctx.write_buffer(&self.retire_jobs, 0, bytemuck::cast_slice(&retire));
             self.retire_scratch = retire;
