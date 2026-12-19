@@ -188,9 +188,11 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     let seed = frame_hash((row ^ (inf.info.y * 0x27d4eb2fu)) + slot * 0x9e3779b9u);
     let u = vec2<f32>(f32(seed & 0xffffu), f32(seed >> 16u)) / 65536.0;
     var wi = toward;
+    var unshadowed = false;
     if lid != 0u {
         let q = light_query_point(at.xyz, width, n, two_sided, u, seed, inf.info.w);
         let d = light_evaluate_draw(q, lid);
+        unshadowed = d.unshadowed;
         if dot(d.dir, d.dir) > 0.0 {
             wi = normalize(d.dir);
         }
@@ -199,6 +201,12 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
         inf_rays[row] = no_ray();
         inf_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
         inf_meta[row] = vec4<f32>(0.0, 1.0, 0.0, 1.0);
+        return;
+    }
+    if unshadowed {
+        inf_rays[row] = no_ray();
+        inf_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
+        inf_meta[row] = vec4<f32>(1.0, 1.0, 0.0, 1.0);
         return;
     }
     let off = scene_surface_offset(at.xyz, width);

@@ -126,7 +126,7 @@ pub struct GpuLight {
     pub inner_angle: f32,
     /// Shadow-intent flags (name retained for source/ABI compatibility).
     /// Bit 0 marks explicit RT intent; bit 1 enables RT shadows. When bit 0 is
-    /// clear, legacy lights derive intent from shadow_index before atlas admission.
+    /// clear, rays are traced: a light with no shadow map is still shadowed.
     /// Bits 2-3 belong to the GPU caster allocation: bit 3 marks a row it has
     /// rewritten, bit 2 the shadow-map request it replaced. Authors leave
     /// them clear; a SceneDB re-upload of the row clears them.
@@ -253,11 +253,7 @@ impl GpuLight {
     }
 
     pub fn ray_traced_shadows(&self) -> bool {
-        if self._pad & 1 != 0 {
-            self._pad & 2 != 0
-        } else {
-            self.shadow_index != u32::MAX
-        }
+        self._pad & 1 == 0 || self._pad & 2 != 0
     }
 }
 

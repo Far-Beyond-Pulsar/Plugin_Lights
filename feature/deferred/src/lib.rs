@@ -1202,7 +1202,12 @@ impl RenderPass for DeferredLightPass {
             .get(helio_core::ResourceKey::new(INDIRECT_SPECULAR_LAYERS[1]))
             .unwrap_or(&self.fallback_planar_view);
 
-        let use_composite = ctx
+        // A view graph inherits its requester's resources, and the direct
+        // signals are the requester's screen: only a view whose own graph
+        // traces its lights (`sun_traced`) composites them, so a capture
+        // shades every light itself.
+        let use_composite = self.sun_traced
+            && ctx
             .registry
             .texture_view(helio_core::ResourceKey::new("direct_diffuse_denoised0"))
             .is_some()

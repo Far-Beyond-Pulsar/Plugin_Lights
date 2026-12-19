@@ -315,7 +315,7 @@ fn visibility_row_sample(x: vec3<f32>, n: vec3<f32>, width: f32, s: LightSample)
 }
 
 fn visibility_row_draw(x: vec3<f32>, n: vec3<f32>, width: f32, light: u32, d: LightDraw) -> VisibilityRow {
-    if light != 0u && any(d.radiance > vec3<f32>(0.0)) {
+    if light != 0u && !d.unshadowed && any(d.radiance > vec3<f32>(0.0)) {
         return visibility_row_parts(x, n, width, light, d.dir, d.distance);
     }
     return VisibilityRow(no_ray(), SceneHit(0.0, 0u, 0u, 0u));
@@ -331,7 +331,10 @@ fn write_ray_2(row: u32, v: VisibilityRow) {
     hits_2[row] = v.ask;
 }
 
-fn through(ray: SceneRay, hit: SceneHit) -> vec3<f32> {
+// What the ray toward draw `d`'s light lets through: everything for a light
+// nothing shadows (no ray traced), nothing for a row with no sample.
+fn seen(d: LightDraw, ray: SceneRay, hit: SceneHit) -> vec3<f32> {
+    if d.unshadowed { return vec3<f32>(1.0); }
     if ray.t_max <= 0.0 { return vec3<f32>(0.0); }
     return scene_occlusion_through(hit);
 }
@@ -501,6 +504,7 @@ fn direct_candidates(
     let stride = choice_bits(i, 201u) | 1u;
     var sum = 0.0;
     var kept = none;
+    var kept_unshadowed = false;
     for (var k = 0u; k < c; k++) {
         let slot = bucket_base + ((start + k * stride) & 31u);
         let cand_light = wg_tile_light[slot];
@@ -516,7 +520,10 @@ fn direct_candidates(
         let w = bsdf_luminance(reflected(prepared, s));
         if !(w > 0.0) { continue; }
         sum += w;
-        if choice(i, 64u + k) * sum < w { kept = s; }
+        if choice(i, 64u + k) * sum < w {
+            kept = s;
+            kept_unshadowed = d.unshadowed;
+        }
     }
     let mean = sum / f32(c);
 
@@ -548,7 +555,11 @@ fn direct_candidates(
     texels[3u * i].x = bitcast<f32>(prev_index);
     picks[2u * i] = vec4<f32>(light_sample_radiance(kept), bitcast<f32>(kept.dir));
     picks[2u * i + 1u] = vec4<f32>(light_sample_distance(kept), bitcast<f32>(kept.light), bitcast<f32>(kept.point), mean);
-    write_ray_1(2u * i, visibility_row_sample(here.x, here.n, here.width, kept));
+    if kept_unshadowed {
+        write_ray_1(2u * i, visibility_row_sample(here.x, here.n, 0.0, none));
+    } else {
+        write_ray_1(2u * i, visibility_row_sample(here.x, here.n, here.width, kept));
+    }
     if prev.light != 0u {
         let a_px = light_evaluate_at(at_query(here.x, here.width, here.n, behind, prev.light, prev.point), prev.light, prev.point);
         write_ray_1(2u * i + 1u, visibility_row_draw(here.x, here.n, here.width, prev.light, a_px));
@@ -579,7 +590,6 @@ fn direct_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     let pick1 = picks[2u * i + 1u];
     let kept_light = bitcast<u32>(pick1.y);
     let kept_point = bitcast<u32>(pick1.z);
-    let vis_f = through(rays_1[2u * i], hits_1[2u * i]);
     var out = no_res();
     out.surface = true;
     out.x = here.x;
@@ -590,6 +600,7 @@ fn direct_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         a_fx = light_evaluate_at(at_query(here.x, here.width, here.n, behind, kept_light, kept_point), kept_light, kept_point);
     }
     let fx_live = kept_light != 0u && any(a_fx.radiance > vec3<f32>(0.0));
+    let vis_f = seen(a_fx, rays_1[2u * i], hits_1[2u * i]);
     let unshadowed_f = bsdf_luminance(reflected_draw(prepared, a_fx));
     let w_f = select(0.0, pick1.w / unshadowed_f, unshadowed_f > 0.0 && fx_live);
 
@@ -615,7 +626,7 @@ fn direct_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     var confidence = 1.0;
     var prev = no_res();
     var a_px = light_draw_none();
-    let vis_p = through(rays_1[2u * i + 1u], hits_1[2u * i + 1u]);
+    var vis_p = vec3<f32>(0.0);
     var pc_p = 0.0;
     var pp_p = 0.0;
     var pp_f = 0.0;
@@ -625,6 +636,7 @@ fn direct_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         if prev.light != 0u {
             let a_pp = light_evaluate_at(at_query(prev.x, here.width, prev.n, behind, prev.light, prev.point), prev.light, prev.point);
             a_px = light_evaluate_at(at_query(here.x, here.width, here.n, behind, prev.light, prev.point), prev.light, prev.point);
+            vis_p = seen(a_px, rays_1[2u * i + 1u], hits_1[2u * i + 1u]);
             let now = bsdf_luminance(a_pp.radiance);
             let most = max(now, prev.lum);
             confidence = select(min(now, prev.lum) / most, 1.0, most <= 0.0);
@@ -789,7 +801,7 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
             var pj = 0.0;
             if own.light != 0u {
                 let a_n = light_evaluate_at(at_query(r.x, block_width(r.x), r.n, behind, own.light, own.point), own.light, own.point);
-                pj = bsdf_luminance(reflected_draw(theirs, a_n) * through(rays_2[row], hits_2[row]));
+                pj = bsdf_luminance(reflected_draw(theirs, a_n) * seen(a_n, rays_2[row], hits_2[row]));
             }
             let share = reservoir_pair_share(own.m, r.m, others, total);
             own_m += reservoir_pairwise(own.m / others, own.target_here, r.m, pj, share);
@@ -801,11 +813,11 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
             if q == DIRECT_NONE { continue; }
             let r = res_unpack(current[q], eye);
             let row = base + 2u * k;
-            let vis = through(rays_2[row], hits_2[row]);
             var a = light_draw_none();
             if r.light != 0u {
                 a = light_evaluate_at(at_query(own.x, here.width, own.n, behind, r.light, r.point), r.light, r.point);
             }
+            let vis = seen(a, rays_2[row], hits_2[row]);
             let pc = bsdf_luminance(reflected_draw(prepared, a) * vis);
             let share = reservoir_pair_share(own.m, r.m, others, total);
             let m = reservoir_pairwise(r.m, r.target_here, own.m / others, pc, share);

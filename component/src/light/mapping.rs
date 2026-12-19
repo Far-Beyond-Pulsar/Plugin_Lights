@@ -44,7 +44,7 @@ impl super::LightComponentGpuMirror {
         let [x, y, z] = super::LOCAL_LIGHT_DIRECTION;
         let shape = self.shape();
         let two_sided = self.attenuation.two_sided.0 != 0;
-        GpuLight {
+        let mut row = GpuLight {
             position_range: [0.0, 0.0, 0.0, self.attenuation.range.0],
             direction_outer: [x, y, z, self.attenuation.outer_cone_angle.0],
             color_intensity: [
@@ -83,7 +83,10 @@ impl super::LightComponentGpuMirror {
             shape,
             tangent: [1.0, 0.0, 0.0, if two_sided { 1.0 } else { 0.0 }],
             ..Default::default()
-        }
+        };
+        // Shadows off is off for traced rays too, not only for the maps.
+        row.set_ray_traced_shadows(self.shadows.cast_shadows.0 != u32::MAX);
+        row
     }
 
     /// The row's `shape` (see [`Self::to_helio_gpu_light`]).
@@ -268,8 +271,10 @@ mod tests {
 
         light.shadows.cast_shadows = true;
         assert_eq!(light.to_gpu_mirror().to_helio_gpu_light().shadow_index, 0);
+        assert!(light.to_gpu_mirror().to_helio_gpu_light().ray_traced_shadows());
 
         light.shadows.cast_shadows = false;
+        assert!(!light.to_gpu_mirror().to_helio_gpu_light().ray_traced_shadows());
         assert_eq!(
             light.to_gpu_mirror().to_helio_gpu_light().shadow_index,
             u32::MAX

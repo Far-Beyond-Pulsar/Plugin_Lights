@@ -173,6 +173,13 @@ fn light_casts_shadows(light: GpuLight) -> bool {
     return light_shadow_requested(light) && (light._pad & 48u) != 48u;
 }
 
+// Whether rays toward `light` are traced for what stands between: unless its
+// author turned shadows off (`GpuLight::set_ray_traced_shadows`) or disabled
+// both caster kinds. It needs no shadow map.
+fn light_traces_shadows(light: GpuLight) -> bool {
+    return ((light._pad & 1u) == 0u || (light._pad & 2u) != 0u) && (light._pad & 48u) != 48u;
+}
+
 // A light as it reaches a point, before anything between them: toward it
 // (`L`, unit) and the radiance a surface facing it receives per unit solid
 // angle of its (delta) emitter there (`radiance`: colour times intensity,
