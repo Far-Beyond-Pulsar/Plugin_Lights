@@ -65,14 +65,25 @@ impl Feature for DeferredLightingFeature {
                     pass.set_shadow_quality(shadows.quality, queue);
                     pass.set_contact_reach(shadows.contact_distance);
                     pass.set_leaf_transmission_lobe(shadows.leaf_transmission_lobe);
+                    let direct = build
+                        .env
+                        .setting::<helio_light_api::DirectSettings>()
+                        .copied()
+                        .unwrap_or_default();
+                    let direct_infinite_active = build
+                        .env
+                        .shared(helio_light_api::DirectInfiniteActive::default)
+                        .get();
                     let sun_traced = (shadows.sun_mode == helio_light_api::SunMode::Rays
                         && helio_feature_api::ray_queries_supported(build.env)
                         && helio_frame_api::view::view_of(build.env).is_primary())
-                        || build
-                            .env
-                            .shared(helio_light_api::DirectInfiniteActive::default)
-                            .get();
+                        || direct_infinite_active;
                     pass.set_sun_traced(sun_traced);
+                    pass.set_direct_resampled(
+                        direct.enabled
+                            && direct.quality == helio_light_api::DirectQuality::Resampled
+                            && direct_infinite_active,
+                    );
                     pass.set_ies_profiles(
                         build
                             .env

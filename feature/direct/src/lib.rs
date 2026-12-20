@@ -57,9 +57,9 @@ use helio_feature_api::{
 use helio_frame_api::denoise::{self, Signal, TraceBlock};
 use helio_frame_api::history::{self, Need};
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightBatchBuffers, LightEvaluation, ShaderResourceCounts,
+    self, LightBatch, LightEvaluation, ShaderResourceCounts,
 };
-use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, StreamHeader};
+use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamHeader};
 use helio_frame_api::sampling::HASH_SNIPPET;
 use helio_frame_api::view::view_of;
 use helio_frame_api::{FrameNode, Slot};
@@ -186,18 +186,44 @@ impl Names {
     }
 }
 
-/// The buffers of one traced size.
+/// Uniform usage for all intra-frame transient buffers so the frame graph's
+/// `TransientBufferPool` can alias disjoint stages into shared memory.
+const TRANSIENT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::COPY_DST)
+    .union(wgpu::BufferUsages::COPY_SRC);
+
+/// Transient buffer pool keys for `DirectPass`.
+const TB_PICKS: &str = "direct_picks";
+const TB_TEXELS: &str = "direct_texels";
+const TB_NEIGHBOURS: &str = "direct_neighbours";
+const TB_TILE_SAMPLES: &str = "direct_tile_samples";
+const TB_V1_RAYS: &str = "direct_v1_rays";
+const TB_V1_HITS: &str = "direct_v1_hits";
+const TB_V2_RAYS: &str = "direct_v2_rays";
+const TB_V2_HITS: &str = "direct_v2_hits";
+const TB_EXACT_QUERIES: &str = "direct_exact_queries";
+const TB_EXACT_SAMPLES: &str = "direct_exact_samples";
+
+/// The buffers of one traced size. Persistent buffers stay allocated across
+/// frames; intra-frame buffers are acquired from `PassContext::transient_buffers`
+/// and released as soon as their last consumer finishes.
 struct Buffers {
     traced: [u32; 2],
     /// The two reservoir sets: this frame's is `latest`.
     reservoirs: [wgpu::Buffer; 2],
     latest: usize,
-    picks: wgpu::Buffer,
-    texels: wgpu::Buffer,
-    neighbours: wgpu::Buffer,
-    tile_samples: wgpu::Buffer,
-    exact: LightBatchBuffers,
-    streams: [StreamBuffers; 2],
+    exact_header: wgpu::Buffer,
+    stream_headers: [wgpu::Buffer; 2],
+    picks: Option<wgpu::Buffer>,
+    texels: Option<wgpu::Buffer>,
+    neighbours: Option<wgpu::Buffer>,
+    tile_samples: Option<wgpu::Buffer>,
+    exact_queries: Option<wgpu::Buffer>,
+    exact_samples: Option<wgpu::Buffer>,
+    v1_rays: Option<wgpu::Buffer>,
+    v1_hits: Option<wgpu::Buffer>,
+    v2_rays: Option<wgpu::Buffer>,
+    v2_hits: Option<wgpu::Buffer>,
     signals: [wgpu::Texture; 4],
     views: [wgpu::TextureView; 4],
     /// The reservoirs hold the previous frame's.
@@ -213,29 +239,42 @@ fn storage_buffer(device: &wgpu::Device, label: &str, bytes: u64) -> wgpu::Buffe
     })
 }
 
+fn header_buffer(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: StreamHeader::BYTES,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::INDIRECT,
+        mapped_at_creation: false,
+    })
+}
+
+fn acquire_transient(
+    ctx: &PassContext,
+    key: &'static str,
+    label: &'static str,
+    size: u64,
+) -> wgpu::Buffer {
+    ctx.transient_buffers.acquire(
+        ctx.device,
+        key,
+        helio_core::graph::TransientBufferDesc {
+            label,
+            size: size.max(16),
+            usage: TRANSIENT_USAGE,
+        },
+    )
+}
+
 impl Buffers {
-    fn new(device: &wgpu::Device, names: &Names, config: &DirectConfig, traced: [u32; 2]) -> Self {
-        let n = traced[0].max(1) * traced[1].max(1);
-        let rays = config.rays();
-        let exact = LightBatchBuffers::new(
-            device,
-            &LightBatch {
-                capacity: n,
-                ..names.exact
-            },
-        );
-        let stream = |k: usize| {
-            StreamBuffers::new(
-                device,
-                &Stream {
-                    capacity: n * rays[k],
-                    ..names.streams[k]
-                },
-            )
-        };
-        let n = u64::from(n);
-        let tiles =
-            u64::from(traced[0].max(1).div_ceil(TILE_SIDE) * traced[1].max(1).div_ceil(TILE_SIDE));
+    fn new(
+        device: &wgpu::Device,
+        _names: &Names,
+        _config: &DirectConfig,
+        traced: [u32; 2],
+    ) -> Self {
+        let n = u64::from(traced[0].max(1) * traced[1].max(1));
         let signals = [0, 1, 2, 3].map(|_| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Direct signal"),
@@ -260,20 +299,35 @@ impl Buffers {
             reservoirs: [0, 1]
                 .map(|_| storage_buffer(device, "Direct reservoirs", n * RESERVOIR_BYTES)),
             latest: 0,
-            picks: storage_buffer(device, "Direct picks", n * 32),
-            texels: storage_buffer(device, "Direct texels", n * 48),
-            neighbours: storage_buffer(
-                device,
-                "Direct neighbours",
-                n * 4 * u64::from(MAX_NEIGHBOURS),
-            ),
-            tile_samples: storage_buffer(device, "Direct tile samples", tiles * TILE_STRIDE * 8),
-            exact,
-            streams: [stream(0), stream(1)],
+            exact_header: header_buffer(device, "Direct exact light header"),
+            stream_headers: [
+                header_buffer(device, "Direct visibility ray header"),
+                header_buffer(device, "Direct spatial ray header"),
+            ],
+            picks: None,
+            texels: None,
+            neighbours: None,
+            tile_samples: None,
+            exact_queries: None,
+            exact_samples: None,
+            v1_rays: None,
+            v1_hits: None,
+            v2_rays: None,
+            v2_hits: None,
             signals,
             views,
             primed: false,
         }
+    }
+
+    fn traced_count(&self) -> u64 {
+        u64::from(self.traced[0].max(1) * self.traced[1].max(1))
+    }
+
+    fn tile_count(&self) -> u64 {
+        u64::from(
+            self.traced[0].max(1).div_ceil(TILE_SIDE) * self.traced[1].max(1).div_ceil(TILE_SIDE),
+        )
     }
 }
 
@@ -284,7 +338,7 @@ struct State {
     buffers: Option<Buffers>,
     frame: wgpu::Buffer,
     gpu: GpuDirectFrame,
-    layout: wgpu::BindGroupLayout,
+    layouts: [wgpu::BindGroupLayout; 6],
     evaluation: LightEvaluation,
     pipelines: [helio_core::shader::DeferredCompute; 6],
     stand_in: wgpu::TextureView,
@@ -309,7 +363,10 @@ const ENTRIES: [&str; 6] = [
     "direct_shade",
 ];
 
-fn layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+/// Stage-scoped `@group(0)` bind-group layout entries matching each entry
+/// point's static accesses (cuts live storage-buffer bindings from 13 to 2–7
+/// for Metal/WebGPU slot headroom without renumbering WGSL bindings).
+fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
     let compute = wgpu::ShaderStages::COMPUTE;
     let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
         binding,
@@ -333,15 +390,7 @@ fn layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         },
         count: None,
     };
-    let float = wgpu::TextureSampleType::Float { filterable: false };
-    let mut entries = vec![
-        buffer(0, wgpu::BufferBindingType::Uniform),
-        storage(1, true),
-        texture(2, wgpu::TextureSampleType::Depth),
-    ];
-    entries.extend((3..10).map(|b| texture(b, float)));
-    entries.extend((10..21).map(|b| storage(b, b == 16)));
-    entries.extend((21..25).map(|binding| wgpu::BindGroupLayoutEntry {
+    let stex = |binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: compute,
         ty: wgpu::BindingType::StorageTexture {
@@ -350,8 +399,76 @@ fn layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
             view_dimension: wgpu::TextureViewDimension::D2,
         },
         count: None,
-    }));
-    entries.push(storage(25, false));
+    };
+    let float = wgpu::TextureSampleType::Float { filterable: false };
+    let mut entries = vec![
+        buffer(0, wgpu::BufferBindingType::Uniform),
+        storage(1, true),
+        texture(2, wgpu::TextureSampleType::Depth),
+    ];
+    match stage {
+        0 => {
+            // direct_tile_presample
+            entries.push(storage(25, false));
+        }
+        1 => {
+            // direct_candidates
+            entries.extend((3..10).map(|b| texture(b, float)));
+            entries.extend([
+                storage(10, false),
+                storage(12, false),
+                storage(13, false),
+                storage(17, false),
+                storage(18, false),
+                storage(25, false),
+            ]);
+        }
+        2 => {
+            // direct_temporal
+            entries.extend((3..9).map(|b| texture(b, float)));
+            entries.extend([
+                storage(10, false),
+                storage(11, false),
+                storage(12, false),
+                storage(13, false),
+                storage(17, false),
+                storage(18, false),
+            ]);
+        }
+        3 => {
+            // direct_spatial_rows
+            entries.extend((3..9).map(|b| texture(b, float)));
+            entries.extend([
+                storage(11, false),
+                storage(14, false),
+                storage(19, false),
+                storage(20, false),
+            ]);
+        }
+        4 => {
+            // direct_combine
+            entries.extend((3..9).map(|b| texture(b, float)));
+            entries.extend([
+                storage(11, false),
+                storage(12, false),
+                storage(14, false),
+                storage(15, false),
+                storage(19, false),
+                storage(20, false),
+            ]);
+        }
+        _ => {
+            // direct_shade
+            entries.extend((3..9).map(|b| texture(b, float)));
+            entries.extend([
+                storage(11, false),
+                storage(12, false),
+                storage(13, false),
+                storage(16, true),
+            ]);
+            entries.extend((21..25).map(stex));
+        }
+    }
     entries
 }
 
@@ -366,21 +483,22 @@ impl State {
             env.device,
             ShaderResourceCounts {
                 bind_groups: 2,
-                storage_buffers: 13,
+                storage_buffers: 7,
                 uniform_buffers: 1,
                 sampled_textures: 8,
                 storage_textures: 4,
                 samplers: 0,
             },
         )?;
-        let traced_specular_roughness =
-            helio_frame_api::lighting::traced_specular::roughness(env);
+        let traced_specular_roughness = helio_frame_api::lighting::traced_specular::roughness(env);
         let surface_met = light_samples::surface_met_samplers(env);
         let device = env.device;
         let stats = &env.stats;
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Direct light"),
-            entries: &layout_entries(),
+        let layouts: [wgpu::BindGroupLayout; 6] = std::array::from_fn(|i| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(ENTRIES[i]),
+                entries: &layout_entries_for(i),
+            })
         });
         let source = helio_core::shader::source_text(
             "Direct light",
@@ -388,17 +506,6 @@ impl State {
         );
         let resolved = evaluation.resolve(&source, &SNIPPETS);
         let module = helio_core::shader::module(device, "Direct light", resolved.as_str());
-        let eval_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Direct light"),
-            bind_group_layouts: &[Some(&layout), Some(evaluation.layout())],
-            immediate_size: 0,
-        });
-        let shade_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Direct shade"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
         let shade_constants = [
             ("DIRECT_SURFACE_MET", f64::from(surface_met)),
             (
@@ -408,16 +515,22 @@ impl State {
         ];
         let pipelines = std::array::from_fn(|i| {
             let entry = ENTRIES[i];
-            let (pipeline_layout, constants) = if entry == "direct_shade" {
-                (&shade_pipeline_layout, &shade_constants[..])
-            } else {
-                (&eval_pipeline_layout, &[][..])
-            };
+            let (bind_group_layouts, constants): (&[Option<&wgpu::BindGroupLayout>], &[_]) =
+                if entry == "direct_shade" {
+                    (&[Some(&layouts[i])], &shade_constants[..])
+                } else {
+                    (&[Some(&layouts[i]), Some(evaluation.layout())], &[][..])
+                };
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(entry),
+                bind_group_layouts,
+                immediate_size: 0,
+            });
             helio_core::shader::create_compute_pipeline_deferred(
                 device,
                 wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
-                    layout: Some(pipeline_layout),
+                    layout: Some(&pipeline_layout),
                     module: &module,
                     entry_point: Some(entry),
                     compilation_options: wgpu::PipelineCompilationOptions {
@@ -456,7 +569,7 @@ impl State {
                 mapped_at_creation: false,
             }),
             gpu: GpuDirectFrame::default(),
-            layout,
+            layouts,
             evaluation,
             pipelines,
             stand_in,
@@ -497,17 +610,22 @@ impl State {
         let n = traced[0] * traced[1];
         helio_core::upload::write_buffer(
             ctx.queue,
-            &buffers.exact.header,
+            &buffers.exact_header,
             0,
             bytemuck::bytes_of(&StreamHeader::of(n)),
         );
-        for ((stream, rays), stat) in buffers
-            .streams
+        for ((header, rays), stat) in buffers
+            .stream_headers
             .iter()
             .zip(self.config.rays())
             .zip(self.stat)
         {
-            stream.set_count(ctx.queue, n * rays);
+            helio_core::upload::write_buffer(
+                ctx.queue,
+                header,
+                0,
+                bytemuck::bytes_of(&StreamHeader::of(n * rays)),
+            );
             self.stats.add(stat, u64::from(n * rays));
         }
         let config = &self.config;
@@ -545,14 +663,8 @@ impl State {
         helio_core::upload::write_buffer(ctx.queue, &self.frame, 0, bytemuck::bytes_of(&self.gpu));
     }
 
-    /// The stages' `@group(0)` (and `@group(1)` when `with_evaluation` is
-    /// `true`) bind groups this frame, or `None` before the G-buffer and the
-    /// history are there.
-    fn bind(
-        &mut self,
-        ctx: &PassContext,
-        with_evaluation: bool,
-    ) -> Option<(wgpu::BindGroup, Option<wgpu::BindGroup>)> {
+    /// The stage's `@group(0)` bind group for `pipeline_idx`.
+    fn bind_pipeline(&mut self, ctx: &PassContext, pipeline_idx: usize) -> Option<wgpu::BindGroup> {
         let buffers = self.buffers.as_ref()?;
         let group = ctx
             .registry
@@ -573,45 +685,161 @@ impl State {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
         };
-        let [v1, v2] = &buffers.streams;
-        let entries = [
-            entry(0, &self.frame),
-            entry(1, ctx.camera),
-            view(2, ctx.depth),
-            view(3, group.views[0]),
-            view(4, group.views[1]),
-            view(5, group.views[2]),
-            view(6, group.views[3]),
-            view(7, sss),
-            view(8, extra),
-            view(9, pixels),
-            entry(10, &buffers.reservoirs[buffers.latest ^ 1]),
-            entry(11, &buffers.reservoirs[buffers.latest]),
-            entry(12, &buffers.picks),
-            entry(13, &buffers.texels),
-            entry(14, &buffers.neighbours),
-            entry(15, &buffers.exact.queries),
-            entry(16, &buffers.exact.samples),
-            entry(17, &v1.rays),
-            entry(18, &v1.hits),
-            entry(19, &v2.rays),
-            entry(20, &v2.hits),
-            view(21, &buffers.views[0]),
-            view(22, &buffers.views[1]),
-            view(23, &buffers.views[2]),
-            view(24, &buffers.views[3]),
-            entry(25, &buffers.tile_samples),
-        ];
-        let g0 = self.cache.bind_group(
-            ctx.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("Direct light"),
-                layout: &self.layout,
-                entries: &entries,
-            },
-        );
-        let g1 = with_evaluation.then(|| self.evaluation.bind_group(ctx));
-        Some((g0, g1))
+        let bg = match pipeline_idx {
+            0 => {
+                let entries = [
+                    entry(0, &self.frame),
+                    entry(1, ctx.camera),
+                    view(2, ctx.depth),
+                    entry(25, buffers.tile_samples.as_ref()?),
+                ];
+                self.cache.bind_group(
+                    ctx.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some(ENTRIES[0]),
+                        layout: &self.layouts[0],
+                        entries: &entries,
+                    },
+                )
+            }
+            1 => {
+                let entries = [
+                    entry(0, &self.frame),
+                    entry(1, ctx.camera),
+                    view(2, ctx.depth),
+                    view(3, group.views[0]),
+                    view(4, group.views[1]),
+                    view(5, group.views[2]),
+                    view(6, group.views[3]),
+                    view(7, sss),
+                    view(8, extra),
+                    view(9, pixels),
+                    entry(10, &buffers.reservoirs[buffers.latest ^ 1]),
+                    entry(12, buffers.picks.as_ref()?),
+                    entry(13, buffers.texels.as_ref()?),
+                    entry(17, buffers.v1_rays.as_ref()?),
+                    entry(18, buffers.v1_hits.as_ref()?),
+                    entry(25, buffers.tile_samples.as_ref()?),
+                ];
+                self.cache.bind_group(
+                    ctx.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some(ENTRIES[1]),
+                        layout: &self.layouts[1],
+                        entries: &entries,
+                    },
+                )
+            }
+            2 => {
+                let entries = [
+                    entry(0, &self.frame),
+                    entry(1, ctx.camera),
+                    view(2, ctx.depth),
+                    view(3, group.views[0]),
+                    view(4, group.views[1]),
+                    view(5, group.views[2]),
+                    view(6, group.views[3]),
+                    view(7, sss),
+                    view(8, extra),
+                    entry(10, &buffers.reservoirs[buffers.latest ^ 1]),
+                    entry(11, &buffers.reservoirs[buffers.latest]),
+                    entry(12, buffers.picks.as_ref()?),
+                    entry(13, buffers.texels.as_ref()?),
+                    entry(17, buffers.v1_rays.as_ref()?),
+                    entry(18, buffers.v1_hits.as_ref()?),
+                ];
+                self.cache.bind_group(
+                    ctx.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some(ENTRIES[2]),
+                        layout: &self.layouts[2],
+                        entries: &entries,
+                    },
+                )
+            }
+            3 => {
+                let entries = [
+                    entry(0, &self.frame),
+                    entry(1, ctx.camera),
+                    view(2, ctx.depth),
+                    view(3, group.views[0]),
+                    view(4, group.views[1]),
+                    view(5, group.views[2]),
+                    view(6, group.views[3]),
+                    view(7, sss),
+                    view(8, extra),
+                    entry(11, &buffers.reservoirs[buffers.latest]),
+                    entry(14, buffers.neighbours.as_ref()?),
+                    entry(19, buffers.v2_rays.as_ref()?),
+                    entry(20, buffers.v2_hits.as_ref()?),
+                ];
+                self.cache.bind_group(
+                    ctx.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some(ENTRIES[3]),
+                        layout: &self.layouts[3],
+                        entries: &entries,
+                    },
+                )
+            }
+            4 => {
+                let entries = [
+                    entry(0, &self.frame),
+                    entry(1, ctx.camera),
+                    view(2, ctx.depth),
+                    view(3, group.views[0]),
+                    view(4, group.views[1]),
+                    view(5, group.views[2]),
+                    view(6, group.views[3]),
+                    view(7, sss),
+                    view(8, extra),
+                    entry(11, &buffers.reservoirs[buffers.latest]),
+                    entry(12, buffers.picks.as_ref()?),
+                    entry(14, buffers.neighbours.as_ref()?),
+                    entry(15, buffers.exact_queries.as_ref()?),
+                    entry(19, buffers.v2_rays.as_ref()?),
+                    entry(20, buffers.v2_hits.as_ref()?),
+                ];
+                self.cache.bind_group(
+                    ctx.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some(ENTRIES[4]),
+                        layout: &self.layouts[4],
+                        entries: &entries,
+                    },
+                )
+            }
+            _ => {
+                let entries = [
+                    entry(0, &self.frame),
+                    entry(1, ctx.camera),
+                    view(2, ctx.depth),
+                    view(3, group.views[0]),
+                    view(4, group.views[1]),
+                    view(5, group.views[2]),
+                    view(6, group.views[3]),
+                    view(7, sss),
+                    view(8, extra),
+                    entry(11, &buffers.reservoirs[buffers.latest]),
+                    entry(12, buffers.picks.as_ref()?),
+                    entry(13, buffers.texels.as_ref()?),
+                    entry(16, buffers.exact_samples.as_ref()?),
+                    view(21, &buffers.views[0]),
+                    view(22, &buffers.views[1]),
+                    view(23, &buffers.views[2]),
+                    view(24, &buffers.views[3]),
+                ];
+                self.cache.bind_group(
+                    ctx.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some(ENTRIES[5]),
+                        layout: &self.layouts[5],
+                        entries: &entries,
+                    },
+                )
+            }
+        };
+        Some(bg)
     }
 }
 
@@ -743,20 +971,101 @@ impl RenderPass for DirectPass {
         if self.stage == Stage::Candidates {
             state.cache.end_frame();
         }
-        let Some((group0, group1)) = state.bind(ctx, self.stage != Stage::Shade) else {
+        if ctx
+            .registry
+            .get::<helio_core::ViewGroup<'_, 4>>(ResourceKey::new(helio_frame_api::gbuffer::GROUP))
+            .is_none()
+            || ctx
+                .registry
+                .texture_view(ResourceKey::new(history::PIXELS))
+                .is_none()
+        {
+            return Ok(());
+        }
+        let rays = state.config.rays();
+        let Some(buffers) = state.buffers.as_mut() else {
             return Ok(());
         };
-        let Some(buffers) = state.buffers.as_ref() else {
-            return Ok(());
-        };
+        let n = buffers.traced_count();
+        let tiles = buffers.tile_count();
         let traced = buffers.traced;
+        match self.stage {
+            Stage::Candidates => {
+                buffers.tile_samples = Some(acquire_transient(
+                    ctx,
+                    TB_TILE_SAMPLES,
+                    "Direct tile samples",
+                    tiles * TILE_STRIDE * 8,
+                ));
+                buffers.picks = Some(acquire_transient(ctx, TB_PICKS, "Direct picks", n * 32));
+                buffers.texels = Some(acquire_transient(ctx, TB_TEXELS, "Direct texels", n * 48));
+                buffers.v1_rays = Some(acquire_transient(
+                    ctx,
+                    TB_V1_RAYS,
+                    "Direct v1 rays",
+                    n * u64::from(rays[0]) * stream::SceneRay::BYTES,
+                ));
+                buffers.v1_hits = Some(acquire_transient(
+                    ctx,
+                    TB_V1_HITS,
+                    "Direct v1 hits",
+                    n * u64::from(rays[0]) * stream::SceneHit::BYTES,
+                ));
+            }
+            Stage::Reuse => {
+                buffers.neighbours = Some(acquire_transient(
+                    ctx,
+                    TB_NEIGHBOURS,
+                    "Direct neighbours",
+                    n * 4 * u64::from(MAX_NEIGHBOURS),
+                ));
+                buffers.v2_rays = Some(acquire_transient(
+                    ctx,
+                    TB_V2_RAYS,
+                    "Direct v2 rays",
+                    n * u64::from(rays[1]) * stream::SceneRay::BYTES,
+                ));
+                buffers.v2_hits = Some(acquire_transient(
+                    ctx,
+                    TB_V2_HITS,
+                    "Direct v2 hits",
+                    n * u64::from(rays[1]) * stream::SceneHit::BYTES,
+                ));
+            }
+            Stage::Combine => {
+                buffers.exact_queries = Some(acquire_transient(
+                    ctx,
+                    TB_EXACT_QUERIES,
+                    "Direct exact queries",
+                    n * light_samples::LightQuery::BYTES,
+                ));
+                buffers.exact_samples = Some(acquire_transient(
+                    ctx,
+                    TB_EXACT_SAMPLES,
+                    "Direct exact samples",
+                    n * light_samples::LightSample::BYTES,
+                ));
+            }
+            Stage::Shade => {}
+        }
+        let g1 = (self.stage != Stage::Shade).then(|| state.evaluation.bind_group(ctx));
         let groups = [traced[0].div_ceil(8), traced[1].div_ceil(8)];
         let tile_groups = [traced[0].div_ceil(TILE_SIDE), traced[1].div_ceil(TILE_SIDE)];
+        let scopes = self.scopes();
         let mut cmds = ctx.graphics_cmds();
         if self.stage == Stage::Combine {
-            buffers.exact.clear(&mut cmds);
+            if let Some(samples) = state
+                .buffers
+                .as_ref()
+                .and_then(|b| b.exact_samples.as_ref())
+            {
+                cmds.clear_buffer(samples, 0, None);
+            }
         }
-        for &(scope, pipeline) in self.scopes() {
+        for &(scope, pipeline) in scopes {
+            let Some(group0) = state.bind_pipeline(ctx, pipeline) else {
+                continue;
+            };
             let dispatch = if pipeline == 0 { tile_groups } else { groups };
             ctx.begin_gpu_scope(&mut cmds, scope);
             {
@@ -765,7 +1074,7 @@ impl RenderPass for DirectPass {
                     timestamp_writes: None,
                 });
                 pass.set_bind_group(0, Some(&group0), &[]);
-                if let Some(group1) = group1.as_ref() {
+                if let Some(group1) = g1.as_ref() {
                     pass.set_bind_group(1, Some(group1), &[]);
                 }
                 pass.set_pipeline(&state.pipelines[pipeline]);
@@ -774,9 +1083,27 @@ impl RenderPass for DirectPass {
             ctx.end_gpu_scope(&mut cmds, scope);
         }
         drop(cmds);
-        if self.stage == Stage::Shade {
-            if let Some(buffers) = state.buffers.as_mut() {
-                buffers.primed = true;
+        match self.stage {
+            Stage::Candidates => {
+                ctx.transient_buffers.release(TB_TILE_SAMPLES);
+            }
+            Stage::Reuse => {
+                ctx.transient_buffers.release(TB_V1_RAYS);
+                ctx.transient_buffers.release(TB_V1_HITS);
+            }
+            Stage::Combine => {
+                ctx.transient_buffers.release(TB_NEIGHBOURS);
+                ctx.transient_buffers.release(TB_V2_RAYS);
+                ctx.transient_buffers.release(TB_V2_HITS);
+            }
+            Stage::Shade => {
+                ctx.transient_buffers.release(TB_EXACT_QUERIES);
+                ctx.transient_buffers.release(TB_EXACT_SAMPLES);
+                ctx.transient_buffers.release(TB_PICKS);
+                ctx.transient_buffers.release(TB_TEXELS);
+                if let Some(buffers) = state.buffers.as_mut() {
+                    buffers.primed = true;
+                }
             }
         }
         Ok(())
@@ -791,16 +1118,50 @@ impl RenderPass for DirectPass {
         let writer = self.name();
         match self.stage {
             Stage::Candidates => {
-                buffers.streams[0].publish(&names.streams[0], frame, writer);
-                frame.write_buffer_binding(PICKS, &buffers.picks, writer);
-                frame.write_buffer_binding(STATE, &buffers.texels, writer);
+                if let (Some(rays), Some(hits), Some(picks), Some(texels)) = (
+                    buffers.v1_rays.as_ref(),
+                    buffers.v1_hits.as_ref(),
+                    buffers.picks.as_ref(),
+                    buffers.texels.as_ref(),
+                ) {
+                    frame.write_buffer_binding(
+                        names.streams[0].header,
+                        &buffers.stream_headers[0],
+                        writer,
+                    );
+                    frame.write_buffer_binding(names.streams[0].rays, rays, writer);
+                    frame.write_buffer_binding(names.streams[0].hits, hits, writer);
+                    frame.write_buffer_binding(PICKS, picks, writer);
+                    frame.write_buffer_binding(STATE, texels, writer);
+                }
             }
             Stage::Reuse => {
-                buffers.streams[1].publish(&names.streams[1], frame, writer);
-                frame.write_buffer_binding(RESERVOIRS, &buffers.reservoirs[buffers.latest], writer);
+                if let (Some(rays), Some(hits)) =
+                    (buffers.v2_rays.as_ref(), buffers.v2_hits.as_ref())
+                {
+                    frame.write_buffer_binding(
+                        names.streams[1].header,
+                        &buffers.stream_headers[1],
+                        writer,
+                    );
+                    frame.write_buffer_binding(names.streams[1].rays, rays, writer);
+                    frame.write_buffer_binding(names.streams[1].hits, hits, writer);
+                    frame.write_buffer_binding(
+                        RESERVOIRS,
+                        &buffers.reservoirs[buffers.latest],
+                        writer,
+                    );
+                }
             }
             Stage::Combine => {
-                buffers.exact.publish(&names.exact, frame, writer);
+                if let (Some(queries), Some(samples)) = (
+                    buffers.exact_queries.as_ref(),
+                    buffers.exact_samples.as_ref(),
+                ) {
+                    frame.write_buffer_binding(names.exact.header, &buffers.exact_header, writer);
+                    frame.write_buffer_binding(names.exact.queries, queries, writer);
+                    frame.write_buffer_binding(names.exact.samples, samples, writer);
+                }
             }
             Stage::Shade => {
                 let inputs = names.diffuse.inputs.iter().chain(&names.specular.inputs);
@@ -833,6 +1194,7 @@ fn stream_names(stream: &Stream) -> [&'static str; 3] {
 pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result<(), String> {
     if !settings.enabled
         || !view_of(build.env).is_primary()
+        || !helio_feature_api::ray_queries_supported(build.env)
         || stream::traced_occlusion(build.env) == 0
     {
         return Ok(());

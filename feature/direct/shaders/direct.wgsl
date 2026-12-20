@@ -640,7 +640,6 @@ fn direct_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             let now = bsdf_luminance(a_pp.radiance);
             let most = max(now, prev.lum);
             confidence = select(min(now, prev.lum) / most, 1.0, most <= 0.0);
-            if bsdf_luminance(vis_p) <= 0.0 { confidence = 0.0; }
             pc_p = bsdf_luminance(reflected_draw(prepared, a_px) * vis_p);
             pp_p = bsdf_luminance(reflected_draw(previous_view, a_pp) * vis_p);
         }
@@ -755,86 +754,128 @@ fn direct_spatial_rows(@builtin(global_invocation_id) id: vec3<u32>) {
 // ── 3. Spatial combine + 1 exact-emission "at" query per traced pixel ───────
 
 @compute @workgroup_size(8, 8)
-fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
+fn direct_combine(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let traced = traced_size();
-    if any(id.xy >= traced) { return; }
-    let i = id.y * traced.x + id.x;
-    let eye = direct.eye.xyz;
-    let own = res_unpack(current[i], eye);
-    if !own.surface {
-        picks[2u * i] = vec4<f32>(0.0);
-        queries_exact[i] = no_query();
-        return;
-    }
-    let here = receiver_of(id.xy);
-    let surface = surface_at(here.p);
-    let behind = lit_from_behind(surface);
-    let prepared = bsdf_prepare(surface, normalize(eye - own.x));
-    let base = i * stride_c();
+    let in_bounds = all(id.xy < traced);
+    let tid = lid.y * 8u + lid.x;
+    var has_out = false;
+    var i = 0u;
+    var own_x = vec3<f32>(0.0);
+    var own_n = vec3<f32>(0.0);
+    var here_width = 0.0;
+    var behind = false;
+    var win_light = 0u;
+    var win_point = 0u;
+    var win_vis = vec3<f32>(0.0);
+    var weight = 0.0;
+    var contrib = 0.0;
+    if in_bounds {
+        i = id.y * traced.x + id.x;
+        let eye = direct.eye.xyz;
+        let own = res_unpack(current[i], eye);
+        own_x = own.x;
+        own_n = own.n;
+        if !own.surface {
+            picks[2u * i] = vec4<f32>(0.0);
+            queries_exact[i] = no_query();
+        } else {
+            has_out = true;
+            let here = receiver_of(id.xy);
+            here_width = here.width;
+            let surface = surface_at(here.p);
+            behind = lit_from_behind(surface);
+            let prepared = bsdf_prepare(surface, normalize(eye - own.x));
+            let base = i * stride_c();
 
-    var count = 0u;
-    var total = own.m;
-    if reusing() {
-        for (var k = 0u; k < neighbour_count(); k++) {
-            let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
-            if q != DIRECT_NONE {
-                count += 1u;
-                total += res_unpack(current[q], eye).m;
+            var count = 0u;
+            var total = own.m;
+            if reusing() {
+                for (var k = 0u; k < neighbour_count(); k++) {
+                    let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
+                    if q != DIRECT_NONE {
+                        count += 1u;
+                        total += res_unpack(current[q], eye).m;
+                    }
+                }
             }
+            let others = f32(count);
+            win_light = own.light;
+            win_point = own.point;
+            win_vis = picks[2u * i].xyz;
+            weight = own.weight;
+            var win_target = own.target_here;
+
+            if count > 0u {
+                var own_m = 0.0;
+                for (var k = 0u; k < neighbour_count(); k++) {
+                    let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
+                    if q == DIRECT_NONE { continue; }
+                    let r = res_unpack(current[q], eye);
+                    let qp = vec2<i32>(traced_pixel(vec2<u32>(q % traced.x, q / traced.x)));
+                    let theirs = prepared_at(qp, r.x, eye);
+                    let row = base + 2u * k + 1u;
+                    var pj = 0.0;
+                    if own.light != 0u {
+                        let a_n = light_evaluate_at(at_query(r.x, block_width(r.x), r.n, behind, own.light, own.point), own.light, own.point);
+                        pj = bsdf_luminance(reflected_draw(theirs, a_n) * seen(a_n, rays_2[row], hits_2[row]));
+                    }
+                    let share = reservoir_pair_share(own.m, r.m, others, total);
+                    own_m += reservoir_pairwise(own.m / others, own.target_here, r.m, pj, share);
+                }
+                var comb = reservoir_combine();
+                comb = reservoir_add(comb, 0u, own_m * own.target_here * own.weight, own.target_here, own.m, 0.0);
+                for (var k = 0u; k < neighbour_count(); k++) {
+                    let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
+                    if q == DIRECT_NONE { continue; }
+                    let r = res_unpack(current[q], eye);
+                    let row = base + 2u * k;
+                    var a = light_draw_none();
+                    if r.light != 0u {
+                        a = light_evaluate_at(at_query(own.x, here.width, own.n, behind, r.light, r.point), r.light, r.point);
+                    }
+                    let vis = seen(a, rays_2[row], hits_2[row]);
+                    let pc = bsdf_luminance(reflected_draw(prepared, a) * vis);
+                    let share = reservoir_pair_share(own.m, r.m, others, total);
+                    let m = reservoir_pairwise(r.m, r.target_here, own.m / others, pc, share);
+                    let before = comb.chosen;
+                    comb = reservoir_add(comb, k + 1u, m * pc * r.weight, pc, r.m, choice(i, 120u + k));
+                    if comb.chosen != before {
+                        win_light = r.light;
+                        win_point = r.point;
+                        win_vis = vis;
+                        win_target = pc;
+                    }
+                }
+                weight = reservoir_weight(comb);
+            }
+            contrib = max(weight * win_target, 0.0);
         }
     }
-    let others = f32(count);
-    var win_light = own.light;
-    var win_point = own.point;
-    var win_vis = picks[2u * i].xyz;
-    var weight = own.weight;
-
-    if count > 0u {
-        var own_m = 0.0;
-        for (var k = 0u; k < neighbour_count(); k++) {
-            let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
-            if q == DIRECT_NONE { continue; }
-            let r = res_unpack(current[q], eye);
-            let qp = vec2<i32>(traced_pixel(vec2<u32>(q % traced.x, q / traced.x)));
-            let theirs = prepared_at(qp, r.x, eye);
-            let row = base + 2u * k + 1u;
-            var pj = 0.0;
-            if own.light != 0u {
-                let a_n = light_evaluate_at(at_query(r.x, block_width(r.x), r.n, behind, own.light, own.point), own.light, own.point);
-                pj = bsdf_luminance(reflected_draw(theirs, a_n) * seen(a_n, rays_2[row], hits_2[row]));
-            }
-            let share = reservoir_pair_share(own.m, r.m, others, total);
-            own_m += reservoir_pairwise(own.m / others, own.target_here, r.m, pj, share);
+    // RTXDI-style workgroup boiling filter: suppress extreme outlier spikes
+    // (> 20x tile mean of active lit texels) before exact shading/denoising.
+    wg_z[tid] = vec2<f32>(contrib, select(0.0, 1.0, has_out && contrib > 0.0));
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if tid < s {
+            wg_z[tid] += wg_z[tid + s];
         }
-        var comb = reservoir_combine();
-        comb = reservoir_add(comb, 0u, own_m * own.target_here * own.weight, own.target_here, own.m, 0.0);
-        for (var k = 0u; k < neighbour_count(); k++) {
-            let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
-            if q == DIRECT_NONE { continue; }
-            let r = res_unpack(current[q], eye);
-            let row = base + 2u * k;
-            var a = light_draw_none();
-            if r.light != 0u {
-                a = light_evaluate_at(at_query(own.x, here.width, own.n, behind, r.light, r.point), r.light, r.point);
-            }
-            let vis = seen(a, rays_2[row], hits_2[row]);
-            let pc = bsdf_luminance(reflected_draw(prepared, a) * vis);
-            let share = reservoir_pair_share(own.m, r.m, others, total);
-            let m = reservoir_pairwise(r.m, r.target_here, own.m / others, pc, share);
-            let before = comb.chosen;
-            comb = reservoir_add(comb, k + 1u, m * pc * r.weight, pc, r.m, choice(i, 120u + k));
-            if comb.chosen != before {
-                win_light = r.light;
-                win_point = r.point;
-                win_vis = vis;
-            }
+        workgroupBarrier();
+    }
+    if !has_out { return; }
+    let active_count = wg_z[0].y;
+    if active_count >= 8.0 && contrib > 0.0 {
+        let boil_limit = 20.0 * (wg_z[0].x / active_count);
+        if boil_limit > 0.0 && contrib > boil_limit {
+            weight *= boil_limit / contrib;
         }
-        weight = reservoir_weight(comb);
     }
 
     picks[2u * i] = vec4<f32>(win_vis, weight);
     if win_light != 0u && weight > 0.0 && any(win_vis > vec3<f32>(0.0)) {
-        queries_exact[i] = at_query(own.x, here.width, own.n, behind, win_light, win_point);
+        queries_exact[i] = at_query(own_x, here_width, own_n, behind, win_light, win_point);
     } else {
         queries_exact[i] = no_query();
     }
@@ -853,12 +894,14 @@ fn direct_shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let confidence = texels[3u * i].y;
     var d0 = vec4<f32>(0.0, 0.0, 0.0, DIRECT_NO_HIT);
     var d1 = vec4<f32>(0.0, 0.0, 0.0, confidence);
-    var s0 = vec4<f32>(0.0, 0.0, 0.0, DIRECT_NO_HIT);
+    // Unlit/shadowed surfaces write hit distance 0.0 so `radiance.wgsl` falls
+    // back to surface motion instead of sky-distance virtual-point reprojection.
+    var s0 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     var s1 = vec4<f32>(0.0, 0.0, 0.0, confidence);
     if !own.surface {
         textureStore(diffuse0, b, d0);
         textureStore(diffuse1, b, d1);
-        textureStore(specular0, b, s0);
+        textureStore(specular0, b, vec4<f32>(0.0, 0.0, 0.0, -1.0));
         textureStore(specular1, b, s1);
         return;
     }
@@ -878,6 +921,10 @@ fn direct_shade(@builtin(global_invocation_id) id: vec3<u32>) {
             let e = light * weight * cos_i * bsdf_diffuse_light_share(s, cos_i);
             var input = DenoiseIrradianceInput(vec4<f32>(0.0), vec4<f32>(0.0));
             input = denoise_irradiance_add(input, e, wi);
+            // `irradiance.wgsl` uses `d0.w` as the record's surface validity
+            // radius (not light distance); capping to `here.width` preserves
+            // sharp 1/r^2 light pools and spot cones while the denoiser's
+            // `1.5 * side` floor keeps `block = 4` neighbors active.
             d0 = vec4<f32>(input.signal0.xyz, min(distance, here.width));
             d1 = vec4<f32>(input.signal1.xyz, confidence);
         }

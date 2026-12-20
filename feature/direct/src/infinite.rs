@@ -8,7 +8,7 @@
 //! `CloudTracePass`. A term an earlier occluder published for the same
 //! direction multiplies into its layer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
@@ -23,8 +23,8 @@ use helio_frame_api::lighting::{
     DIRECTIONAL_VISIBILITY_MAX_LIGHTS,
 };
 use helio_frame_api::rays::light_samples::{self, LightEvaluation, ShaderResourceCounts};
-use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers};
-use helio_frame_api::sampling::HASH_SNIPPET;
+use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamHeader};
+use helio_frame_api::sampling::{self, HASH_SNIPPET};
 use helio_light_api::{
     DirectionalLights, DIRECTIONAL_LIGHTS, LIGHT_LIST_SNIPPET, MAX_DIRECTIONAL_LIGHTS,
 };
@@ -39,8 +39,9 @@ const DEFAULT_SUN_ANGULAR_RADIUS: f32 = 0.004_675;
 const SELECTION_BYTES: u64 = 16 + (MAX_DIRECTIONAL_LIGHTS as u64) * 32;
 
 /// Snippets `direct_infinite.wgsl` is built with.
-pub const INFINITE_SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
+pub const INFINITE_SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
     HASH_SNIPPET,
+    sampling::SNIPPET,
     stream::SNIPPET,
     light_samples::SNIPPET,
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
@@ -119,30 +120,39 @@ fn create_d2_array(
     (tex, array_view, layer_views)
 }
 
+/// Uniform usage for all intra-frame transient buffers so the frame graph's
+/// `TransientBufferPool` aliases `DirectInfinite`'s ray stream and metadata
+/// against `DirectPass`'s released buffers.
+const TRANSIENT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::COPY_DST)
+    .union(wgpu::BufferUsages::COPY_SRC);
+
+const TB_INF_RAYS: &str = "direct_inf_rays";
+const TB_INF_HITS: &str = "direct_inf_hits";
+const TB_INF_META: &str = "direct_inf_meta";
+
 struct InfiniteBuffers {
     traced: [u32; 2],
-    stream: StreamBuffers,
-    meta: wgpu::Buffer,
+    layers: u32,
+    header: wgpu::Buffer,
+    rays: Option<wgpu::Buffer>,
+    hits: Option<wgpu::Buffer>,
+    meta: Option<wgpu::Buffer>,
     vis_signal_layers: Vec<wgpu::TextureView>,
     vis_signal_array: wgpu::TextureView,
 }
 
 impl InfiniteBuffers {
-    fn new(device: &wgpu::Device, stream_desc: &Stream, traced: [u32; 2], budget: u32) -> Self {
-        let traced_count = traced[0].max(1) * traced[1].max(1);
-        let layers = budget.max(1);
-        let stream = StreamBuffers::new(
-            device,
-            &Stream {
-                capacity: traced_count * layers,
-                ..*stream_desc
-            },
-        );
-        let meta = storage_buffer(
-            device,
-            "Direct infinite meta",
-            u64::from(traced_count * layers) * 16,
-        );
+    fn new(device: &wgpu::Device, traced: [u32; 2], layers: u32) -> Self {
+        let layers = layers.max(1);
+        let header = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Direct infinite ray header"),
+            size: StreamHeader::BYTES,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::INDIRECT,
+            mapped_at_creation: false,
+        });
         let (_, vis_signal_array, vis_signal_layers) = create_d2_array(
             device,
             "Direct infinite visibility signals",
@@ -154,11 +164,18 @@ impl InfiniteBuffers {
         );
         Self {
             traced,
-            stream,
-            meta,
+            layers,
+            header,
+            rays: None,
+            hits: None,
+            meta: None,
             vis_signal_layers,
             vis_signal_array,
         }
+    }
+
+    fn capacity(&self) -> u64 {
+        u64::from(self.traced[0].max(1) * self.traced[1].max(1) * self.layers.max(1))
     }
 }
 
@@ -207,6 +224,9 @@ struct InfiniteState {
     dir_gen: Option<(u64, u64)>,
     read_suns: Option<u32>,
     active_slots: u32,
+    /// Shared with per-slot denoiser `MemberGate`s so unused visibility
+    /// denoisers stay dormant (zero VRAM, zero dispatches, zero barriers).
+    active_slots_gate: Arc<AtomicU32>,
     need_readback: bool,
     readbacks: ReadbackPool,
     pending_readback: Option<(PooledBuffer, bool, Arc<AtomicBool>)>,
@@ -264,6 +284,18 @@ fn main_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     entries.push(storage(14, false));
     entries.push(storage_array(15));
     entries.push(storage_array(16));
+    let uint_array = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: compute,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Uint,
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    };
+    entries.push(uint_array(17));
+    entries.push(uint_array(18));
     entries
 }
 
@@ -332,6 +364,7 @@ impl InfiniteState {
         stream: Stream,
         answers: Arc<stream::Answers>,
         evaluation: LightEvaluation,
+        active_slots_gate: Arc<AtomicU32>,
     ) -> Result<Self, String> {
         let budget = config
             .infinite_budget
@@ -342,7 +375,7 @@ impl InfiniteState {
                 bind_groups: 2,
                 storage_buffers: 7,
                 uniform_buffers: 1,
-                sampled_textures: 7,
+                sampled_textures: 9,
                 storage_textures: 2,
                 samplers: 0,
             },
@@ -360,16 +393,7 @@ impl InfiniteState {
             "Direct infinite",
             helio_core::include_wgsl!("../shaders/direct_infinite.wgsl"),
         );
-        let snippets = [
-            HASH_SNIPPET,
-            stream::SNIPPET,
-            light_samples::SNIPPET,
-            helio_frame_api::gbuffer::SURFACE_SNIPPET,
-            denoise::IRRADIANCE_SNIPPET,
-            denoise::VISIBILITY_SNIPPET,
-            LIGHT_LIST_SNIPPET,
-        ];
-        let resolved = evaluation.resolve(&source, &snippets);
+        let resolved = evaluation.resolve(&source, &INFINITE_SNIPPETS);
         let module = helio_core::shader::module(device, "Direct infinite", resolved.as_str());
         let no_eval_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Direct infinite"),
@@ -498,6 +522,7 @@ impl InfiniteState {
             dir_gen: None,
             read_suns: None,
             active_slots: 0,
+            active_slots_gate,
             need_readback: false,
             readbacks: ReadbackPool::new("Direct directional count"),
             pending_readback: None,
@@ -538,10 +563,11 @@ impl InfiniteState {
         let gen = dir_handle.map(|h| (h.epoch, h.content_generation));
         if gen != self.dir_gen {
             self.dir_gen = gen;
-            // Rows that only moved keep their count; it is read again.
-            // (A count of none is read again from the whole budget, or a
-            // new sun would be neither listed nor sampled meanwhile.)
-            if !self.slots_follow_scene || gen.is_none() || self.read_suns == Some(0) {
+            // Keep the previous known sun count while re-polling when
+            // `slots_follow_scene` is on so edits never spike allocation up
+            // to `self.budget`; readback runs even at `active_slots == 0`, so
+            // newly added suns wake up cleanly within 1-2 frames.
+            if !self.slots_follow_scene || gen.is_none() {
                 self.read_suns = None;
             }
             self.need_readback = gen.is_some();
@@ -549,19 +575,28 @@ impl InfiniteState {
         self.active_slots = if self.budget == 0 || gen.is_none() {
             0
         } else {
-            self.read_suns.map_or(self.budget, |c| c.min(self.budget))
+            self.read_suns.map_or(0, |c| c.min(self.budget))
         };
-        if self.buffers.as_ref().is_none_or(|b| b.traced != traced) {
-            self.buffers = Some(InfiniteBuffers::new(
-                ctx.device,
-                &self.stream,
-                traced,
-                self.budget,
-            ));
+        self.active_slots_gate
+            .store(self.active_slots, Ordering::Relaxed);
+        if self.active_slots == 0 {
+            self.buffers = None;
+            self.packed = None;
+        } else if self
+            .buffers
+            .as_ref()
+            .is_none_or(|b| b.traced != traced || b.layers != self.active_slots)
+        {
+            self.buffers = Some(InfiniteBuffers::new(ctx.device, traced, self.active_slots));
         }
         if let Some(buffers) = self.buffers.as_ref() {
             let ray_count = traced[0] * traced[1] * self.active_slots;
-            buffers.stream.set_count(ctx.queue, ray_count);
+            helio_core::upload::write_buffer(
+                ctx.queue,
+                &buffers.header,
+                0,
+                bytemuck::bytes_of(&StreamHeader::of(ray_count)),
+            );
             self.stats.add(self.stat, u64::from(ray_count));
         }
         let p = ctx.camera_data.proj;
@@ -595,6 +630,10 @@ impl InfiniteState {
         frame_buf: &wgpu::Buffer,
     ) -> Option<(wgpu::BindGroup, Option<wgpu::BindGroup>)> {
         let buffers = self.buffers.as_ref()?;
+        let rays = buffers.rays.as_ref()?;
+        let hits = buffers.hits.as_ref()?;
+        let meta = buffers.meta.as_ref()?;
+        let (sampling_scalar, sampling_vec2) = sampling::bound(ctx.registry).ok()?;
         let group = ctx
             .registry
             .get::<helio_core::ViewGroup<'_, 4>>(ResourceKey::new(
@@ -628,11 +667,13 @@ impl InfiniteState {
             entry(9, dir_lights),
             entry(10, &self.selection),
             entry(11, &self.dir_vis_lights),
-            entry(12, &buffers.stream.rays),
-            entry(13, &buffers.stream.hits),
-            entry(14, &buffers.meta),
+            entry(12, rays),
+            entry(13, hits),
+            entry(14, meta),
             tex_entry(15, &buffers.vis_signal_array),
             tex_entry(16, &self.vis_scales_array),
+            tex_entry(17, sampling_scalar),
+            tex_entry(18, sampling_vec2),
         ];
         let g0 = self.cache.bind_group(
             ctx.device,
@@ -729,6 +770,16 @@ impl RenderPass for DirectInfinitePass {
         }
     }
 
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        if self.stage == InfiniteStage::Prepare {
+            let mut state = self.state.lock().unwrap();
+            state.buffers = None;
+            state.packed = None;
+            state.active_slots = 0;
+            state.active_slots_gate.store(0, Ordering::Relaxed);
+        }
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         if self.stage == InfiniteStage::Prepare {
             self.state.lock().unwrap().prepare(ctx);
@@ -742,6 +793,19 @@ impl RenderPass for DirectInfinitePass {
             InfiniteStage::Prepare => {
                 state.answers.begin();
                 state.cache.end_frame();
+                if state.need_readback && state.pending_readback.is_none() {
+                    if let Some(handle) = ctx.scene_buffers.get(BufferKey::of(DIRECTIONAL_LIGHTS)) {
+                        let offset = std::mem::offset_of!(DirectionalLights, count) as u64;
+                        if handle.buffer.size() >= offset + 16 {
+                            let staging = state.readbacks.get(ctx.device, 16);
+                            let mut cmds = ctx.graphics_cmds();
+                            cmds.copy_buffer_to_buffer(&handle.buffer, offset, &staging, 0, 16);
+                            state.need_readback = false;
+                            state.pending_readback =
+                                Some((staging, false, Arc::new(AtomicBool::new(false))));
+                        }
+                    }
+                }
                 let active = state.active_slots;
                 if active == 0 {
                     let mut cmds = ctx.graphics_cmds();
@@ -749,14 +813,52 @@ impl RenderPass for DirectInfinitePass {
                     cmds.clear_buffer(&state.selection, 0, Some(16));
                     return Ok(());
                 }
+                if ctx
+                    .registry
+                    .get::<helio_core::ViewGroup<'_, 4>>(ResourceKey::new(
+                        helio_frame_api::gbuffer::GROUP,
+                    ))
+                    .is_none()
+                    || sampling::bound(ctx.registry).is_err()
+                {
+                    return Ok(());
+                }
+                let Some(buffers) = state.buffers.as_mut() else {
+                    return Ok(());
+                };
+                let cap = buffers.capacity();
+                let traced = buffers.traced;
+                buffers.rays = Some(ctx.transient_buffers.acquire(
+                    ctx.device,
+                    TB_INF_RAYS,
+                    helio_core::graph::TransientBufferDesc {
+                        label: "Direct infinite rays",
+                        size: (cap * stream::SceneRay::BYTES).max(16),
+                        usage: TRANSIENT_USAGE,
+                    },
+                ));
+                buffers.hits = Some(ctx.transient_buffers.acquire(
+                    ctx.device,
+                    TB_INF_HITS,
+                    helio_core::graph::TransientBufferDesc {
+                        label: "Direct infinite hits",
+                        size: (cap * stream::SceneHit::BYTES).max(16),
+                        usage: TRANSIENT_USAGE,
+                    },
+                ));
+                buffers.meta = Some(ctx.transient_buffers.acquire(
+                    ctx.device,
+                    TB_INF_META,
+                    helio_core::graph::TransientBufferDesc {
+                        label: "Direct infinite meta",
+                        size: (cap * 16).max(16),
+                        usage: TRANSIENT_USAGE,
+                    },
+                ));
                 let frame_buf = state.frame_buf.clone();
                 let Some((g0, g1)) = state.bind_main(ctx, true, &frame_buf) else {
                     return Ok(());
                 };
-                let Some(buffers) = state.buffers.as_ref() else {
-                    return Ok(());
-                };
-                let traced = buffers.traced;
                 let mut cmds = ctx.graphics_cmds();
                 ctx.begin_gpu_scope(&mut cmds, "Direct infinite: select & prepare");
                 {
@@ -781,18 +883,6 @@ impl RenderPass for DirectInfinitePass {
                     pass.dispatch_workgroups(traced[0].div_ceil(8), traced[1].div_ceil(8), active);
                 }
                 ctx.end_gpu_scope(&mut cmds, "Direct infinite: select & prepare");
-                if state.need_readback && state.pending_readback.is_none() {
-                    if let Some(handle) = ctx.scene_buffers.get(BufferKey::of(DIRECTIONAL_LIGHTS)) {
-                        let offset = std::mem::offset_of!(DirectionalLights, count) as u64;
-                        if handle.buffer.size() >= offset + 16 {
-                            let staging = state.readbacks.get(ctx.device, 16);
-                            cmds.copy_buffer_to_buffer(&handle.buffer, offset, &staging, 0, 16);
-                            state.need_readback = false;
-                            state.pending_readback =
-                                Some((staging, false, Arc::new(AtomicBool::new(false))));
-                        }
-                    }
-                }
             }
             InfiniteStage::Resolve => {
                 let active = state.active_slots;
@@ -827,10 +917,14 @@ impl RenderPass for DirectInfinitePass {
                     pass.dispatch_workgroups(traced[0].div_ceil(8), traced[1].div_ceil(8), active);
                 }
                 ctx.end_gpu_scope(&mut cmds, "Direct infinite: resolve");
+                drop(cmds);
+                ctx.transient_buffers.release(TB_INF_RAYS);
+                ctx.transient_buffers.release(TB_INF_HITS);
+                ctx.transient_buffers.release(TB_INF_META);
             }
             InfiniteStage::Pack => {
                 state.pack_cache.end_frame();
-                let active = state.active_slots;
+                let active = (state.active_slots as usize).min(DIRECTIONAL_VISIBILITY_MAX_LIGHTS);
                 if active == 0 {
                     return Ok(());
                 }
@@ -838,33 +932,30 @@ impl RenderPass for DirectInfinitePass {
                 if state
                     .packed
                     .as_ref()
-                    .is_none_or(|p| p.size != size || p.layers != active)
+                    .is_none_or(|p| p.size != size || p.layers != active as u32)
                 {
                     let (texture, array_view, layer_views) = create_d2_array(
                         ctx.device,
                         "Directional visibility",
                         size,
-                        active,
+                        active as u32,
                         wgpu::TextureUsages::STORAGE_BINDING
                             | wgpu::TextureUsages::TEXTURE_BINDING
                             | wgpu::TextureUsages::COPY_SRC,
                     );
                     state.packed = Some(PackedOutput {
                         size,
-                        layers: active,
+                        layers: active as u32,
                         texture,
                         array_view,
                         layer_views,
                     });
                 }
                 let groups = [size[0].div_ceil(8), size[1].div_ceil(8)];
-                let slot_inputs: Vec<(usize, u32)> = (0..active as usize)
-                    .map(|k| {
-                        let scale = state.filtered.get(k).map_or(1, |f| f.block.side());
-                        (k, scale)
-                    })
-                    .collect();
-                for &(k, scale) in &slot_inputs {
+                let mut bind_groups: [Option<wgpu::BindGroup>; DIRECTIONAL_VISIBILITY_MAX_LIGHTS] =
+                    [const { None }; DIRECTIONAL_VISIBILITY_MAX_LIGHTS];
+                for (k, slot_bg) in bind_groups.iter_mut().enumerate().take(active) {
+                    let scale = state.filtered.get(k).map_or(1, |f| f.block.side());
                     let params = GpuPackParams {
                         size,
                         slot: k as u32,
@@ -876,52 +967,56 @@ impl RenderPass for DirectInfinitePass {
                         0,
                         bytemuck::bytes_of(&params),
                     );
-                }
-                let mut cmds = ctx.graphics_cmds();
-                ctx.begin_gpu_scope(&mut cmds, "Direct infinite: pack");
-                for (k, _) in slot_inputs {
                     let denoised_key = state.filtered[k].textures[0];
                     let src_view = ctx
                         .registry
                         .texture_view(ResourceKey::new(denoised_key))
                         .unwrap_or(&state.stand_in_d2);
                     let packed = state.packed.as_ref().unwrap();
-                    let bg = state.pack_cache.bind_group(
-                        ctx.device,
-                        &wgpu::BindGroupDescriptor {
-                            label: Some("Direct infinite pack"),
-                            layout: &state.pack_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::TextureView(src_view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::TextureView(
-                                        &packed.layer_views[k],
-                                    ),
-                                },
-                                entry(2, &state.pack_uniforms[k]),
-                                entry(3, &state.selection),
-                                wgpu::BindGroupEntry {
-                                    binding: 4,
-                                    resource: wgpu::BindingResource::TextureView(
-                                        ctx.registry
-                                            .texture_binding(DIRECTIONAL_VISIBILITY)
-                                            .unwrap_or(&state.stand_in_array),
-                                    ),
-                                },
-                            ],
-                        },
+                    *slot_bg = Some(
+                        state.pack_cache.bind_group(
+                            ctx.device,
+                            &wgpu::BindGroupDescriptor {
+                                label: Some("Direct infinite pack"),
+                                layout: &state.pack_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::TextureView(src_view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            &packed.layer_views[k],
+                                        ),
+                                    },
+                                    entry(2, &state.pack_uniforms[k]),
+                                    entry(3, &state.selection),
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            ctx.registry
+                                                .texture_binding(DIRECTIONAL_VISIBILITY)
+                                                .unwrap_or(&state.stand_in_array),
+                                        ),
+                                    },
+                                ],
+                            },
+                        ),
                     );
+                }
+                let mut cmds = ctx.graphics_cmds();
+                ctx.begin_gpu_scope(&mut cmds, "Direct infinite: pack");
+                {
                     let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("Direct infinite: pack"),
                         timestamp_writes: None,
                     });
-                    pass.set_bind_group(0, Some(&bg), &[]);
                     pass.set_pipeline(&state.pack_pipeline);
-                    pass.dispatch_workgroups(groups[0], groups[1], 1);
+                    for bg in bind_groups.iter().take(active).flatten() {
+                        pass.set_bind_group(0, Some(bg), &[]);
+                        pass.dispatch_workgroups(groups[0], groups[1], 1);
+                    }
                 }
                 ctx.end_gpu_scope(&mut cmds, "Direct infinite: pack");
             }
@@ -935,7 +1030,12 @@ impl RenderPass for DirectInfinitePass {
         match self.stage {
             InfiniteStage::Prepare => {
                 if let Some(buffers) = state.buffers.as_ref() {
-                    buffers.stream.publish(&state.stream, frame, writer);
+                    if let (Some(rays), Some(hits)) = (buffers.rays.as_ref(), buffers.hits.as_ref())
+                    {
+                        frame.write_buffer_binding(state.stream.header, &buffers.header, writer);
+                        frame.write_buffer_binding(state.stream.rays, rays, writer);
+                        frame.write_buffer_binding(state.stream.hits, hits, writer);
+                    }
                 }
             }
             InfiniteStage::Resolve => {
@@ -1009,6 +1109,7 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
         eval_scene_buffers.push(DIRECTIONAL_LIGHTS);
     }
     let answers = stream::answers(build.env, &stream);
+    let active_slots_gate = Arc::new(AtomicU32::new(0));
     let state = Arc::new(Mutex::new(InfiniteState::new(
         build.env,
         config,
@@ -1017,6 +1118,7 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
         stream,
         answers,
         evaluation,
+        active_slots_gate.clone(),
     )?));
     if budget == 0 {
         let pack = DirectInfinitePass {
@@ -1030,9 +1132,12 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
         build.graph.add_pass(Box::new(pack));
         return Ok(());
     }
+    sampling::request(build)?;
     let mut prep_reads = vec![
         helio_frame_api::gbuffer::GROUP,
         helio_frame_api::gbuffer::DEPTH,
+        sampling::SCALAR,
+        sampling::VECTOR,
     ];
     for &r in eval_reads {
         if !prep_reads.contains(&r) {
@@ -1069,9 +1174,19 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     stream::trace(build, &stream)?;
     build.graph.add_pass(Box::new(resolve));
 
+    let outer = build.graph.member_gate();
     let mut filtered = Vec::with_capacity(signals.len());
-    for signal in &signals {
-        filtered.push(denoise::filter(build, signal)?);
+    for (k, signal) in signals.iter().enumerate() {
+        let gate_slots = active_slots_gate.clone();
+        let inner = outer.clone();
+        let slot = k as u32;
+        let gate: helio_core::MemberGate = Arc::new(move || {
+            gate_slots.load(Ordering::Relaxed) > slot && inner.as_ref().is_none_or(|open| open())
+        });
+        build.graph.set_member_gate(Some(gate));
+        let res = denoise::filter(build, signal);
+        build.graph.set_member_gate(outer.clone());
+        filtered.push(res?);
     }
     let pack_reads: Vec<&'static str> = filtered.iter().map(|f| f.textures[0]).collect();
     state.lock().unwrap().filtered = filtered;
@@ -1103,20 +1218,11 @@ mod tests {
             bindings: &[],
             make_binder: Arc::new(|_, _| panic!("unused in shader validation")),
         };
-        let snippets = [
-            HASH_SNIPPET,
-            stream::SNIPPET,
-            light_samples::SNIPPET,
-            helio_frame_api::gbuffer::SURFACE_SNIPPET,
-            denoise::IRRADIANCE_SNIPPET,
-            denoise::VISIBILITY_SNIPPET,
-            LIGHT_LIST_SNIPPET,
-        ];
         let text = light_samples::resolve_evaluation_for_test(
             1,
             &[(light_samples::SamplerId(1), "noop", &noop_eval)],
             include_str!("../shaders/direct_infinite.wgsl"),
-            &snippets,
+            &INFINITE_SNIPPETS,
         );
         let module = wgpu::naga::front::wgsl::parse_str(&text)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
@@ -1174,11 +1280,13 @@ mod tests {
         );
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            })),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &[Some(&layout)],
+                    immediate_size: 0,
+                }),
+            ),
             module: &module,
             entry_point: Some("direct_infinite_pack"),
             compilation_options: Default::default(),
@@ -1234,11 +1342,20 @@ mod tests {
                 label: None,
                 layout: &layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: view(&denoised[0]) },
-                    wgpu::BindGroupEntry { binding: 1, resource: view(&out_layers[0]) },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: view(&denoised[0]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: view(&out_layers[0]),
+                    },
                     entry(2, &params),
                     entry(3, &selection),
-                    wgpu::BindGroupEntry { binding: 4, resource: view(&prior_view) },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: view(&prior_view),
+                    },
                 ],
             });
             let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1275,6 +1392,10 @@ mod tests {
             u16::from_le_bytes([bytes[0], bytes[1]])
         };
         assert_eq!(packed([0.0, 1.0, 0.0]), 0x3800, "the same sun: multiplied");
-        assert_eq!(packed([1.0, 0.0, 0.0]), 0x3c00, "another direction: ignored");
+        assert_eq!(
+            packed([1.0, 0.0, 0.0]),
+            0x3c00,
+            "another direction: ignored"
+        );
     }
 }

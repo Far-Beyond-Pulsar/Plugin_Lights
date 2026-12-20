@@ -147,7 +147,7 @@ pub const DIRECT: Group = Group {
             "Reuse History",
             "Direct Light",
             (1, 64),
-            8,
+            20,
             "The most frames' worth of samples a pixel's reservoir keeps",
         ),
         pick(
@@ -193,7 +193,7 @@ pub const DIRECT: Group = Group {
             "sun_slots_follow_scene",
             "Sun Slots Follow The Scene",
             "Sun",
-            false,
+            true,
             "Keep tracing only the directional lights the scene has while they change (a moving sun), instead of the whole budget until the count is read back. A newly added one appears a frame or two later",
         ),
     ],
@@ -318,9 +318,9 @@ mod tests {
                 defaults.block,
                 defaults.infinite_budget,
             ),
-            (8, 2, 8, 4, 4)
+            (8, 2, 20, 4, 4)
         );
-        assert!(defaults.skip_without_local_lights && !defaults.sun_slots_follow_scene);
+        assert!(defaults.skip_without_local_lights && defaults.sun_slots_follow_scene);
         assert_eq!(defaults.sun_block, 1);
         for (key, values) in [
             ("candidates", ["4", "8", "16"]),

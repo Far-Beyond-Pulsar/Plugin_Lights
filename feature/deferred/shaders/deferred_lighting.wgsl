@@ -1189,7 +1189,8 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(clamp(sun_seen.x, 0.0, 1.0)), 1.0);
     }
 
-    let e_view = bsdf_albedo(max(g.NdV, 1e-4), bsdf_alphas(g.lit_surface));
+    let lit = bsdf_prepare(g.lit_surface, g.V);
+    let e_view = bsdf_albedo_dir(lit.lo, lit.alpha);
     let spec_albedo = bsdf_reflected(e_view, g.F0);
     let diffuse_ref = bsdf_diffuse_albedo(g.lit_surface) * (1.0 - spec_albedo);
 
@@ -1199,18 +1200,31 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
     if ENABLE_LIGHTING {
         let dd_pix = min(pix, vec2<i32>(textureDimensions(direct_diffuse_0)) - 1);
         let ds_pix = min(pix, vec2<i32>(textureDimensions(direct_specular_0)) - 1);
-        let dd = denoise_irradiance(
-            textureLoad(direct_diffuse_0, dd_pix, 0),
-            textureLoad(direct_diffuse_1, dd_pix, 0),
-            surface.normal,
-        );
+        let dd0 = textureLoad(direct_diffuse_0, dd_pix, 0);
+        let dd1 = textureLoad(direct_diffuse_1, dd_pix, 0);
+        let dd = denoise_irradiance(dd0, dd1, surface.normal);
         let ds = textureLoad(direct_specular_0, ds_pix, 0).rgb;
         Lo = (dd / BSDF_PI) * diffuse_ref + ds * spec_albedo;
+        // Restore local-light sheen and clearcoat contributions from the
+        // irradiance signal's dominant incoming direction (`dd1.xyz`).
+        if (g.has_sheen || g.has_coat) && dot(dd1.xyz, dd1.xyz) > 1e-10 {
+            let l_local = normalize(dd1.xyz);
+            let ndl_local = dot(g.N, l_local);
+            if ndl_local > 1e-3 {
+                let rad_local = dd / max(ndl_local, 0.1);
+                if g.has_sheen {
+                    Lo_sheen += g.sss_color * sheen_lobe(g.N, g.V, l_local, surface.subsurface_radius) * rad_local;
+                }
+                if g.has_coat {
+                    Lo_coat += g.sss_color.x * coat_lobe(g.coat_n, g.V, l_local, surface.subsurface_radius) * rad_local;
+                }
+            }
+        }
 
         let infinite = listed_infinite_lights(g, surface, pix, sun_seen);
         Lo += infinite.Lo;
-        Lo_sheen = infinite.Lo_sheen;
-        Lo_coat = infinite.Lo_coat;
+        Lo_sheen += infinite.Lo_sheen;
+        Lo_coat += infinite.Lo_coat;
     }
 
     return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, Lo, Lo_sheen, Lo_coat);
