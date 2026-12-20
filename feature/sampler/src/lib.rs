@@ -255,11 +255,16 @@ pub fn sampler() -> LightSampler {
                 } else {
                     0
                 };
+                let live_counts = build
+                    .env
+                    .shared(helio_light_api::LiveLightCounts::default)
+                    .clone();
                 let pass = LightRecordsPass::new(
                     build.env.device,
                     records.clone(),
                     id,
                     met,
+                    live_counts,
                     direct_budget,
                 );
                 build.graph.add_pass(Box::new(pass));
@@ -412,10 +417,15 @@ pub struct LightRecordsPass {
     origin: Option<glam::DVec3>,
     /// Whether this frame writes.
     write: bool,
+    /// Set whenever `write` runs so a readback that could not start because
+    /// `pending` was still in flight is retried once the slot frees up.
+    need_readback: bool,
     /// The lights a ray can meet, counted on every write (word 0) and read
     /// back without waiting into `hittable` (the tracer's membership).
+    /// Words 2 and 3 carry live local and directional counts into `live_counts`.
     met: wgpu::Buffer,
     hittable: tracer::Hittable,
+    live_counts: helio_light_api::LiveLightCounts,
     readbacks: ReadbackPool,
     pending: Option<(PooledBuffer, bool, Arc<AtomicBool>)>,
     cache: helio_core::gpu_cache::GpuCache,
@@ -429,6 +439,7 @@ impl LightRecordsPass {
         published: LightRecords,
         sampler: SamplerId,
         hittable: tracer::Hittable,
+        live_counts: helio_light_api::LiveLightCounts,
         direct_budget: u32,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -492,8 +503,10 @@ impl LightRecordsPass {
             written: None,
             origin: None,
             write: false,
+            need_readback: false,
             met: buffer(device, "Lights a ray meets", 16, usage),
             hittable,
+            live_counts,
             readbacks: ReadbackPool::new("Lights a ray meets read-back"),
             pending: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
@@ -514,8 +527,9 @@ impl LightRecordsPass {
             return;
         }
         if let Ok(mapped) = buffer.slice(..).get_mapped_range() {
-            let count = bytemuck::pod_read_unaligned::<u32>(&mapped[..4]);
-            self.hittable.0.store(count, Ordering::Relaxed);
+            let words: [u32; 4] = bytemuck::pod_read_unaligned(&mapped[..16]);
+            self.hittable.0.store(words[0], Ordering::Relaxed);
+            self.live_counts.set(words[2], words[3]);
         }
         buffer.unmap();
         self.pending = None;
@@ -547,9 +561,13 @@ impl RenderPass for LightRecordsPass {
         self.origin = previous.origin;
         std::mem::swap(&mut self.met, &mut previous.met);
         self.pending = previous.pending.take();
+        self.need_readback = previous.need_readback;
         self.hittable
             .0
             .store(previous.hittable.count(), Ordering::Relaxed);
+        if let Some((local, directional)) = previous.live_counts.get() {
+            self.live_counts.set(local, directional);
+        }
         true
     }
 
@@ -590,6 +608,7 @@ impl RenderPass for LightRecordsPass {
         self.write = from.is_some() && (self.written != from || moved);
         if self.write {
             self.written = from;
+            self.need_readback = true;
             self.origin = Some(origin);
             let params = RecordsParams {
                 rows: self.rows,
@@ -617,57 +636,60 @@ impl RenderPass for LightRecordsPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.cache.end_frame();
-        if !self.write {
+        if !self.write && !(self.need_readback && self.pending.is_none()) {
             return Ok(());
         }
-        let Some(lights) = ctx
-            .scene_buffers
-            .get(BufferKey::of(LIGHT_LIST))
-            .map(|handle| handle.buffer.clone())
-        else {
-            return Ok(());
-        };
-        let group = self.cache.bind_group(
-            ctx.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("Light records"),
-                layout: &self.layout,
-                entries: &[
-                    entry(0, &self.params),
-                    entry(1, &lights),
-                    entry(2, &self.records),
-                    entry(3, &self.changes),
-                    entry(4, &self.met),
-                    entry(5, &self.infinite_candidates),
-                ],
-            },
-        );
         let mut cmds = ctx.graphics_cmds();
-        cmds.clear_buffer(&self.changes, 0, Some(u64::from(CHANGES_HEADER_WORDS) * 4));
-        cmds.clear_buffer(&self.met, 0, None);
-        {
-            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Light records"),
-                timestamp_writes: None,
-            });
-            pass.set_bind_group(0, Some(&group), &[]);
-            pass.set_pipeline(&self.pipeline);
-            pass.dispatch_workgroups(self.rows.div_ceil(64), 1, 1);
+        if self.write {
+            let Some(lights) = ctx
+                .scene_buffers
+                .get(BufferKey::of(LIGHT_LIST))
+                .map(|handle| handle.buffer.clone())
+            else {
+                return Ok(());
+            };
+            let group = self.cache.bind_group(
+                ctx.device,
+                &wgpu::BindGroupDescriptor {
+                    label: Some("Light records"),
+                    layout: &self.layout,
+                    entries: &[
+                        entry(0, &self.params),
+                        entry(1, &lights),
+                        entry(2, &self.records),
+                        entry(3, &self.changes),
+                        entry(4, &self.met),
+                        entry(5, &self.infinite_candidates),
+                    ],
+                },
+            );
+            cmds.clear_buffer(&self.changes, 0, Some(u64::from(CHANGES_HEADER_WORDS) * 4));
+            cmds.clear_buffer(&self.met, 0, None);
+            {
+                let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Light records"),
+                    timestamp_writes: None,
+                });
+                pass.set_bind_group(0, Some(&group), &[]);
+                pass.set_pipeline(&self.pipeline);
+                pass.dispatch_workgroups(self.rows.div_ceil(64), 1, 1);
+            }
+            {
+                let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Light records budget"),
+                    timestamp_writes: None,
+                });
+                pass.set_bind_group(0, Some(&group), &[]);
+                pass.set_pipeline(&self.budget_pipeline);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
         }
-        {
-            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Light records budget"),
-                timestamp_writes: None,
-            });
-            pass.set_bind_group(0, Some(&group), &[]);
-            pass.set_pipeline(&self.budget_pipeline);
-            pass.dispatch_workgroups(1, 1, 1);
-        }
-        // The count back without waiting (one read-back at a time: a later
-        // write's count is taken when the slot is free again).
-        if self.pending.is_none() {
+        // The count back without waiting; if a readback is already in flight,
+        // `need_readback` stays true so the latest counts are read once free.
+        if self.need_readback && self.pending.is_none() {
             let staging = self.readbacks.get(ctx.device, 16);
             cmds.copy_buffer_to_buffer(&self.met, 0, &staging, 0, 16);
+            self.need_readback = false;
             self.pending = Some((staging, false, Arc::new(AtomicBool::new(false))));
         }
         Ok(())

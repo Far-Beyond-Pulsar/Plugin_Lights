@@ -247,6 +247,7 @@ impl Run {
                     reuse,
                     // Reservoir-invariant tests expect one reservoir per pixel at `SIZE = 64`.
                     block: 1,
+                    infinite_block: 1,
                     ..Default::default()
                 },
             ),
@@ -519,16 +520,18 @@ fn a_light_switched_off_leaves_no_light() {
         .count();
     eprintln!("{dropped} of {kept} reservoirs read their light gone");
     assert_eq!(dropped, kept);
-    // After the history's length (the M cap, 8 frames), no light at all.
-    for _ in 0..8 {
+    // After the history's length (the M cap), no light at all (DirectPass may
+    // also go dormant and drop its signal buffers once live local lights reach 0).
+    for _ in 0..20 {
         run.frame();
     }
-    let [d0, _, s0, _] = run.signals().unwrap();
-    assert!(d0.chunks(4).all(|t| t[0] == 0.0), "diffuse light left");
-    assert!(
-        s0.chunks(4).all(|t| t[..3].iter().all(|v| *v == 0.0)),
-        "specular light left"
-    );
+    if let Some([d0, _, s0, _]) = run.signals() {
+        assert!(d0.chunks(4).all(|t| t[0] == 0.0), "diffuse light left");
+        assert!(
+            s0.chunks(4).all(|t| t[..3].iter().all(|v| *v == 0.0)),
+            "specular light left"
+        );
+    }
 }
 
 fn directional_sun(dir: Vec3, intensity: f32, angular_radius: f32) -> GpuLight {
@@ -999,11 +1002,12 @@ fn tile_presampling_matches_brute_force_across_opposing_normals_and_depth_discon
     }
     run.frame_with(&cam);
     run.frame_with(&cam);
-    let [d0, _, s0, _] = run.signals().unwrap();
-    assert!(d0.chunks(4).all(|t| t[0] == 0.0 && t[0].is_finite()));
-    assert!(s0
-        .chunks(4)
-        .all(|t| t[..3].iter().all(|v| *v == 0.0 && v.is_finite())));
+    if let Some([d0, _, s0, _]) = run.signals() {
+        assert!(d0.chunks(4).all(|t| t[0] == 0.0 && t[0].is_finite()));
+        assert!(s0
+            .chunks(4)
+            .all(|t| t[..3].iter().all(|v| *v == 0.0 && v.is_finite())));
+    }
 
     // 3. Re-enable all 9 lights and measure 256 independent tile-presampled frames.
     for (j, &e) in entities.iter().enumerate() {
@@ -1011,7 +1015,29 @@ fn tile_presampling_matches_brute_force_across_opposing_normals_and_depth_discon
             .world
             .insert(e, LightComponent::from(LightRow::from(lights_spec[j])));
     }
-    run.frame_with(&cam);
+    // Wait until async readback settles and DirectPass stays active with lit
+    // signals across 4 consecutive frames (guards against a stale zero readback
+    // from step 2 landing mid-loop).
+    let resume = Instant::now();
+    let mut steady = 0u32;
+    loop {
+        assert!(
+            resume.elapsed() < GUARD,
+            "direct pass never resumed after re-enabling lights"
+        );
+        run.frame_with(&cam);
+        if run
+            .signals()
+            .is_some_and(|s| s[0].chunks(4).any(|t| t[0] > 0.0))
+        {
+            steady += 1;
+            if steady >= 4 {
+                break;
+            }
+        } else {
+            steady = 0;
+        }
+    }
     let frames = PLAIN_FRAMES;
     let mut samples: Vec<Vec<[f64; 2]>> = Vec::with_capacity(frames);
     for _ in 0..frames {

@@ -125,6 +125,7 @@ pub struct DeferredLightPass {
     shadow_config_buf: wgpu::Buffer,
     contact_reach: f32,
     sun_traced: bool,
+    direct_resampled: bool,
     leaf_transmission_lobe: bool,
     bgl_0: wgpu::BindGroupLayout,
     fallback_shadow_caster_counts: wgpu::Buffer,
@@ -717,6 +718,7 @@ impl DeferredLightPass {
             ies_sampler,
             contact_reach: helio_light_api::ShadowSettings::default().contact_distance,
             sun_traced: false,
+            direct_resampled: false,
             leaf_transmission_lobe: helio_light_api::ShadowSettings::default()
                 .leaf_transmission_lobe,
             debug_mode: 0,
@@ -757,6 +759,13 @@ impl DeferredLightPass {
 
     pub fn set_sun_traced(&mut self, traced: bool) {
         self.sun_traced = traced;
+    }
+
+    /// Whether `DirectInfinite` + `DirectQuality::Resampled` owns the primary
+    /// view's direct lighting composite even when `DirectPass` is dormant on
+    /// scenes with zero local lights or emissives.
+    pub fn set_direct_resampled(&mut self, resampled: bool) {
+        self.direct_resampled = resampled;
     }
 
     pub fn set_contact_reach(&mut self, metres: f32) {
@@ -1130,10 +1139,11 @@ impl RenderPass for DeferredLightPass {
             .get(helio_core::ResourceKey::new(INDIRECT_SPECULAR_LAYERS[1]))
             .unwrap_or(&self.fallback_planar_view);
 
-        let use_composite = ctx
+        let has_direct_signals = ctx
             .registry
             .texture_view(helio_core::ResourceKey::new("direct_diffuse_denoised0"))
-            .is_some()
+            .is_some();
+        let use_composite = (has_direct_signals || self.direct_resampled)
             && ctx
                 .registry
                 .texture_view(helio_core::ResourceKey::new(DIRECTIONAL_VISIBILITY))

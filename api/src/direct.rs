@@ -21,6 +21,41 @@ impl DirectInfiniteActive {
     }
 }
 
+/// Non-blocking live light counts published by `LightRecordsPass` via
+/// `BuildEnv::shared` so `DirectPass` skips allocating and running on scenes
+/// with zero local lights (and all directional lights covered by
+/// `DirectInfinite`).
+///
+/// Packs `local` in the low 32 bits and `directional` in the high 32 bits;
+/// `u64::MAX` means no readback has completed yet.
+#[derive(Clone)]
+pub struct LiveLightCounts(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl Default for LiveLightCounts {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            u64::MAX,
+        )))
+    }
+}
+
+impl LiveLightCounts {
+    pub fn set(&self, local: u32, directional: u32) {
+        let packed = u64::from(local) | (u64::from(directional) << 32);
+        self.0.store(packed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> Option<(u32, u32)> {
+        let packed = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (packed != u64::MAX).then_some((packed as u32, (packed >> 32) as u32))
+    }
+
+    pub fn has_local_or_unbudgeted(&self, infinite_budget: u32) -> bool {
+        self.get()
+            .is_some_and(|(local, directional)| local > 0 || directional > infinite_budget)
+    }
+}
+
 /// How direct light is evaluated on the primary view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DirectQuality {
@@ -73,6 +108,9 @@ pub struct DirectSettings {
     /// Maximum infinite (directional) lights given dedicated visibility
     /// channels and skipped from ReSTIR candidate traversal (0 to 32).
     pub infinite_budget: u32,
+    /// Internal pixels one traced infinite-light visibility sample stands for
+    /// (1, 4 or 16).
+    pub infinite_block: u32,
 }
 
 impl Default for DirectSettings {
@@ -136,7 +174,7 @@ pub static DIRECT: Group = Group {
             "Reuse History",
             "Direct Light",
             (1, 64),
-            8,
+            20,
             "The most frames' worth of samples a pixel's reservoir keeps",
         ),
         pick(
@@ -159,6 +197,18 @@ pub static DIRECT: Group = Group {
             4,
             "Brightest directional lights given dedicated disc visibility channels instead of ReSTIR candidates",
         ),
+        pick(
+            "infinite_block",
+            "Infinite Traced Pixels",
+            "Direct Light",
+            &[
+                choice("1", "Every pixel"),
+                choice("4", "One in 2x2"),
+                choice("16", "One in 4x4"),
+            ],
+            "1",
+            "Internal pixels one traced directional-light visibility sample stands for",
+        ),
     ],
 };
 
@@ -176,6 +226,7 @@ impl DirectSettings {
             history: int("history").clamp(1, 64),
             block: settings.text("block").parse().unwrap_or(4),
             infinite_budget: int("infinite_budget").min(crate::MAX_DIRECTIONAL_LIGHTS as u32),
+            infinite_block: settings.text("infinite_block").parse().unwrap_or(1),
         }
     }
 }
@@ -238,6 +289,11 @@ impl DirectSettings {
             } else {
                 self.infinite_budget
             },
+            infinite_block: if has("infinite_block") {
+                picked.infinite_block
+            } else {
+                self.infinite_block
+            },
         }
     }
 }
@@ -262,8 +318,9 @@ mod tests {
                 defaults.history,
                 defaults.block,
                 defaults.infinite_budget,
+                defaults.infinite_block,
             ),
-            (8, 2, 8, 4, 4)
+            (8, 2, 20, 4, 4, 1)
         );
         for (key, values) in [
             ("candidates", ["4", "8", "16"]),

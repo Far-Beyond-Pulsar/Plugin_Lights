@@ -44,7 +44,7 @@ fn shadow_settings(env: &BuildEnv<'_>) -> ShadowSettings {
 ///
 /// On the ray tier with `DirectQuality::Resampled` and no capture/explicit
 /// demand, returns `false` so no shadow atlas VRAM or passes are scheduled.
-pub fn shadow_atlas_needed(env: &BuildEnv<'_>) -> bool {
+pub fn shadow_atlas_needed(env: &mut BuildEnv<'_>) -> bool {
     if !helio_feature_api::ray_queries_supported(env) {
         return true;
     }
@@ -67,7 +67,7 @@ pub fn shadow_atlas_needed(env: &BuildEnv<'_>) -> bool {
         return true;
     }
     if env
-        .setting::<ShadowAtlasDemand>()
+        .shared_existing::<ShadowAtlasDemand>()
         .is_some_and(|d| d.is_demanded())
     {
         return true;
@@ -126,11 +126,7 @@ impl Feature for ShadowViewsFeature {
                 "Passes: Scene Prep",
                 "Computes view-depth cascade splits and view-projection matrices of every shadow-casting light face.",
                 |build| {
-                    let demanded = build
-                        .env
-                        .shared_existing::<ShadowAtlasDemand>()
-                        .is_some_and(|d| d.is_demanded());
-                    if !demanded && !shadow_atlas_needed(build.env) {
+                    if !shadow_atlas_needed(build.env) {
                         return Ok(());
                     }
                     let device = build.env.device;

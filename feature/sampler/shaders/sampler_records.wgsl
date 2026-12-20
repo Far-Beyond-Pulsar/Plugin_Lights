@@ -40,7 +40,8 @@ struct InfiniteCandidate {
 @group(0) @binding(2) var<storage, read_write> records: array<LightRecord>;
 // How many changed, whether the set changed, then the changed rows.
 @group(0) @binding(3) var<storage, read_write> changes: array<atomic<u32>>;
-// `met[0]`: lights a ray can meet; `met[1]`: tracked infinite candidates.
+// `met[0]`: lights a ray can meet; `met[1]`: tracked infinite candidates;
+// `met[2]`: live local lights; `met[3]`: live directional lights.
 @group(0) @binding(4) var<storage, read_write> met: array<atomic<u32>, 4>;
 @group(0) @binding(5) var<storage, read_write> infinite_candidates: array<InfiniteCandidate>;
 // Declared for the shapes' snippet; this pass samples nothing.
@@ -110,6 +111,13 @@ fn light_records(@builtin(global_invocation_id) id: vec3<u32>) {
         held.hi += params.delta.xyz;
     }
     let is_inf = (light_record_flags(fresh.info) & LIGHT_RECORD_INFINITE) != 0u;
+    if fresh.power > 0.0 {
+        if is_inf {
+            atomicAdd(&met[3], 1u);
+        } else {
+            atomicAdd(&met[2], 1u);
+        }
+    }
     let was_budgeted = (light_record_flags(held.info) & LIGHT_RECORD_DIRECT_INFINITE) != 0u;
     let held_info = held.info & ~LIGHT_RECORD_DIRECT_INFINITE;
     records[row] = fresh;

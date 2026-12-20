@@ -1,5 +1,6 @@
 //!use helio_prelude
 //!use frame_hash
+//!use frame_sampling
 //!use frame_ray_stream
 //!use frame_light_samples
 //!use frame_light_evaluate
@@ -55,6 +56,8 @@ struct InfiniteSelection {
 @group(0) @binding(14) var<storage, read_write> inf_meta: array<vec4<f32>>;
 @group(0) @binding(15) var vis_signals: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(16) var vis_scales: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(17) var frame_sampling_scalar: texture_2d_array<u32>;
+@group(0) @binding(18) var frame_sampling_vec2: texture_2d_array<u32>;
 
 fn position_at(q: vec2<i32>) -> vec4<f32> {
     let depth = textureLoad(gbuf_depth, q, 0);
@@ -80,6 +83,35 @@ fn surface_at(q: vec2<i32>) -> SurfaceData {
         textureLoad(gbuf_sss, q, 0),
         textureLoad(gbuf_extra, q, 0),
     ));
+}
+
+// Reconstructs the geometric face normal from minimum-view-depth-gradient
+// finite differences so sun shadow rays offset strictly along the true
+// surface face rather than a tilted shading/normal-map normal.
+fn geometric_normal_at(p: vec2<i32>, center: vec3<f32>, shading: vec3<f32>) -> vec3<f32> {
+    let max_p = vec2<i32>(inf.size.xy) - vec2<i32>(1);
+    let eye_dist = max(length(center - inf.eye.xyz), 1e-3);
+    let fwd = inf.forward.xyz;
+    let pl = position_at(max(p - vec2<i32>(1, 0), vec2<i32>(0)));
+    let pr = position_at(min(p + vec2<i32>(1, 0), max_p));
+    let pd = position_at(max(p - vec2<i32>(0, 1), vec2<i32>(0)));
+    let pu = position_at(min(p + vec2<i32>(0, 1), max_p));
+    let dl = select(1e30, abs(dot(pl.xyz - center, fwd)), pl.w > 0.0);
+    let dr = select(1e30, abs(dot(pr.xyz - center, fwd)), pr.w > 0.0);
+    let dd = select(1e30, abs(dot(pd.xyz - center, fwd)), pd.w > 0.0);
+    let du = select(1e30, abs(dot(pu.xyz - center, fwd)), pu.w > 0.0);
+    if min(dl, dr) > 0.05 * eye_dist || min(dd, du) > 0.05 * eye_dist {
+        return shading;
+    }
+    let dx = select(center - pl.xyz, pr.xyz - center, dr < dl);
+    let dy = select(center - pd.xyz, pu.xyz - center, du < dd);
+    let g = cross(dy, dx);
+    let len2 = dot(g, g);
+    if len2 < 1e-12 {
+        return shading;
+    }
+    let n_geo = g * inverseSqrt(len2);
+    return select(-n_geo, n_geo, dot(n_geo, shading) >= 0.0);
 }
 
 fn no_ray() -> SceneRay {
@@ -186,7 +218,7 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let width = block_width(at.xyz);
     let seed = frame_hash((row ^ (inf.info.y * 0x27d4eb2fu)) + slot * 0x9e3779b9u);
-    let u = vec2<f32>(f32(seed & 0xffffu), f32(seed >> 16u)) / 65536.0;
+    let u = frame_sample2(vec2<u32>(p), inf.info.y, 100u + slot);
     var wi = toward;
     if lid != 0u {
         let q = light_query_point(at.xyz, width, n, two_sided, u, seed, inf.info.w);
@@ -201,8 +233,9 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
         inf_meta[row] = vec4<f32>(0.0, 1.0, 0.0, 1.0);
         return;
     }
+    let n_geo = geometric_normal_at(p, at.xyz, n);
     let off = scene_surface_offset(at.xyz, width);
-    let face = select(n, -n, dot(wi, n) < 0.0);
+    let face = select(n_geo, -n_geo, dot(wi, n_geo) < 0.0);
     let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_ALL), inf.info.w);
     inf_rays[row] = SceneRay(at.xyz + face * off, DIRECT_INF_FAR_REACH, wi, cone);
     inf_hits[row] = scene_occlusion_ask(lid, SCENE_ORIGIN_SURFACE);
@@ -231,6 +264,14 @@ fn direct_infinite_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let hit = inf_hits[row];
     let tr = select(vec3<f32>(0.0), scene_occlusion_through(hit), ray.t_max > 0.0);
     let vis = saturate(light_luminance(tr));
-    let dist = select(DENOISE_VISIBILITY_MISS, hit.t, hit.t > 0.0);
+    let dist = select(
+        select(
+            DENOISE_VISIBILITY_MISS,
+            DENOISE_VISIBILITY_FAR,
+            scene_occlusion_far_answered(hit) && vis < 1.0,
+        ),
+        hit.t,
+        hit.t > 0.0,
+    );
     textureStore(vis_signals, b, i32(slot), vec4<f32>(vis, 1.0, dist, 1.0));
 }
