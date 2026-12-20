@@ -2,91 +2,91 @@
 # tolerance = max(3 x noise, the value's resolution); noise = the largest
 # leave-one-out deviation over the bless runs; `report` values are this machine's only.
 case = "lights_many_50k"
-build = "Build: src-r4 d9251e49c +changes; plugins/vendor/meshes d4c1856; plugins/vendor/gi 861ac2b; plugins/vendor/lights ab845be; plugins/vendor/fog 5dc36b6 +changes; plugins/vendor/lights ab845be; plugins/vendor/voxel 3326027"
+build = "Build: shared-access 2dda0e588 +changes; plugins/vendor/lights 3537e69 +changes"
 runs = 3
 
 [[value]]
 name = "lit_pt.ratio"
 check = "near"
-reference = 0.5704691395718607
-noise = 0.00000019991918509543183
+reference = 0.9975161520458741
+noise = 0.00000000000000011102230246251565
 tolerance = 0.002
 runs = [
-    0.5704690062924039,
-    0.5704691600875462,
-    0.5704692523356322,
+    0.997516152045874,
+    0.997516152045874,
+    0.997516152045874,
 ]
 
 [[value]]
 name = "lit_pt.mre"
 check = "near"
-reference = 0.4642473684711872
-noise = 0.00000015671944825212947
+reference = 0.22707345597721237
+noise = 0.000000000000000027755575615628914
 tolerance = 0.002
 runs = [
-    0.46424747295081936,
-    0.46424733949208924,
-    0.46424729297065287,
+    0.22707345597721237,
+    0.22707345597721237,
+    0.22707345597721237,
 ]
 
 [[value]]
 name = "temporal.speckle_px"
 check = "near"
-reference = 1.1428571428571428
-noise = 0.0
+reference = 1.857142857142857
+noise = 0.0000000000000002220446049250313
 tolerance = 1.0
 runs = [
-    1.1428571428571428,
-    1.1428571428571428,
-    1.1428571428571428,
+    1.8571428571428572,
+    1.8571428571428572,
+    1.8571428571428572,
 ]
 
 [[value]]
 name = "temporal.temporal_sd"
 check = "report"
-reference = 0.001118863348960562
-noise = 0.000000012527807583418565
-tolerance = 0.0002797158372401405
+reference = 0.001383557581809656
+noise = 0.0000000000000000002168404344971009
+tolerance = 0.000345889395452414
 runs = [
-    0.0011188549970888397,
-    0.0011188669768351014,
-    0.0011188680729577447,
+    0.001383557581809656,
+    0.001383557581809656,
+    0.001383557581809656,
 ]
 
 [[value]]
 name = "temporal.temporal_sd_p99"
 check = "report"
-reference = 0.013718358241021633
+reference = 0.016917921602725983
 noise = 0.0
-tolerance = 0.0034295895602554083
+tolerance = 0.004229480400681496
 runs = [
-    0.013718358241021633,
-    0.013718358241021633,
-    0.013718358241021633,
+    0.016917921602725983,
+    0.016917921602725983,
+    0.016917921602725983,
 ]
 
 [[value]]
 name = "temporal.mean_dl"
 check = "report"
-reference = 0.0006111692147138556
-noise = 0.00000003197008095398839
-tolerance = 0.0001527923036784639
+reference = 0.0007552628222549544
+noise = 0.00000000000000000010842021724855044
+tolerance = 0.0001888157055637386
 runs = [
-    0.0006111479013265529,
-    0.0006111798109085931,
-    0.000611179931906421,
+    0.0007552628222549545,
+    0.0007552628222549545,
+    0.0007552628222549545,
 ]
 
 [[value]]
 name = "temporal.changing_share"
 check = "report"
-reference = 0.0036641107253086416
-noise = 0.00000028935185185201273
-tolerance = 0.0009160276813271604
+reference = 0.005149811921296296
+noise = 0.0000000000000000008673617379884035
+tolerance = 0.001287452980324074
 runs = [
-    0.0036639178240740738,
-    0.003664134837962963,
-    0.003664279513888889,
+    0.005149811921296296,
+    0.005149811921296296,
+    0.005149811921296296,
 ]
 
 [[value]]
@@ -104,71 +104,71 @@ runs = [
 [[value]]
 name = "gpu_graphics_ms"
 check = "report"
-reference = 23.707966666666664
-noise = 6.212600000000002
-tolerance = 18.637800000000006
+reference = 1.1506666666666667
+noise = 0.0374000000000001
+tolerance = 0.2876666666666667
 runs = [
-    27.8497,
-    22.0713,
-    21.2029,
+    1.1756,
+    1.1387,
+    1.1377,
 ]
 
 [[value]]
 name = "light_cull_ms"
 check = "report"
-reference = 0.0023666666666666667
-noise = 0.0010999999999999998
-tolerance = 0.0032999999999999995
+reference = 0.002
+noise = 0.0
+tolerance = 0.0005
 runs = [
     0.002,
     0.002,
-    0.0031,
+    0.002,
 ]
 
 [[value]]
 name = "deferred_light_ms"
 check = "report"
-reference = 0.171
-noise = 0.026100000000000012
-tolerance = 0.07830000000000004
+reference = 0.040266666666666666
+noise = 0.0011000000000000107
+tolerance = 0.010066666666666666
 runs = [
-    0.1884,
-    0.1628,
-    0.1618,
+    0.0399,
+    0.041,
+    0.0399,
 ]
 
 [[value]]
 name = "lit.mad"
 check = "below"
-reference = 0.00000029485312228206093
-noise = 0.0000004317803771730008
+reference = 0.0
+noise = 0.0
 tolerance = 0.000980392156862745
 runs = [
-    0.0000004317803771730008,
-    0.00000022201283874883945,
-    0.0000002307661509243425,
+    0.0,
+    0.0,
+    0.0,
 ]
 
 [[value]]
 name = "lit.lum_ratio"
 check = "near"
 reference = 1.0
-noise = 0.00000042448422299390387
+noise = 0.0
 tolerance = 0.002
 runs = [
-    0.999999575515777,
-    1.000000063950733,
-    1.0000003605664582,
+    1.0,
+    1.0,
+    1.0,
 ]
 
 [[value]]
 name = "lit.tile_max"
 check = "below"
-reference = 0.000006276379483299227
-noise = 0.000009414569528113741
+reference = 0.0
+noise = 0.0
 tolerance = 0.00392156862745098
 runs = [
-    0.000009414569528113741,
-    0.00000470728446089197,
-    0.00000470728446089197,
+    0.0,
+    0.0,
+    0.0,
 ]

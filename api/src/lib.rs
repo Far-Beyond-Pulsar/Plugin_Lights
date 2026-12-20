@@ -45,7 +45,12 @@ pub mod shadows;
 pub mod sun_occlusion;
 
 pub use binning::*;
-pub use direct::{DirectInfiniteActive, DirectQuality, DirectSettings, LiveLightCounts, DIRECT};
+pub use direct::{DirectInfiniteActive, DirectQuality, DirectSettings, DIRECT};
+
+/// One 16-byte row, derived with [`DIRECTIONAL_LIGHTS`]: non-zero while the
+/// light list holds what only sampled lighting can shade, a lit local light
+/// or a second directional light. The sampler's content reads it.
+pub const LIGHTS_TO_SAMPLE: &str = "lights_to_sample";
 pub use ies::{
     ies_sampler, ies_stand_in, parse_ies, IesParseError, IesProfileData, IesProfiles,
     DEFAULT_IES_TEXTURE_SIZE,

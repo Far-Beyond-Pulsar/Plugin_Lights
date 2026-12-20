@@ -45,7 +45,7 @@ before the frames timed)."""
 exe = "light_benchmark"
 package = "lights-examples"
 timeout_s = 900
-env = { HELIO_LIGHT_COUNT = "1000", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+env = { HELIO_DEBUG_MODE = "250", HELIO_LIGHT_COUNT = "1000", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
 
 [[case.metric]]
 type = "image"
@@ -114,7 +114,7 @@ before the frames timed)."""
 exe = "light_benchmark"
 package = "lights-examples"
 timeout_s = 900
-env = { HELIO_LIGHT_COUNT = "10000", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+env = { HELIO_DEBUG_MODE = "250", HELIO_LIGHT_COUNT = "10000", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
 
 [[case.metric]]
 type = "image"
@@ -183,7 +183,7 @@ before the frames timed)."""
 exe = "light_benchmark"
 package = "lights-examples"
 timeout_s = 900
-env = { HELIO_LIGHT_COUNT = "50000", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+env = { HELIO_DEBUG_MODE = "250", HELIO_LIGHT_COUNT = "50000", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
 
 [[case.metric]]
 type = "image"
@@ -247,7 +247,7 @@ elevated far blocker (`2 * d * tan(alpha)`), composited against
 exe = "sun_penumbra"
 package = "lights-examples"
 timeout_s = 300
-env = { HELIO_DIRECT_ENABLED = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8" }
+env = { HELIO_DEBUG_MODE = "250", HELIO_DIRECT_ENABLED = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8" }
 
 [[case.metric]]
 type = "image"
@@ -293,7 +293,7 @@ image and against `lights_many_sun_path_traced`."""
 exe = "light_benchmark"
 package = "lights-examples"
 timeout_s = 900
-env = { HELIO_LIGHT_COUNT = "10000", HELIO_SUN = "1", HELIO_DIRECT_ENABLED = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+env = { HELIO_DEBUG_MODE = "250", HELIO_LIGHT_COUNT = "10000", HELIO_SUN = "1", HELIO_DIRECT_ENABLED = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
 
 [[case.metric]]
 type = "image"
@@ -339,7 +339,7 @@ against `lights_many_path_traced_1k`."""
 exe = "light_benchmark"
 package = "lights-examples"
 timeout_s = 900
-env = { HELIO_LIGHT_COUNT = "1000", HELIO_DIRECT_QUALITY = "analytic", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
+env = { HELIO_DEBUG_MODE = "250", HELIO_LIGHT_COUNT = "1000", HELIO_DIRECT_QUALITY = "analytic", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "600", HELIO_CAPTURE_FRAMES = "16", HELIO_CAPTURE_TIMINGS = "1" }
 
 [[case.metric]]
 type = "image"

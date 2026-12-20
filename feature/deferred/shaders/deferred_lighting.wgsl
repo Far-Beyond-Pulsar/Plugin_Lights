@@ -73,7 +73,9 @@ struct Globals {
     // 1: a crown's light through its leaves is the broad lobe
     // (`SURFACE_FLAG_BROAD_TRANSMISSION`); 0: one leaf's cosine.
     leaf_transmission_lobe: u32,
-    _pad2: u32,
+    // 1 while `fs_infinite` draws the lights listed beside
+    // `directional_visibility`: `fs_main` leaves them out.
+    infinite_separate: u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -788,17 +790,9 @@ fn finish_deferred_lighting(
     }
 
     let ambient_final = hemi + through_ambient;
-    var sheen_keep = 1.0;
-    if g.has_sheen {
-        sheen_keep = 1.0 - max(g.sss_color.r, max(g.sss_color.g, g.sss_color.b)) * sheen_albedo(g.NdV, g.lit_surface.subsurface_radius);
-    }
-    if g.has_coat {
-        let fc = coat_fresnel(max(dot(g.coat_n, g.V), 0.0)) * g.sss_color.x;
-        sheen_keep = 1.0 - fc;
-    }
-
-    let lo_final = Lo * sheen_keep + Lo_sheen + Lo_coat;
-    let indirect = (ambient_final * g.ao_combined + g.far.returned * diffuse_ref * g.ao_returned) * sheen_keep;
+    let keep = sheen_keep_of(g);
+    let lo_final = Lo * keep + Lo_sheen + Lo_coat;
+    let indirect = (ambient_final * g.ao_combined + g.far.returned * diffuse_ref * g.ao_returned) * keep;
     var color = lo_final + indirect;
     if globals.debug_mode == 22u {
         return vec4<f32>(lo_final, 1.0);
@@ -822,6 +816,90 @@ struct DeferredDirectAccum {
     Lo:       vec3<f32>,
     Lo_sheen: vec3<f32>,
     Lo_coat:  vec3<f32>,
+}
+
+// The share of the base lobes a sheen or a clear coat leaves.
+fn sheen_keep_of(g: DeferredGeometry) -> f32 {
+    if g.has_coat {
+        return 1.0 - coat_fresnel(max(dot(g.coat_n, g.V), 0.0)) * g.sss_color.x;
+    }
+    if g.has_sheen {
+        return 1.0 - max(g.sss_color.r, max(g.sss_color.g, g.sss_color.b)) * sheen_albedo(g.NdV, g.lit_surface.subsurface_radius);
+    }
+    return 1.0;
+}
+
+// The light id of layer `layer` of `directional_visibility` (0: none).
+fn listed_light_id(layer: u32) -> u32 {
+    let v = directional_visibility_lights[1u + (layer >> 2u)];
+    let c = layer & 3u;
+    return select(
+        select(v.z, v.w, c == 3u),
+        select(v.x, v.y, c == 1u),
+        c < 2u,
+    );
+}
+
+// Whether light-list row `light_idx` is listed beside the visibility layers.
+fn is_listed_light(light_idx: u32) -> bool {
+    let count = min(directional_visibility_lights[0].x, 32u);
+    for (var layer = 0u; layer < count; layer++) {
+        let id = listed_light_id(layer);
+        if id != 0u && (id & 0x0fffffffu) == light_idx { return true; }
+    }
+    return false;
+}
+
+// The budgeted infinite lights' analytic terms, each times its traced
+// visibility (`sun_visibility` for the sky's sun, else its layer of
+// `directional_visibility`).
+fn listed_infinite_lights(
+    g: DeferredGeometry,
+    surface: SurfaceData,
+    pix: vec2<i32>,
+    sun_seen: vec4<f32>,
+) -> DeferredDirectAccum {
+    var acc = DeferredDirectAccum(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    let vis_count = min(
+        directional_visibility_lights[0].x,
+        min(textureNumLayers(directional_visibility), 32u),
+    );
+    if vis_count == 0u { return acc; }
+    let vis_size = vec2<i32>(textureDimensions(directional_visibility));
+    let vis_pix = min(pix, vis_size - 1);
+    let lit = bsdf_prepare(g.lit_surface, g.V);
+    for (var layer = 0u; layer < vis_count; layer++) {
+        let light_id = listed_light_id(layer);
+        if light_id == 0u { continue; }
+        let light_idx = light_id & 0x0fffffffu;
+        if light_idx >= globals.light_count { continue; }
+        let light = lights[light_idx];
+        if light.light_type != 0u || light.color_intensity.w <= 0.0 { continue; }
+        if select(!helio_camera_sees_space(cameras[0], light_space(light)),
+                  light_space(light) != g.content_space, g.remapped) { continue; }
+        let facing = dot(g.N, normalize(-light.direction_outer.xyz));
+        let back = facing < -1e-4 && g.two_sided;
+        if facing <= 0.0 && !back { continue; }
+        var sf = 1.0;
+        if !g.remapped {
+            let sun_hit = sun_visibility_at(pix, light_idx, sun_seen);
+            if sun_hit.x > 0.5 {
+                sf = sun_hit.y;
+            } else {
+                let dvis = textureLoad(directional_visibility, vis_pix, i32(layer), 0);
+                sf = clamp(dvis.x, 0.0, 1.0);
+            }
+        }
+        let incidence = light_directional_incidence(light, g.world_pos, g.eye);
+        acc.Lo += bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * sf;
+        if g.has_sheen {
+            acc.Lo_sheen += g.sss_color * sheen_lobe(g.N, g.V, incidence.L, surface.subsurface_radius) * incidence.radiance * sf;
+        }
+        if g.has_coat {
+            acc.Lo_coat += g.sss_color.x * coat_lobe(g.coat_n, g.V, incidence.L, surface.subsurface_radius) * incidence.radiance * sf;
+        }
+    }
+    return acc;
 }
 
 fn count_affecting_light(
@@ -912,8 +990,9 @@ fn shade_deferred_light(
     return out;
 }
 
-@fragment
-fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+// Every light's closed-form terms: the whole frame without the composite
+// (`fs_main`), and the remapped pixels over it (`fs_remapped`).
+fn shade_closed_form(in: VSOut) -> vec4<f32> {
     let pix = vec2<i32>(i32(in.clip_pos.x), i32(in.clip_pos.y));
 
     let depth = textureLoad(gbuf_depth, pix, 0);
@@ -1030,7 +1109,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let lit = bsdf_prepare(g.lit_surface, g.V);
     if ENABLE_LIGHTING {
         for (var i = 0u; i < h.dir_count; i++) {
-            acc = shade_deferred_light(light_zbin_dir_index(i), g, lit, pix, in.clip_pos.xy, sun_seen, acc);
+            let dir_idx = light_zbin_dir_index(i);
+            if globals.infinite_separate != 0u && !remapped && is_listed_light(dir_idx) { continue; }
+            acc = shade_deferred_light(dir_idx, g, lit, pix, in.clip_pos.xy, sun_seen, acc);
         }
         if remapped {
             for (var i = 0u; i < h.remapped_count; i++) {
@@ -1058,6 +1139,21 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 
     let diffuse_ref = bsdf_diffuse_reflectance(g.lit_surface, g.NdV);
     return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, acc.Lo, acc.Lo_sheen, acc.Lo_coat);
+}
+
+@fragment
+fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+    return shade_closed_form(in);
+}
+
+// Drawn over `fs_composite` while the frame has view remaps: the sampled
+// direct light's signals know no portal remap, so a remapped pixel is lit
+// from its own space's lights here.
+@fragment
+fn fs_remapped(in: VSOut) -> @location(0) vec4<f32> {
+    let tag = textureLoad(gbuf_surface, vec2<i32>(in.clip_pos.xy), 0).rg;
+    if gbuffer_remap_of(tag) < 0 { discard; }
+    return shade_closed_form(in);
 }
 
 // Piece 5 composite entry point: combines the denoised ReSTIR DI diffuse and
@@ -1125,54 +1221,43 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
             }
         }
 
-        let vis_count = min(
-            directional_visibility_lights[0].x,
-            min(textureNumLayers(directional_visibility), 32u),
-        );
-        if vis_count > 0u {
-            let vis_size = vec2<i32>(textureDimensions(directional_visibility));
-            let vis_pix = min(pix, vis_size - 1);
-            for (var layer = 0u; layer < vis_count; layer++) {
-                let v = directional_visibility_lights[1u + (layer >> 2u)];
-                let c = layer & 3u;
-                let light_id = select(
-                    select(v.z, v.w, c == 3u),
-                    select(v.x, v.y, c == 1u),
-                    c < 2u,
-                );
-                if light_id == 0u { continue; }
-                let light_idx = light_id & 0x0fffffffu;
-                if light_idx >= globals.light_count { continue; }
-                let light = lights[light_idx];
-                if light.light_type != 0u || light.color_intensity.w <= 0.0 { continue; }
-                if select(!helio_camera_sees_space(cameras[0], light_space(light)),
-                          light_space(light) != g.content_space, g.remapped) { continue; }
-                let facing = dot(g.N, normalize(-light.direction_outer.xyz));
-                let back = facing < -1e-4 && g.two_sided;
-                if facing <= 0.0 && !back { continue; }
-                var sf = 1.0;
-                if !g.remapped {
-                    let sun_hit = sun_visibility_at(pix, light_idx, sun_seen);
-                    if sun_hit.x > 0.5 {
-                        sf = sun_hit.y;
-                    } else {
-                        let dvis = textureLoad(directional_visibility, vis_pix, i32(layer), 0);
-                        sf = clamp(dvis.x, 0.0, 1.0);
-                    }
-                }
-                let incidence = light_directional_incidence(light, g.world_pos, g.eye);
-                Lo += bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * sf;
-                if g.has_sheen {
-                    Lo_sheen += g.sss_color * sheen_lobe(g.N, g.V, incidence.L, surface.subsurface_radius) * incidence.radiance * sf;
-                }
-                if g.has_coat {
-                    Lo_coat += g.sss_color.x * coat_lobe(g.coat_n, g.V, incidence.L, surface.subsurface_radius) * incidence.radiance * sf;
-                }
-            }
-        }
+        let infinite = listed_infinite_lights(g, surface, pix, sun_seen);
+        Lo += infinite.Lo;
+        Lo_sheen += infinite.Lo_sheen;
+        Lo_coat += infinite.Lo_coat;
     }
 
     return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, Lo, Lo_sheen, Lo_coat);
+}
+
+// Added over `fs_main` where the infinite lights' shadows are traced and it
+// has no slot left for their visibility array (the closed-form setting, and
+// traced sun rays): their terms times their visibility, with the composite's
+// bindings.
+@fragment
+fn fs_infinite(in: VSOut) -> @location(0) vec4<f32> {
+    let pix = vec2<i32>(i32(in.clip_pos.x), i32(in.clip_pos.y));
+
+    let depth = textureLoad(gbuf_depth, pix, 0);
+    if helio_is_sky(depth) { discard; }
+
+    let surface = load_deferred_surface(pix);
+    let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
+
+    let far = indirect_occlusion_far_load(indirect_occlusion_far, pix);
+    let ao_returned = surface.ao * indirect_occlusion_diffuse(
+        indirect_occlusion_load(indirect_occlusion, pix, surface.normal),
+        surface.albedo.rgb,
+    );
+    let ao_combined = ao_returned * far.visibility;
+
+    if try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined).hit { discard; }
+    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined);
+    // `fs_main` keeps the remapped surfaces' lights.
+    if try_surface_debug(g).hit || g.remapped || !ENABLE_LIGHTING { discard; }
+
+    let acc = listed_infinite_lights(g, surface, pix, textureLoad(sun_visibility, pix, 0));
+    return vec4<f32>(acc.Lo * sheen_keep_of(g) + acc.Lo_sheen + acc.Lo_coat, 0.0);
 }
 
 // Reflection composition (and the added transmission) is deliberately

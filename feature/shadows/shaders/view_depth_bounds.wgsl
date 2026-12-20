@@ -16,6 +16,16 @@
 @group(0) @binding(2) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(3) var<storage, read_write> depth_bounds: array<vec4<f32>>;
 
+/// The shadow matrices' params; `split_hold` is
+/// `ShadowBudget::cascade_split_hold`.
+struct BoundsParams {
+    light_count: u32,
+    shadow_atlas_size: u32,
+    split_hold: u32,
+    _pad: u32,
+}
+@group(0) @binding(4) var<uniform> bounds_params: BoundsParams;
+
 const PSSM_LAMBDA: f32 = 0.92;
 const FALLBACK_NEAR: f32 = 0.5;
 const FALLBACK_FAR: f32 = 1400.0;
@@ -112,6 +122,20 @@ fn reduce_view_depth(@builtin(local_invocation_id) lid: vec3<u32>) {
             let measured_far = linear_dist_from_ndc(min_z);
             d_near = clamp(stable_floor(measured_near), cam_near, MAX_NEAR);
             d_far = clamp(stable_ceil(measured_far * 1.1), d_near + MIN_SPAN, MAX_FAR);
+        }
+        // `depth_bounds[1]` holds the range in use: near stays within the
+        // band either way, far only shrinks past it (it covers the view).
+        if bounds_params.split_hold > 0u {
+            let band = 1.0 + 0.125 * f32(bounds_params.split_hold);
+            let held = depth_bounds[1].xy;
+            if held.x > 0.0 && d_near * band >= held.x && d_near <= held.x * band {
+                d_near = held.x;
+            }
+            if held.y >= d_far && d_far * band >= held.y {
+                d_far = held.y;
+            }
+            d_far = max(d_far, d_near + MIN_SPAN);
+            depth_bounds[1] = vec4<f32>(d_near, d_far, 0.0, 0.0);
         }
         depth_bounds[0] = pssm_splits(d_near, d_far);
     }

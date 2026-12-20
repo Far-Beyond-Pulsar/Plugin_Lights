@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use engine_backend::subsystems::render::helio_renderer::{pipelines, render_features};
 use helio::{DebugDrawState, PassBuildContext, RendererConfig};
 use helio_graph_asset::{NodeInstance, NodeRegistry, PinKind, validate};
+use helio_light_api::{ShadowSettings, SunMode};
 use helio_presets::Preset;
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
 
@@ -129,8 +130,25 @@ fn instances_mut(
         .chain(asset.sections.iter_mut().flat_map(|s| s.nodes.iter_mut()))
 }
 
-/// Compiles `asset` and lists the plugin's passes in order (`None`: no GPU).
-fn plugin_passes(asset: &helio_graph_asset::GraphAsset) -> Option<Vec<&'static str>> {
+/// [`configured`] with the sun in shadow maps, so the shadow views build on
+/// every adapter (with ray queries they are otherwise left out).
+fn with_shadow_maps() -> RendererConfig {
+    let config = configured();
+    let mut shadows = config
+        .features
+        .get::<ShadowSettings>()
+        .copied()
+        .unwrap_or_default();
+    shadows.sun_mode = SunMode::Maps;
+    config.with_feature(shadows)
+}
+
+/// Compiles `asset` under `config` and lists the plugin's passes in order
+/// (`None`: no GPU).
+fn plugin_passes(
+    asset: &helio_graph_asset::GraphAsset,
+    config: RendererConfig,
+) -> Option<Vec<&'static str>> {
     let (device, queue) = device()?;
     let gpu = EngineGpuContext::new(Arc::clone(&device), Arc::clone(&queue));
     let store = SceneGpuStore::new(
@@ -147,7 +165,7 @@ fn plugin_passes(asset: &helio_graph_asset::GraphAsset) -> Option<Vec<&'static s
     let mut env = helio_graph_asset::build_env(&PassBuildContext {
         device: &device,
         queue: &queue,
-        config: configured(),
+        config,
         debug_state: Arc::new(Mutex::new(DebugDrawState::default())),
         camera_buffer: &camera,
         debug_camera_buffer: &debug_camera,
@@ -210,7 +228,7 @@ fn the_graph_builds_the_passes_and_enabled_bypasses_them() {
     let registry = registry();
     for case in CASES {
         let mut asset = asset_of(case, &registry);
-        let Some(passes) = plugin_passes(&asset) else {
+        let Some(passes) = plugin_passes(&asset, with_shadow_maps()) else {
             eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: {PLUGIN} graph nodes");
             return;
         };
@@ -220,12 +238,29 @@ fn the_graph_builds_the_passes_and_enabled_bypasses_them() {
             case.name
         );
 
+        // By default the shadow views are built only where the sun has no
+        // ray queries to be traced with.
+        let (device, _) = device().expect("the same adapter");
+        let traced = SunMode::Rays.traces(&device);
+        let by_default: Vec<_> = case
+            .passes
+            .iter()
+            .copied()
+            .filter(|pass| !(traced && *pass == "ShadowMatrixPass"))
+            .collect();
+        assert_eq!(
+            plugin_passes(&asset, configured()),
+            Some(by_default),
+            "{}: the default configuration",
+            case.name
+        );
+
         // The Enabled parameter bypasses the node: no pass.
         for node in instances_mut(&mut asset).filter(|n| is_ours(&n.kind)) {
             node.params.insert("enabled".into(), false.into());
         }
         assert_eq!(
-            plugin_passes(&asset),
+            plugin_passes(&asset, with_shadow_maps()),
             Some(Vec::new()),
             "{}: every node bypassed",
             case.name

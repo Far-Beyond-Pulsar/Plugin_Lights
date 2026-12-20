@@ -113,12 +113,18 @@ struct DeferredGlobals {
     /// 1: a crown's light through its leaves is the broad lobe
     /// (`ShadowSettings::leaf_transmission_lobe`).
     leaf_transmission_lobe: u32,
-    _pad: u32,
+    /// 1 while `fs_infinite` draws the infinite lights listed beside
+    /// `directional_visibility` (set by `execute`, which knows).
+    infinite_separate: u32,
 }
 
 pub struct DeferredLightPass {
     pipeline: helio_core::shader::DeferredRender,
     composite_pipeline: helio_core::shader::DeferredRender,
+    /// `fs_remapped`, drawn over the composite while the frame has view remaps.
+    remapped_pipeline: helio_core::shader::DeferredRender,
+    /// `fs_infinite`, added over `fs_main` with the composite's layouts.
+    infinite_pipeline: helio_core::shader::DeferredRender,
     reflection_pipeline: helio_core::shader::DeferredRender,
     reflection_debug_pipeline: helio_core::shader::DeferredRender,
     globals_buf: wgpu::Buffer,
@@ -442,6 +448,38 @@ impl DeferredLightPass {
                 ],
                 immediate_size: 0,
             });
+        // `fs_main`'s bindings, over the composite: only remapped pixels.
+        let remapped_pipeline = helio_core::shader::create_render_pipeline_deferred(
+            device,
+            wgpu::RenderPipelineDescriptor {
+                label: Some("DeferredRemapped Pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_remapped"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: pre_aa_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            },
+        );
         let composite_pipeline = helio_core::shader::create_render_pipeline_deferred(
             device,
             wgpu::RenderPipelineDescriptor {
@@ -460,6 +498,49 @@ impl DeferredLightPass {
                     targets: &[Some(wgpu::ColorTargetState {
                         format: pre_aa_format,
                         blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            },
+        );
+        let additive = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let infinite_pipeline = helio_core::shader::create_render_pipeline_deferred(
+            device,
+            wgpu::RenderPipelineDescriptor {
+                label: Some("DeferredInfinite Additive Pipeline"),
+                layout: Some(&composite_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_infinite"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: pre_aa_format,
+                        blend: Some(additive),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -501,18 +582,7 @@ impl DeferredLightPass {
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: pre_aa_format,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::Zero,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
+                        blend: Some(additive),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -662,6 +732,8 @@ impl DeferredLightPass {
         Self {
             pipeline,
             composite_pipeline,
+            remapped_pipeline,
+            infinite_pipeline,
             reflection_pipeline,
             reflection_debug_pipeline,
             globals_buf,
@@ -900,7 +972,7 @@ impl RenderPass for DeferredLightPass {
             unlit_albedo: u32::from(self.unlit_debug_view),
             sun_traced: u32::from(self.sun_traced),
             leaf_transmission_lobe: u32::from(self.leaf_transmission_lobe),
-            _pad: 0,
+            infinite_separate: 0,
         };
         ctx.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         Ok(())
@@ -1139,23 +1211,49 @@ impl RenderPass for DeferredLightPass {
             .get(helio_core::ResourceKey::new(INDIRECT_SPECULAR_LAYERS[1]))
             .unwrap_or(&self.fallback_planar_view);
 
+        // A view graph inherits its requester's resources, and the direct
+        // signals are the requester's screen: only a view whose own graph
+        // traces its lights (`sun_traced`) composites them, so a capture
+        // shades every light itself.
         let has_direct_signals = ctx
             .registry
             .texture_view(helio_core::ResourceKey::new("direct_diffuse_denoised0"))
             .is_some();
-        let use_composite = (has_direct_signals || self.direct_resampled)
+        let use_composite = self.sun_traced
+            && (has_direct_signals || self.direct_resampled)
             && ctx
                 .registry
                 .texture_view(helio_core::ResourceKey::new(DIRECTIONAL_VISIBILITY))
                 .is_some()
             && !matches!(self.debug_mode, 10 | 11 | 38 | 50 | 51 | 52);
+        // Traced infinite lights without the composite (the closed-form
+        // setting, traced sun rays): `fs_main` has no slot for their array,
+        // so they are added by a second draw in the lit views.
+        let draw_infinite = !use_composite
+            && self.sun_traced
+            && !self.unlit_debug_view
+            && matches!(self.debug_mode, 0 | 22 | 24)
+            && ctx
+                .registry
+                .texture_view(helio_core::ResourceKey::new(DIRECTIONAL_VISIBILITY))
+                .is_some()
+            && ctx
+                .registry
+                .buffer_binding(DIRECTIONAL_VISIBILITY_LIGHTS)
+                .is_some();
+        helio_core::upload::write_buffer(
+            ctx.queue,
+            &self.globals_buf,
+            std::mem::offset_of!(DeferredGlobals, infinite_separate) as u64,
+            bytemuck::bytes_of(&u32::from(draw_infinite)),
+        );
 
         let lights_handle = ctx.scene_buffers.get(BufferKey::of(LIGHT_LIST));
         let lights_epoch = lights_handle.map_or(usize::MAX, |handle| handle.epoch as usize);
         let lights_buf = lights_handle
             .map(|handle| &handle.buffer)
             .unwrap_or(ctx.camera);
-        if use_composite {
+        if use_composite || draw_infinite {
             let dd0_view = ctx
                 .registry
                 .texture_view(helio_core::ResourceKey::new("direct_diffuse_denoised0"))
@@ -1195,7 +1293,15 @@ impl RenderPass for DeferredLightPass {
                     }));
                 self.composite_bind_group_2_key = Some(composite_key);
             }
-        } else {
+        }
+        // The sampled direct light knows no portal remap: remapped pixels are
+        // lit again in closed form over the composite.
+        let draw_remapped = use_composite
+            && ctx
+                .registry
+                .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(VIEW_REMAPS))
+                .is_some();
+        if !use_composite || draw_remapped {
             let shadow_matrices_buf = ctx
                 .registry
                 .get::<helio_light_api::ShadowMatricesFrameData<'_>>(
@@ -1459,6 +1565,16 @@ impl RenderPass for DeferredLightPass {
             rp.set_bind_group(3, self.bind_group_3.as_ref().unwrap(), &[]);
         }
         rp.draw(0..3, 0..1);
+        if draw_remapped {
+            rp.set_pipeline(&self.remapped_pipeline);
+            rp.set_bind_group(2, self.bind_group_2.as_ref().unwrap(), &[]);
+            rp.draw(0..3, 0..1);
+        }
+        if draw_infinite {
+            rp.set_pipeline(&self.infinite_pipeline);
+            rp.set_bind_group(2, self.composite_bind_group_2.as_ref().unwrap(), &[]);
+            rp.draw(0..3, 0..1);
+        }
 
         let reflection_pipeline = if matches!(self.debug_mode, 30 | 31) {
             &self.reflection_debug_pipeline
@@ -2226,7 +2342,19 @@ mod layout_tests {
         .unwrap_or_else(|e| panic!("{e}"));
         helio_core::shader::reflection::verify_entry_layout(
             &source,
+            "fs_remapped",
+            &[(0, &g0), (1, &g1), (2, &g2), (3, &g3)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
             "fs_composite",
+            &[(0, &g0), (1, &g1), (2, &g2_comp), (3, &g3)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "fs_infinite",
             &[(0, &g0), (1, &g1), (2, &g2_comp), (3, &g3)],
         )
         .unwrap_or_else(|e| panic!("{e}"));

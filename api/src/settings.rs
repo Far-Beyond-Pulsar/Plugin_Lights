@@ -15,7 +15,7 @@ const QUALITY_TIERS: &[Choice] = &[
 
 /// The shadows' host settings: a host lists it with its other settings
 /// groups.
-pub static SHADOWS: Group = Group {
+pub const SHADOWS: Group = Group {
     key: "shadows",
     title: "Shadows",
     description: "The lights' shadow maps: their filtering and their atlas budget",
@@ -157,6 +157,22 @@ pub static SHADOWS: Group = Group {
             true,
             "Light through a crown of leaves (an impostor texel) is a broad lobe of the sun's angle to the crown's normal, as a crown of leaves facing every way returns it, instead of one leaf's cosine, which lit a crown's far side in hot patches and left its near side without back-light. A few more shader instructions on impostor pixels, no memory",
         ),
+        integer(
+            "cascade_split_hold",
+            "Sun Cascade Split Hold",
+            "Shadows",
+            (0, 8),
+            0,
+            "Steps of about an eighth the sun cascades' distances hold before they follow the view's depth: 0 follows it every frame (a leaf swaying by the camera can redraw cached cascades); higher redraws less and lets cascade detail sit up to that much off",
+        ),
+        number(
+            "min_caster_texels",
+            "Smallest Sun Caster (texels)",
+            "Shadows",
+            (0.0, 8.0, 0.25),
+            0.0,
+            "Casters narrower than this many texels of a sun cascade cast no cached shadow in it: fewer draws in far cascades, and their specks of shadow are lost (0: every caster casts)",
+        ),
         toggle(
             "page_invalidation",
             "Shadow Page Invalidation",
@@ -170,7 +186,7 @@ pub static SHADOWS: Group = Group {
 impl ShadowSettings {
     /// The settings `settings` (of [`SHADOWS`]) hold.
     pub fn from_settings(settings: &Resolved) -> Self {
-        debug_assert!(std::ptr::eq(settings.group(), &SHADOWS));
+        debug_assert_eq!(settings.group().key, SHADOWS.key);
         let mut shadows = Self {
             quality: match settings.text("quality") {
                 "low" => ShadowQuality::Low,
@@ -196,6 +212,8 @@ impl ShadowSettings {
         budget.fade_frames = settings.number("fade_frames") as u32;
         budget.hysteresis = f("hysteresis");
         budget.page_invalidation = settings.bool("page_invalidation");
+        budget.cascade_split_hold = settings.number("cascade_split_hold") as u32;
+        budget.min_caster_texels = f("min_caster_texels");
         shadows.sun_mode = match settings.text("sun_mode") {
             "rays" => SunMode::Rays,
             _ => SunMode::Maps,

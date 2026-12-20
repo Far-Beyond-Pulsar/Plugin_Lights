@@ -247,7 +247,8 @@ impl Run {
                     reuse,
                     // Reservoir-invariant tests expect one reservoir per pixel at `SIZE = 64`.
                     block: 1,
-                    infinite_block: 1,
+                    // These read the signals of rooms whose lights go out.
+                    skip_without_local_lights: false,
                     ..Default::default()
                 },
             ),
@@ -783,6 +784,59 @@ fn deferred_composite_combines_direct_and_respects_view_gating() {
     capture.frame();
 }
 
+/// The closed-form setting reads the sun rays it traces: a sun with no shadow
+/// map is shadowed by a slab over the room (out of the camera's sight).
+#[test]
+fn the_closed_form_setting_shadows_a_sun_without_a_shadow_map() {
+    let sun_dir = Vec3::new(-0.35, -1.0, 0.15).normalize();
+    let luma = |covered: bool| -> Option<f64> {
+        let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
+            DirectSettings {
+                enabled: true,
+                quality: helio_light_api::DirectQuality::Analytic,
+                ..Default::default()
+            },
+        );
+        let mut run = Run::with_config(config, |world| {
+            room(world);
+            if covered {
+                spawn_box(
+                    world,
+                    Vec3::new(0.0, 8.0, 0.0),
+                    Vec3::new(12.0, 0.1, 12.0),
+                    0.7,
+                    0.4,
+                    0.0,
+                );
+            }
+            light(world, directional_sun(sun_dir, 6.0, 0.01));
+        })?;
+        let start = Instant::now();
+        while run.directional_visibility().is_none() {
+            assert!(start.elapsed() < GUARD, "no sun rays were traced");
+            run.frame();
+        }
+        for _ in 0..32 {
+            run.frame();
+        }
+        let pixels = read_rgba8(&run.device, &run.queue, &run.target_tex);
+        Some(
+            pixels
+                .iter()
+                .map(|p| (f64::from(p[0]) + 2.0 * f64::from(p[1]) + f64::from(p[2])) / 4.0)
+                .sum::<f64>()
+                / pixels.len() as f64,
+        )
+    };
+    let (Some(open), Some(covered)) = (luma(false), luma(true)) else {
+        return;
+    };
+    assert!(
+        covered < 0.85 * open,
+        "the slab casts no shadow: covered={covered:.1} open={open:.1}"
+    );
+}
+
 /// Unbiasedness of screen-tile presampling against exact brute-force summation
 /// over every light, on a scene where a single 16x16 tile contains strictly
 /// opposing normals (`+X` and `-X` faces lit by mutually-backfacing lights)
@@ -880,6 +934,8 @@ fn tile_presampling_matches_brute_force_across_opposing_normals_and_depth_discon
             candidates: 2,
             reuse: false,
             block: 1,
+            // The zero-light step reads the signals.
+            skip_without_local_lights: false,
             ..Default::default()
         },
     );

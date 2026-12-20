@@ -2,6 +2,6 @@
 # tolerance = max(3 x noise, the value's resolution); noise = the largest
 # leave-one-out deviation over the bless runs; `report` values are this machine's only.
 case = "lights_many_sun_path_traced"
-build = "Build: w1 e599c6d03 +changes; plugins/vendor/lights 65f562b +changes"
+build = "Build: shared-access 2dda0e588 +changes; plugins/vendor/lights 3537e69 +changes"
 runs = 1
 value = []

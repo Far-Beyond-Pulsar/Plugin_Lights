@@ -1119,3 +1119,70 @@ fn query_no_direct_infinite_skips_budgeted_infinite_lights_only() {
     assert!(seen_unfiltered[0] > 0);
     assert!(seen_unfiltered[2] > 0);
 }
+
+/// Empty light rows (zeroed, which reads as a directional light of no
+/// power) are no infinite records: with more of them than the budget's
+/// candidate list holds, the sun is still flagged, so queries that leave the
+/// budgeted lights out never sample it (it was lit twice).
+#[test]
+fn empty_rows_do_not_crowd_the_sun_out_of_the_infinite_budget() {
+    let Some(gpu) = gpu() else { return };
+    let empty: GpuLight = bytemuck::Zeroable::zeroed();
+    let mut lights = vec![empty; 6000];
+    lights.push(sun(Vec3::new(0.2, -1.0, 0.0).normalize(), 4.0));
+    let sun_row = lights.len() - 1;
+    lights.push(point_light(Vec3::new(0.0, 2.0, 0.0), Vec3::ONE, 20.0, 10.0));
+    let direct = DirectSettings {
+        enabled: true,
+        infinite_budget: 4,
+        ..Default::default()
+    };
+    let queries: Vec<LightQuery> = (0..512u32)
+        .map(|i| LightQuery {
+            position: [0.0, 0.0, 0.0],
+            width: 0.0,
+            normal: pack_unit([0.0, 1.0, 0.0]),
+            random: hash(i ^ 0x1357_2468),
+            pick: hash(i ^ 0x2468_1357),
+            space: QUERY_NO_DIRECT_INFINITE,
+        })
+        .collect();
+    let (rows, _) = answer_with_direct(gpu, &lights, &queries, Vec3::ZERO, Some(direct));
+    for s in &rows {
+        assert!(s.found());
+        assert_ne!(
+            (s.light & 0x0fff_ffff) as usize,
+            sun_row,
+            "the budgeted sun was sampled"
+        );
+    }
+}
+
+/// A query's width (the footprint of the ray that found the point) never
+/// dims a light: averaging its inverse square over that disk took 30% of the
+/// cathedral's indirect light and biased the path tracer past a bounce.
+#[test]
+fn a_wide_query_reads_a_near_light_as_a_point_does() {
+    let Some(gpu) = gpu() else { return };
+    let lights = vec![point_light(
+        Vec3::new(0.0, 0.45, 0.0),
+        Vec3::ONE,
+        20.0,
+        10.0,
+    )];
+    let queries: Vec<LightQuery> = [0.0f32, 4.0]
+        .iter()
+        .map(|&width| LightQuery {
+            position: [0.0, 0.0, 0.0],
+            width,
+            normal: pack_unit([0.0, 1.0, 0.0]),
+            random: hash(7),
+            pick: hash(11),
+            space: 0,
+        })
+        .collect();
+    let (rows, _) = answer(gpu, &lights, &queries, Vec3::ZERO);
+    assert!(rows[0].found() && rows[1].found());
+    assert!(rows[0].radiance[0] > 0.0);
+    assert_eq!(rows[0].radiance, rows[1].radiance);
+}

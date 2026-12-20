@@ -350,7 +350,8 @@ fn commit_lights(@builtin(global_invocation_id) gid:vec3u) {
     let i=gid.x;if i>=min(params.rows,arrayLength(&lights)){return;}
     let l=lights[i];if !(l.color_intensity.w>0.0){return;}
     let wants=light_shadow_requested(l);var flags=(l._pad&~4u)|8u|select(0u,4u,wants);
-    if (flags&1u)==0u {flags|=1u|select(0u,2u,wants);}
+    // No authored intent: rays are traced, map or not (`GpuLight::ray_traced_shadows`).
+    if (flags&1u)==0u {flags|=3u;}
     lights[i]._pad=flags;
     var index=NONE;
     if wants {for(var s=0u;s<params.capacity;s++){if committed.slots[s].owner==i+1u {index=s*6u;break;}}}

@@ -54,7 +54,7 @@ use helio_frame_api::rays::light_samples::{
     SamplerBinding, SamplerEvaluation, SamplerId, CHANGES_HEADER_WORDS,
 };
 use helio_frame_api::rays::stream::{self, RegisterRayTracer};
-use helio_light_api::{DirectSettings, IesProfiles, LIGHT_LIST, SCENE_LIGHTS};
+use helio_light_api::{DirectSettings, IesProfiles, LIGHTS_TO_SAMPLE, LIGHT_LIST, SCENE_LIGHTS};
 use pulsar_scenedb::gpu::BufferKey;
 
 /// The snippets the sampler's shaders are built with.
@@ -239,11 +239,15 @@ impl Feature for LightSamplerFeature {
 /// test or a host without features offers it with
 /// [`light_samples::offer`]).
 pub fn sampler() -> LightSampler {
+    // Whether the content may be narrowed to what only sampling can shade
+    // (`direct.skip_without_local_lights`), as the last graph build said.
+    let narrow = Arc::new(AtomicBool::new(false));
+    let narrowed = narrow.clone();
     LightSampler {
         name: SAMPLER,
         supported: Arc::new(|_| true),
         records: Arc::new(
-            |build: &mut NodeBuild<'_, '_>, records: &LightRecords, id: SamplerId| {
+            move |build: &mut NodeBuild<'_, '_>, records: &LightRecords, id: SamplerId| {
                 let met = tracer::hittable(build.env);
                 let direct = build
                     .env
@@ -255,16 +259,18 @@ pub fn sampler() -> LightSampler {
                 } else {
                     0
                 };
-                let live_counts = build
-                    .env
-                    .shared(helio_light_api::LiveLightCounts::default)
-                    .clone();
+                // With no budget the sun itself is a sampled candidate.
+                narrowed.store(
+                    direct.enabled
+                        && direct.skip_without_local_lights
+                        && direct.infinite_budget > 0,
+                    Ordering::Relaxed,
+                );
                 let pass = LightRecordsPass::new(
                     build.env.device,
                     records.clone(),
                     id,
                     met,
-                    live_counts,
                     direct_budget,
                 );
                 build.graph.add_pass(Box::new(pass));
@@ -310,7 +316,18 @@ pub fn sampler() -> LightSampler {
         resolve: None,
         pdf: Some(Arc::new(tracer::build_pdf)),
         met_by_surface_rays: false,
-        content: Arc::new(|scene| scene.holds_rows(LIGHT_LIST)),
+        content: Arc::new(move |scene| {
+            // A host that writes its own directional row derives no
+            // `LIGHTS_TO_SAMPLE`: any light then counts.
+            let derived = scene
+                .scene_buffers()
+                .is_some_and(|b| b.get(BufferKey::of(LIGHTS_TO_SAMPLE)).is_some());
+            if narrow.load(Ordering::Relaxed) && derived {
+                scene.holds_rows(LIGHTS_TO_SAMPLE)
+            } else {
+                scene.holds_rows(LIGHT_LIST)
+            }
+        }),
     }
 }
 
@@ -422,10 +439,8 @@ pub struct LightRecordsPass {
     need_readback: bool,
     /// The lights a ray can meet, counted on every write (word 0) and read
     /// back without waiting into `hittable` (the tracer's membership).
-    /// Words 2 and 3 carry live local and directional counts into `live_counts`.
     met: wgpu::Buffer,
     hittable: tracer::Hittable,
-    live_counts: helio_light_api::LiveLightCounts,
     readbacks: ReadbackPool,
     pending: Option<(PooledBuffer, bool, Arc<AtomicBool>)>,
     cache: helio_core::gpu_cache::GpuCache,
@@ -439,7 +454,6 @@ impl LightRecordsPass {
         published: LightRecords,
         sampler: SamplerId,
         hittable: tracer::Hittable,
-        live_counts: helio_light_api::LiveLightCounts,
         direct_budget: u32,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -506,7 +520,6 @@ impl LightRecordsPass {
             need_readback: false,
             met: buffer(device, "Lights a ray meets", 16, usage),
             hittable,
-            live_counts,
             readbacks: ReadbackPool::new("Lights a ray meets read-back"),
             pending: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
@@ -527,9 +540,8 @@ impl LightRecordsPass {
             return;
         }
         if let Ok(mapped) = buffer.slice(..).get_mapped_range() {
-            let words: [u32; 4] = bytemuck::pod_read_unaligned(&mapped[..16]);
-            self.hittable.0.store(words[0], Ordering::Relaxed);
-            self.live_counts.set(words[2], words[3]);
+            let count = bytemuck::pod_read_unaligned::<u32>(&mapped[..4]);
+            self.hittable.0.store(count, Ordering::Relaxed);
         }
         buffer.unmap();
         self.pending = None;
@@ -565,9 +577,6 @@ impl RenderPass for LightRecordsPass {
         self.hittable
             .0
             .store(previous.hittable.count(), Ordering::Relaxed);
-        if let Some((local, directional)) = previous.live_counts.get() {
-            self.live_counts.set(local, directional);
-        }
         true
     }
 

@@ -170,7 +170,7 @@ fn cs_sun_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
         penumbra = -1.0;
     } else if row_id > 0u && row_id - 1u < arrayLength(&lights) {
         let light = lights[row_id - 1u];
-        penumbra = select(-1.0, max(light.inner_angle, 0.0), light_casts_shadows(light));
+        penumbra = select(-1.0, max(light.inner_angle, 0.0), light_traces_shadows(light));
     }
     let depth_01 = textureLoad(gbuf_depth, px, 0);
     // No sun, no shadow, or no surface: nothing to trace.

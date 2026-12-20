@@ -173,6 +173,13 @@ fn light_casts_shadows(light: GpuLight) -> bool {
     return light_shadow_requested(light) && (light._pad & 48u) != 48u;
 }
 
+// Whether rays toward `light` are traced for what stands between: unless its
+// author turned shadows off (`GpuLight::set_ray_traced_shadows`) or disabled
+// both caster kinds. It needs no shadow map.
+fn light_traces_shadows(light: GpuLight) -> bool {
+    return ((light._pad & 1u) == 0u || (light._pad & 2u) != 0u) && (light._pad & 48u) != 48u;
+}
+
 // A light as it reaches a point, before anything between them: toward it
 // (`L`, unit) and the radiance a surface facing it receives per unit solid
 // angle of its (delta) emitter there (`radiance`: colour times intensity,
@@ -196,7 +203,7 @@ struct LightIncidence {
 // `//!use light_shapes`) and `light_ltc`'s (closed form, `//!use
 // light_ltc`), which take the range, the cone and the profile alike, from
 // the centre.
-fn light_arrival_at(light: GpuLight, p: vec3<f32>, width: f32) -> LightIncidence {
+fn light_arrival(light: GpuLight, p: vec3<f32>) -> LightIncidence {
     if light.light_type == LIGHT_DIRECTIONAL {
         return LightIncidence(normalize(-light.direction_outer.xyz), light.color_intensity.xyz * light.color_intensity.w, 1e30);
     }
@@ -205,23 +212,12 @@ fn light_arrival_at(light: GpuLight, p: vec3<f32>, width: f32) -> LightIncidence
     let L = to_light / max(dist, 1e-6);
     if dist > light.position_range.w { return LightIncidence(L, vec3<f32>(0.0), dist); }
     let x = dist / light.position_range.w;
-    // Footprint-averaged inverse square over a disk of radius r = 0.5 * width:
-    // ln(1 + r^2/d^2) / r^2, with Taylor fallback `(1 - 0.5 u) / d^2` for u <= 1e-4.
-    let d2 = dist * dist + 0.0001;
-    let r = 0.5 * max(width, 0.0);
-    let r2 = r * r;
-    let u = r2 / d2;
-    let inv_d2 = select(log(1.0 + u) / max(r2, 1e-30), (1.0 - 0.5 * u) / d2, u <= 1e-4);
-    var atten = max(0.0, 1.0 - x * x * x * x) * inv_d2;
+    var atten = max(0.0, 1.0 - x * x * x * x) / (dist * dist + 0.0001);
     if light.light_type == LIGHT_SPOT {
         atten *= smoothstep(light.direction_outer.w, light.inner_angle, dot(-L, light.direction_outer.xyz));
     }
     atten *= light_shape_emission(light, -L);
     return LightIncidence(L, light.color_intensity.xyz * light.color_intensity.w * atten, dist);
-}
-
-fn light_arrival(light: GpuLight, p: vec3<f32>) -> LightIncidence {
-    return light_arrival_at(light, p, 0.0);
 }
 
 // The tile of the pixel at `frag_xy` among `num_tiles_x` tiles a row.

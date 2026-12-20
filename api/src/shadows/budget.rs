@@ -32,6 +32,14 @@ pub struct ShadowBudget {
     /// default; turn it off for targets where the extra vertex work per
     /// caster is not worth the saved fill.
     pub page_invalidation: bool,
+    /// How far, in steps of an eighth, the sun cascades' near and far distances
+    /// hold before they follow the depth buffer's (the far one still grows at
+    /// once, so coverage is never lost). 0: they follow it every frame, and a
+    /// leaf swaying by the camera moves them, which redraws cached cascades.
+    pub cascade_split_hold: u32,
+    /// Casters narrower than this many texels of a sun cascade are left out of
+    /// its cached static layer. 0: every caster is drawn.
+    pub min_caster_texels: f32,
 }
 impl Default for ShadowBudget {
     fn default() -> Self {
@@ -45,6 +53,8 @@ impl Default for ShadowBudget {
             max_distance: 500.0,
             hysteresis: 0.2,
             page_invalidation: true,
+            cascade_split_hold: 0,
+            min_caster_texels: 0.0,
         }
     }
 }
@@ -87,6 +97,9 @@ impl ShadowBudget {
         }
         if !self.hysteresis.is_finite() || !(0.0..=1.0).contains(&self.hysteresis) {
             return Err("shadow hysteresis must be between zero and one");
+        }
+        if !self.min_caster_texels.is_finite() || self.min_caster_texels < 0.0 {
+            return Err("shadow smallest caster size must be finite and not negative");
         }
         Ok(self)
     }

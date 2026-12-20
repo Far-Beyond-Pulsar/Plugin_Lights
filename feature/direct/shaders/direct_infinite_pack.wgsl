@@ -23,6 +23,22 @@ struct InfiniteSelection {
 @group(0) @binding(1) var out_layer: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> pack: PackParams;
 @group(0) @binding(3) var<storage, read> selection: InfiniteSelection;
+// What an earlier occluder (the impostors' traced casters) published as
+// `directional_visibility`; a zeroed stand-in where none did.
+@group(0) @binding(4) var prior: texture_2d_array<f32>;
+
+// The earlier occluders' share of the light towards `toward`, 1 where none
+// holds a term for it.
+fn prior_visibility(p: vec2<i32>, toward: vec3<f32>) -> f32 {
+    let at = min(p, vec2<i32>(textureDimensions(prior)) - 1);
+    for (var layer = 0u; layer < textureNumLayers(prior); layer++) {
+        let before = textureLoad(prior, at, i32(layer), 0);
+        if dot(before.yzw, before.yzw) > 0.5 && dot(normalize(before.yzw), toward) > 0.99999 {
+            return clamp(before.x, 0.0, 1.0);
+        }
+    }
+    return 1.0;
+}
 
 @compute @workgroup_size(8, 8)
 fn direct_infinite_pack(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -39,5 +55,5 @@ fn direct_infinite_pack(@builtin(global_invocation_id) id: vec3<u32>) {
     let out0 = textureLoad(denoised_vis, src, 0);
     let vis = denoise_visibility_ratio(out0);
     let toward = selection.lights[pack.slot].toward.xyz;
-    textureStore(out_layer, p, vec4<f32>(vis, toward));
+    textureStore(out_layer, p, vec4<f32>(vis * prior_visibility(p, toward), toward));
 }

@@ -5,7 +5,8 @@
 //! carrying blocker distance), denoises each active slot via
 //! `SignalKind::Visibility`, and packs [`DIRECTIONAL_VISIBILITY`]
 //! (`texture_2d_array<f32>`) and [`DIRECTIONAL_VISIBILITY_LIGHTS`] before
-//! `CloudTracePass`.
+//! `CloudTracePass`. A term an earlier occluder published for the same
+//! direction multiplies into its layer.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -189,6 +190,8 @@ struct PackedOutput {
 struct InfiniteState {
     budget: u32,
     block: TraceBlock,
+    /// `direct.sun_slots_follow_scene`.
+    slots_follow_scene: bool,
     lights_sampler_id: u32,
     signals: Vec<Signal>,
     filtered: Vec<Filtered>,
@@ -339,6 +342,16 @@ fn pack_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
             },
             count: None,
         },
+        wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: compute,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        },
     ]
 }
 
@@ -452,11 +465,11 @@ impl InfiniteState {
                 })
             })
             .collect();
-        let block = TraceBlock::of_pixels(config.infinite_block).unwrap_or(TraceBlock::One);
         let stat = stream.stat(env.stats);
         Ok(Self {
             budget,
-            block,
+            block: config.sun_block,
+            slots_follow_scene: config.sun_slots_follow_scene,
             lights_sampler_id,
             signals,
             filtered: Vec::new(),
@@ -550,8 +563,13 @@ impl InfiniteState {
         let gen = dir_handle.map(|h| (h.epoch, h.content_generation));
         if gen != self.dir_gen {
             self.dir_gen = gen;
-            // Keep the previous known sun count while re-polling so edits
-            // never spike allocation up to `self.budget`.
+            // Keep the previous known sun count while re-polling when
+            // `slots_follow_scene` is on so edits never spike allocation up
+            // to `self.budget`; readback runs even at `active_slots == 0`, so
+            // newly added suns wake up cleanly within 1-2 frames.
+            if !self.slots_follow_scene || gen.is_none() {
+                self.read_suns = None;
+            }
             self.need_readback = gen.is_some();
         }
         self.active_slots = if self.budget == 0 || gen.is_none() {
@@ -746,6 +764,8 @@ impl RenderPass for DirectInfinitePass {
                 for &r in self.optional_reads {
                     builder.read_optional(r);
                 }
+                // An earlier occluder's term, which the packed layers multiply.
+                builder.read_optional(DIRECTIONAL_VISIBILITY);
             }
         }
     }
@@ -953,27 +973,37 @@ impl RenderPass for DirectInfinitePass {
                         .texture_view(ResourceKey::new(denoised_key))
                         .unwrap_or(&state.stand_in_d2);
                     let packed = state.packed.as_ref().unwrap();
-                    *slot_bg = Some(state.pack_cache.bind_group(
-                        ctx.device,
-                        &wgpu::BindGroupDescriptor {
-                            label: Some("Direct infinite pack"),
-                            layout: &state.pack_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::TextureView(src_view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::TextureView(
-                                        &packed.layer_views[k],
-                                    ),
-                                },
-                                entry(2, &state.pack_uniforms[k]),
-                                entry(3, &state.selection),
-                            ],
-                        },
-                    ));
+                    *slot_bg = Some(
+                        state.pack_cache.bind_group(
+                            ctx.device,
+                            &wgpu::BindGroupDescriptor {
+                                label: Some("Direct infinite pack"),
+                                layout: &state.pack_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::TextureView(src_view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            &packed.layer_views[k],
+                                        ),
+                                    },
+                                    entry(2, &state.pack_uniforms[k]),
+                                    entry(3, &state.selection),
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            ctx.registry
+                                                .texture_binding(DIRECTIONAL_VISIBILITY)
+                                                .unwrap_or(&state.stand_in_array),
+                                        ),
+                                    },
+                                ],
+                            },
+                        ),
+                    );
                 }
                 let mut cmds = ctx.graphics_cmds();
                 ctx.begin_gpu_scope(&mut cmds, "Direct infinite: pack");
@@ -1058,7 +1088,7 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     let evaluation = light_samples::evaluation(build.env, 1)
         .ok_or_else(|| "direct infinite requires a light evaluation contract".to_string())?;
     let frame = build.env.frame;
-    let infinite_block = TraceBlock::of_pixels(config.infinite_block).unwrap_or(TraceBlock::One);
+    let infinite_block = config.sun_block;
     let signals: Vec<Signal> = (0..budget)
         .map(|k| {
             let name = helio_frame_api::static_name(&format!("direct_vis_{k}"));
@@ -1226,5 +1256,146 @@ mod tests {
         .validate(&pack_mod)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&pack_text)));
         helio_core::shader::reflection::reflect_entry(&pack_text, "direct_infinite_pack").unwrap();
+    }
+
+    /// The packed layer multiplies what an earlier occluder published for the
+    /// same direction (the impostors' traced shadows), and only for it.
+    #[test]
+    fn packing_multiplies_an_earlier_occluder_s_term() {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &pack_layout_entries(),
+        });
+        let module = helio_core::shader::module_with(
+            &device,
+            "pack test",
+            helio_core::include_wgsl!("../shaders/direct_infinite_pack.wgsl"),
+            &[denoise::VISIBILITY_SNIPPET],
+        );
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &[Some(&layout)],
+                    immediate_size: 0,
+                }),
+            ),
+            module: &module,
+            entry_point: Some("direct_infinite_pack"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let usage = wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC;
+        // A zeroed denoiser output reads as fully visible.
+        let (_, _, denoised) = create_d2_array(&device, "denoised", [1, 1], 1, usage);
+        // One selected light, straight up.
+        let selection = storage_buffer(&device, "selection", SELECTION_BYTES);
+        queue.write_buffer(&selection, 0, bytemuck::bytes_of(&[1u32, 0, 0, 0]));
+        queue.write_buffer(&selection, 16, bytemuck::bytes_of(&[0.0f32, 1.0, 0.0, 1.0]));
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &params,
+            0,
+            bytemuck::bytes_of(&GpuPackParams {
+                size: [1, 1],
+                slot: 0,
+                src_scale: 1,
+            }),
+        );
+        let packed = |toward: [f32; 3]| -> u16 {
+            let (prior, prior_view, _) = create_d2_array(&device, "prior", [1, 1], 1, usage);
+            // Half visible towards `toward` (f16: 0.5 = 0x3800, 1 = 0x3c00).
+            let half = |v: f32| match v {
+                v if v == 1.0 => 0x3c00u16,
+                v if v == 0.5 => 0x3800,
+                _ => 0,
+            };
+            let texel = [half(0.5), half(toward[0]), half(toward[1]), half(toward[2])];
+            queue.write_texture(
+                prior.as_image_copy(),
+                bytemuck::cast_slice(&texel),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(8),
+                    rows_per_image: Some(1),
+                },
+                prior.size(),
+            );
+            let (out, _, out_layers) = create_d2_array(&device, "out", [1, 1], 1, usage);
+            let view = wgpu::BindingResource::TextureView;
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: view(&denoised[0]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: view(&out_layers[0]),
+                    },
+                    entry(2, &params),
+                    entry(3, &selection),
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: view(&prior_view),
+                    },
+                ],
+            });
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 256,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            encoder.copy_texture_to_buffer(
+                out.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
+                out.size(),
+            );
+            queue.submit([encoder.finish()]);
+            staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let bytes = staging.slice(..).get_mapped_range().unwrap();
+            u16::from_le_bytes([bytes[0], bytes[1]])
+        };
+        assert_eq!(packed([0.0, 1.0, 0.0]), 0x3800, "the same sun: multiplied");
+        assert_eq!(
+            packed([1.0, 0.0, 0.0]),
+            0x3c00,
+            "another direction: ignored"
+        );
     }
 }

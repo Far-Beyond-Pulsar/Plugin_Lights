@@ -54,7 +54,10 @@ struct InfiniteCandidate {
 // sphere or tube light emits every way; a spot within its outer cone; a rect
 // or disk over its face's hemisphere, both faces when two-sided; a
 // directional light from its disc), its space slot. No light (black, no
-// range, no direction): power 0.
+// range, no direction): power 0, and never an infinite record: an empty row
+// of the list is zeroed, which reads as a directional light, and counted as
+// infinite the empty rows would fill the budget's candidates (dropping the
+// real sun) and every choice would walk them.
 fn record_of(light: GpuLight, row: u32) -> LightRecord {
     let id = light_id(params.sampler, row);
     let power = light_luminance(light.color_intensity.rgb) * light.color_intensity.w;
@@ -65,7 +68,10 @@ fn record_of(light: GpuLight, row: u32) -> LightRecord {
         let towards = -light.direction_outer.xyz;
         let lit = live && dot(towards, towards) > 0.0;
         let axis = scene_pack_unit(select(vec3<f32>(0.0, 0.0, 1.0), normalize(towards), lit));
-        return LightRecord(vec3<f32>(0.0), select(0.0, power, lit), vec3<f32>(0.0), LIGHT_RECORD_FAR, axis, light_record_cones(cos(light.shape.y), 0.0), id, light_record_info(flags | LIGHT_RECORD_INFINITE, slot));
+        if !lit {
+            return LightRecord(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, axis, light_record_cones(1.0, 0.0), id, light_record_info(flags, slot));
+        }
+        return LightRecord(vec3<f32>(0.0), power, vec3<f32>(0.0), LIGHT_RECORD_FAR, axis, light_record_cones(cos(light.shape.y), 0.0), id, light_record_info(flags | LIGHT_RECORD_INFINITE, slot));
     }
     let c = light.position_range.xyz;
     let range = light.position_range.w;

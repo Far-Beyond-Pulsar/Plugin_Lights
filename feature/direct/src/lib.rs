@@ -136,7 +136,8 @@ pub struct DirectConfig {
     pub neighbours: u32,
     pub history: u32,
     pub infinite_budget: u32,
-    pub infinite_block: u32,
+    pub sun_block: TraceBlock,
+    pub sun_slots_follow_scene: bool,
 }
 
 impl DirectConfig {
@@ -150,7 +151,8 @@ impl DirectConfig {
             infinite_budget: settings
                 .infinite_budget
                 .min(helio_light_api::MAX_DIRECTIONAL_LIGHTS as u32),
-            infinite_block: settings.infinite_block,
+            sun_block: TraceBlock::of_pixels(settings.sun_block).unwrap_or(TraceBlock::One),
+            sun_slots_follow_scene: settings.sun_slots_follow_scene,
         }
     }
 
@@ -857,6 +859,9 @@ pub struct DirectPass {
     /// Whether any sampler holds a light (set by the first stage's
     /// membership, read by the other stages' member gate).
     present: Arc<AtomicBool>,
+    /// Whether the light list holds any light (the infinite passes' gate
+    /// with `present`).
+    lit: Arc<AtomicBool>,
     content: light_samples::ContentFn,
     reads: &'static [&'static str],
     writes: &'static [&'static str],
@@ -932,6 +937,8 @@ impl RenderPass for DirectPass {
         if self.stage == Stage::Candidates {
             let holds = (self.content)(scene);
             self.present.store(holds, Ordering::Relaxed);
+            let lit = scene.holds_rows(helio_light_api::LIGHT_LIST);
+            self.lit.store(lit, Ordering::Relaxed);
             return holds;
         }
         true
@@ -1219,17 +1226,8 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
         build.env, config, names, evaluation,
     )?));
     let present = Arc::new(AtomicBool::new(false));
-    let other_content = light_samples::content_excluding(build.env, "lights");
-    let live_counts = build
-        .env
-        .shared(helio_light_api::LiveLightCounts::default)
-        .clone();
-    let infinite_budget = config.infinite_budget;
-    let content: light_samples::ContentFn = Arc::new(move |scene| {
-        other_content(scene)
-            || (scene.holds_rows(helio_light_api::LIGHT_LIST)
-                && live_counts.has_local_or_unbudgeted(infinite_budget))
-    });
+    let lit = Arc::new(AtomicBool::new(false));
+    let content = light_samples::content(build.env);
     let exact = names.exact;
     let [v1, v2] = names.streams;
     let gbuffer = [
@@ -1252,6 +1250,7 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
             stage,
             state: state.clone(),
             present: present.clone(),
+            lit: lit.clone(),
             content: content.clone(),
             reads: helio_frame_api::static_names(&all),
             writes: helio_frame_api::static_names(writes),
@@ -1291,8 +1290,16 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
     build.graph.add_pass(candidates);
     let outer = build.graph.member_gate();
     let inner = outer.clone();
+    let sampled = present.clone();
     let gate: helio_core::MemberGate = Arc::new(move || {
-        present.load(Ordering::Relaxed) && inner.as_ref().is_none_or(|open| open())
+        sampled.load(Ordering::Relaxed) && inner.as_ref().is_none_or(|open| open())
+    });
+    // The sun's passes stay while there is any light, sampled or not, and
+    // whenever the sampled passes run (the composite reads their output).
+    let inner = outer.clone();
+    let sun_gate: helio_core::MemberGate = Arc::new(move || {
+        (lit.load(Ordering::Relaxed) || present.load(Ordering::Relaxed))
+            && inner.as_ref().is_none_or(|open| open())
     });
     build.graph.set_member_gate(Some(gate));
     let built = (|| {
@@ -1304,19 +1311,16 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
         build.graph.add_pass(shade);
         denoise::filter(build, &names.diffuse)?;
         denoise::filter(build, &names.specular)?;
+        build.graph.set_member_gate(Some(sun_gate));
+        infinite::build(build, &config)?;
+        build
+            .env
+            .shared(helio_light_api::DirectInfiniteActive::default)
+            .set(true);
         Ok::<(), String>(())
     })();
     build.graph.set_member_gate(outer);
-    built?;
-    // Infinite (directional) light visibility runs independently of local-light
-    // presence so sun-only scenes keep DirectPass dormant (zero local DI VRAM)
-    // while still tracing and denoising directional light discs.
-    infinite::build(build, &config)?;
-    build
-        .env
-        .shared(helio_light_api::DirectInfiniteActive::default)
-        .set(true);
-    Ok(())
+    built
 }
 
 /// The lights' direct pass as a feature (module docs).
