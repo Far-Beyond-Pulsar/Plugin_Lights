@@ -11,12 +11,14 @@
 use helio_core::{SceneDerivation, SceneDerivationContext, SceneDerivationOutput};
 use helio_scene_join::{entry, BufferHandle, JoinOutput};
 
-use crate::scene_rows::{DIRECTIONAL_LIGHTS_KEY, LIGHTS_KEY};
+use crate::scene_rows::{DIRECTIONAL_LIGHTS_KEY, LIGHTS_KEY, LIGHTS_TO_SAMPLE_KEY};
 
 /// The kernel and its one-row output.
 pub struct DirectionalLightsPick {
     pipeline: helio_core::shader::DeferredCompute,
     output: JoinOutput,
+    /// [`crate::LIGHTS_TO_SAMPLE`]'s row.
+    to_sample: JoinOutput,
     bind: Option<(wgpu::Buffer, wgpu::BindGroup)>,
 }
 
@@ -45,9 +47,12 @@ impl DirectionalLightsPick {
             std::mem::size_of::<crate::DirectionalLights>() as u64,
         );
         output.ensure(device, 1);
+        let mut to_sample = JoinOutput::new(device, "Lights To Sample", 16);
+        to_sample.ensure(device, 1);
         Self {
             pipeline,
             output,
+            to_sample,
             bind: None,
         }
     }
@@ -64,7 +69,11 @@ impl DirectionalLightsPick {
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Directional Lights"),
                 layout: &layout,
-                entries: &[entry(0, lights), entry(1, &self.output.buffer)],
+                entries: &[
+                    entry(0, lights),
+                    entry(1, &self.output.buffer),
+                    entry(2, &self.to_sample.buffer),
+                ],
             });
             self.bind = Some((lights.clone(), bind_group));
         }
@@ -77,17 +86,25 @@ impl DirectionalLightsPick {
         pass.dispatch_workgroups(1, 1, 1);
         drop(pass);
         self.output.content_generation += 1;
+        self.to_sample.content_generation += 1;
     }
 
     /// Clears the output (no light list: no directional lights).
     pub fn clear(&mut self, encoder: &mut wgpu::CommandEncoder) {
         encoder.clear_buffer(&self.output.buffer, 0, None);
         self.output.content_generation += 1;
+        encoder.clear_buffer(&self.to_sample.buffer, 0, None);
+        self.to_sample.content_generation += 1;
     }
 
     /// The output, published as [`crate::DIRECTIONAL_LIGHTS`].
     pub fn handle(&self) -> BufferHandle {
         self.output.handle()
+    }
+
+    /// Published as [`crate::LIGHTS_TO_SAMPLE`].
+    pub fn to_sample_handle(&self) -> BufferHandle {
+        self.to_sample.handle()
     }
 }
 
@@ -149,7 +166,10 @@ impl SceneDerivation for DirectionalLightsDerivation {
             None => {}
         }
         SceneDerivationOutput {
-            buffers: vec![(DIRECTIONAL_LIGHTS_KEY, self.pick.handle())],
+            buffers: vec![
+                (DIRECTIONAL_LIGHTS_KEY, self.pick.handle()),
+                (LIGHTS_TO_SAMPLE_KEY, self.pick.to_sample_handle()),
+            ],
             flushed: Vec::new(),
             recorded,
         }

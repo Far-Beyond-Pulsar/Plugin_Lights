@@ -173,6 +173,8 @@ struct PackedOutput {
 struct InfiniteState {
     budget: u32,
     block: TraceBlock,
+    /// `direct.sun_slots_follow_scene`.
+    slots_follow_scene: bool,
     lights_sampler_id: u32,
     signals: Vec<Signal>,
     filtered: Vec<Filtered>,
@@ -442,7 +444,8 @@ impl InfiniteState {
         let stat = stream.stat(env.stats);
         Ok(Self {
             budget,
-            block: TraceBlock::One,
+            block: config.sun_block,
+            slots_follow_scene: config.sun_slots_follow_scene,
             lights_sampler_id,
             signals,
             filtered: Vec::new(),
@@ -535,7 +538,12 @@ impl InfiniteState {
         let gen = dir_handle.map(|h| (h.epoch, h.content_generation));
         if gen != self.dir_gen {
             self.dir_gen = gen;
-            self.read_suns = None;
+            // Rows that only moved keep their count; it is read again.
+            // (A count of none is read again from the whole budget, or a
+            // new sun would be neither listed nor sampled meanwhile.)
+            if !self.slots_follow_scene || gen.is_none() || self.read_suns == Some(0) {
+                self.read_suns = None;
+            }
             self.need_readback = gen.is_some();
         }
         self.active_slots = if self.budget == 0 || gen.is_none() {
@@ -980,7 +988,7 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     let evaluation = light_samples::evaluation(build.env, 1)
         .ok_or_else(|| "direct infinite requires a light evaluation contract".to_string())?;
     let frame = build.env.frame;
-    let infinite_block = TraceBlock::One;
+    let infinite_block = config.sun_block;
     let signals: Vec<Signal> = (0..budget)
         .map(|k| {
             let name = helio_frame_api::static_name(&format!("direct_vis_{k}"));

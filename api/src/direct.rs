@@ -73,6 +73,17 @@ pub struct DirectSettings {
     /// Maximum infinite (directional) lights given dedicated visibility
     /// channels and skipped from ReSTIR candidate traversal (0 to 32).
     pub infinite_budget: u32,
+    /// Whether the sampled lighting goes dormant while there is nothing it
+    /// could sample: no local light and at most one directional light (which
+    /// the sun path shadows).
+    pub skip_without_local_lights: bool,
+    /// Internal pixels one traced sun ray of the denoised path stands for
+    /// (1, 4 or 16).
+    pub sun_block: u32,
+    /// Whether the denoised sun path keeps as many slots as the scene has
+    /// directional lights while their rows change, rather than the whole
+    /// budget until the new count is read back.
+    pub sun_slots_follow_scene: bool,
 }
 
 impl Default for DirectSettings {
@@ -159,6 +170,32 @@ pub const DIRECT: Group = Group {
             4,
             "Brightest directional lights given dedicated disc visibility channels instead of ReSTIR candidates",
         ),
+        toggle(
+            "skip_without_local_lights",
+            "Skip Without Local Lights",
+            "Direct Light",
+            true,
+            "Leave the sampled lighting and its denoisers dormant while the scene has no local light and at most one directional light; the sun keeps its shadow. The picture is the same",
+        ),
+        pick(
+            "sun_block",
+            "Sun Traced Pixels",
+            "Sun",
+            &[
+                choice("1", "Every pixel"),
+                choice("4", "One in 2x2"),
+                choice("16", "One in 4x4"),
+            ],
+            "1",
+            "Internal pixels one denoised sun ray stands for: fewer rays, softer shadow detail",
+        ),
+        toggle(
+            "sun_slots_follow_scene",
+            "Sun Slots Follow The Scene",
+            "Sun",
+            false,
+            "Keep tracing only the directional lights the scene has while they change (a moving sun), instead of the whole budget until the count is read back. A newly added one appears a frame or two later",
+        ),
     ],
 };
 
@@ -176,6 +213,9 @@ impl DirectSettings {
             history: int("history").clamp(1, 64),
             block: settings.text("block").parse().unwrap_or(4),
             infinite_budget: int("infinite_budget").min(crate::MAX_DIRECTIONAL_LIGHTS as u32),
+            skip_without_local_lights: settings.bool("skip_without_local_lights"),
+            sun_block: settings.text("sun_block").parse().unwrap_or(1),
+            sun_slots_follow_scene: settings.bool("sun_slots_follow_scene"),
         }
     }
 }
@@ -238,6 +278,21 @@ impl DirectSettings {
             } else {
                 self.infinite_budget
             },
+            skip_without_local_lights: if has("skip_without_local_lights") {
+                picked.skip_without_local_lights
+            } else {
+                self.skip_without_local_lights
+            },
+            sun_block: if has("sun_block") {
+                picked.sun_block
+            } else {
+                self.sun_block
+            },
+            sun_slots_follow_scene: if has("sun_slots_follow_scene") {
+                picked.sun_slots_follow_scene
+            } else {
+                self.sun_slots_follow_scene
+            },
         }
     }
 }
@@ -265,6 +320,8 @@ mod tests {
             ),
             (8, 2, 8, 4, 4)
         );
+        assert!(defaults.skip_without_local_lights && !defaults.sun_slots_follow_scene);
+        assert_eq!(defaults.sun_block, 1);
         for (key, values) in [
             ("candidates", ["4", "8", "16"]),
             ("block", ["1", "4", "16"]),

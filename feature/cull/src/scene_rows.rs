@@ -19,6 +19,7 @@ const WORKGROUP: u32 = 64;
 
 pub const LIGHTS_KEY: BufferKey = BufferKey::of(crate::LIGHT_LIST);
 pub const DIRECTIONAL_LIGHTS_KEY: BufferKey = BufferKey::of(crate::DIRECTIONAL_LIGHTS);
+pub const LIGHTS_TO_SAMPLE_KEY: BufferKey = BufferKey::of(crate::LIGHTS_TO_SAMPLE);
 pub const BILLBOARDS_KEY: BufferKey = view_icons_api::BILLBOARD_INSTANCES.key();
 
 /// The light join's shader as compiled (shader validation without a device).
@@ -248,6 +249,7 @@ impl SceneDerivation for LightJoin {
         let mut buffers = vec![
             (LIGHTS_KEY, self.lights.handle()),
             (DIRECTIONAL_LIGHTS_KEY, self.directional.handle()),
+            (LIGHTS_TO_SAMPLE_KEY, self.directional.to_sample_handle()),
         ];
         if self.billboards {
             buffers.push((BILLBOARDS_KEY, self.billboard_rows.handle()));

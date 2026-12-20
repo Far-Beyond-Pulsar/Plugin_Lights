@@ -247,6 +247,8 @@ impl Run {
                     reuse,
                     // Reservoir-invariant tests expect one reservoir per pixel at `SIZE = 64`.
                     block: 1,
+                    // These read the signals of rooms whose lights go out.
+                    skip_without_local_lights: false,
                     ..Default::default()
                 },
             ),
@@ -929,6 +931,8 @@ fn tile_presampling_matches_brute_force_across_opposing_normals_and_depth_discon
             candidates: 2,
             reuse: false,
             block: 1,
+            // The zero-light step reads the signals.
+            skip_without_local_lights: false,
             ..Default::default()
         },
     );
