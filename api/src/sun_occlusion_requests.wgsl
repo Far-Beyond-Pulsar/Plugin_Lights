@@ -21,7 +21,7 @@ struct SunOcclusionRequests {
 fn sun_occlusion_request(p: vec3<f32>, footprint: f32) {
     if sun_occlusion_frame.epochs[0].right.w == 0.0 { return; }
     if any(sun_requests.epoch != sun_occlusion_frame.atlas.zw) { return; }
-    let level = sun_occlusion_level(footprint);
+    let level = max(sun_occlusion_level(footprint), sun_occlusion_min_level());
     let at = sun_occlusion_texel(p, 0u, level);
     let base = at.texel + select(vec2<i32>(0), vec2<i32>(-1), at.frac < vec2<f32>(0.5));
     let eye = sun_occlusion_frame.epochs[0].levels[level].texel >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT);

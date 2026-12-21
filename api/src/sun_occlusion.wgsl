@@ -46,6 +46,17 @@ struct SunOcclusionFrame {
     epochs: array<SunOcclusionEpoch, 2>,
 }
 
+// The minimum clipmap level the producer keeps resident (`epochs[0].down.w`,
+// 0 when unconstrained). Shared by readers and page-request writers.
+fn sun_occlusion_min_level() -> u32 {
+    let levels = u32(sun_occlusion_frame.info.y);
+    if levels == 0u { return 0u; }
+    return min(
+        u32(max(round(sun_occlusion_frame.epochs[0].down.w), 0.0)),
+        min(levels, SUN_OCCLUSION_LEVEL_COUNT) - 1u,
+    );
+}
+
 // The level whose texel is the largest no wider than `footprint` (m).
 fn sun_occlusion_level(footprint: f32) -> u32 {
     let finest = sun_occlusion_frame.info.x;
@@ -90,10 +101,11 @@ fn sun_occlusion_physical(slot: u32, level: u32, page: vec2<i32>, eye: vec2<i32>
 
 // The sun's share at camera-relative `p` by level `level` of epoch `e`, a
 // 2x2 percentage filter: x the share, y 1 when its pages are resident (else
-// 0, the share 1). `n`, the receiver's normal (zero: none), compares each
-// tap against the receiver's plane through it, so lit slopes keep no acne
-// at any texel size; the bias is a texel and half its slope.
-fn sun_occlusion_read_level(p: vec3<f32>, n: vec3<f32>, e: u32, level: u32) -> vec2<f32> {
+// 0, the share 1, z 0), z the minimum positive blocking occluder distance
+// (receiver - stored, m; 0 when no tap blocks). `n`, the receiver's normal
+// (zero: none), compares each tap against the receiver's plane through it,
+// ramping smoothly across grazing angles to avoid a bias cliff at -0.05.
+fn sun_occlusion_read_level_with_distance(p: vec3<f32>, n: vec3<f32>, e: u32, level: u32) -> vec3<f32> {
     let texel = sun_occlusion_frame.info.x * exp2(f32(level));
     let at = sun_occlusion_texel(p, e, level);
     // The taps around the point: from the texel left of and above it when
@@ -105,15 +117,19 @@ fn sun_occlusion_read_level(p: vec3<f32>, n: vec3<f32>, e: u32, level: u32) -> v
     // Not resident here: nothing more to work out.
     var last = base >> vec2<u32>(SUN_OCCLUSION_PAGE_SHIFT);
     var physical = sun_occlusion_physical(slot, level, last, eye);
-    if physical == SUN_OCCLUSION_NONE { return vec2<f32>(1.0, 0.0); }
+    if physical == SUN_OCCLUSION_NONE { return vec3<f32>(1.0, 0.0, 0.0); }
     let f = at.frac - 0.5 - vec2<f32>(shift);
     let right = sun_occlusion_frame.epochs[e].right.xyz;
     let down = sun_occlusion_frame.epochs[e].down.xyz;
     let forward = sun_occlusion_frame.epochs[e].forward.xyz;
     let toward = dot(n, forward);
     var slope = vec2<f32>(0.0);
-    if toward < -0.05 {
-        slope = clamp(-vec2<f32>(dot(n, right), dot(n, down)) / toward, vec2<f32>(-4.0), vec2<f32>(4.0));
+    // Smoothly ramp the receiver-plane slope from full weight (toward <= -0.20)
+    // to zero (toward >= -0.05) so grazing slopes crossing -0.05 avoid a 5x cliff.
+    let slope_w = 1.0 - smoothstep(-0.20, -0.05, toward);
+    if slope_w > 0.0 {
+        let denom = min(toward, -0.05);
+        slope = clamp(-vec2<f32>(dot(n, right), dot(n, down)) / denom, vec2<f32>(-4.0), vec2<f32>(4.0)) * slope_w;
     }
     let bias = texel * (1.0 + 0.5 * (abs(slope.x) + abs(slope.y)));
     let depth = dot(p, forward);
@@ -123,6 +139,7 @@ fn sun_occlusion_read_level(p: vec3<f32>, n: vec3<f32>, e: u32, level: u32) -> v
     var lit1 = 0.0;
     var lit2 = 0.0;
     var lit3 = 0.0;
+    var blocker = 1e30;
     var near = bitcast<f32>(sun_occlusion_pages[sun_occlusion_frame.atlas.y + physical]);
     for (var k = 0; k < 4; k++) {
         let tap = vec2<i32>(k & 1, k >> 1);
@@ -131,14 +148,18 @@ fn sun_occlusion_read_level(p: vec3<f32>, n: vec3<f32>, e: u32, level: u32) -> v
         if any(page != last) {
             physical = sun_occlusion_physical(slot, level, page, eye);
             last = page;
-            if physical == SUN_OCCLUSION_NONE { return vec2<f32>(1.0, 0.0); }
+            if physical == SUN_OCCLUSION_NONE { return vec3<f32>(1.0, 0.0, 0.0); }
             near = bitcast<f32>(sun_occlusion_pages[sun_occlusion_frame.atlas.y + physical]);
         }
         let corner = vec2<i32>(i32(physical % side), i32(physical / side)) * page_side;
         let stored = textureLoad(sun_occlusion_maps, corner + (t & vec2<i32>(page_side - 1)), 0).r;
         // The receiver's plane at the tap's centre.
         let receiver = depth - near + dot((vec2<f32>(tap) - f) * texel, slope);
-        let sample = select(0.0, 1.0, stored <= 0.0 || receiver <= stored + bias);
+        let blocked = stored > 0.0 && receiver > stored + bias;
+        let sample = select(1.0, 0.0, blocked);
+        if blocked {
+            blocker = min(blocker, receiver - stored);
+        }
         if k == 0 {
             lit0 = sample;
         } else if k == 1 {
@@ -149,7 +170,13 @@ fn sun_occlusion_read_level(p: vec3<f32>, n: vec3<f32>, e: u32, level: u32) -> v
             lit3 = sample;
         }
     }
-    return vec2<f32>(mix(mix(lit0, lit1, f.x), mix(lit2, lit3, f.x), f.y), 1.0);
+    let blocker_dist = select(0.0, blocker, blocker < 1e29);
+    return vec3<f32>(mix(mix(lit0, lit1, f.x), mix(lit2, lit3, f.x), f.y), 1.0, blocker_dist);
+}
+
+// Compatibility wrapper returning (share, resident) from `sun_occlusion_read_level_with_distance`.
+fn sun_occlusion_read_level(p: vec3<f32>, n: vec3<f32>, e: u32, level: u32) -> vec2<f32> {
+    return sun_occlusion_read_level_with_distance(p, n, e, level).xy;
 }
 
 // The sun's share at camera-relative `p` (receiver normal `n`, zero for
