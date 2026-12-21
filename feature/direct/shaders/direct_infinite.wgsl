@@ -100,7 +100,8 @@ fn geometric_normal_at(p: vec2<i32>, center: vec3<f32>, shading: vec3<f32>) -> v
     let dr = select(1e30, abs(dot(pr.xyz - center, fwd)), pr.w > 0.0);
     let dd = select(1e30, abs(dot(pd.xyz - center, fwd)), pd.w > 0.0);
     let du = select(1e30, abs(dot(pu.xyz - center, fwd)), pu.w > 0.0);
-    if min(dl, dr) > 0.05 * eye_dist || min(dd, du) > 0.05 * eye_dist {
+    let edge_limit = min(0.05 * eye_dist, max(3.0 * block_width(center), 0.2));
+    if min(dl, dr) > edge_limit || min(dd, du) > edge_limit {
         return shading;
     }
     let dx = select(center - pl.xyz, pr.xyz - center, dr < dl);
@@ -232,7 +233,9 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     if !two_sided && dot(n, wi) <= 0.0 {
         inf_rays[row] = no_ray();
         inf_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
-        inf_meta[row] = vec4<f32>(0.0, 1.0, 0.0, 1.0);
+        // Backface-culled samples emit U = 0 so the visibility denoiser excludes
+        // them from neighbour pooling instead of bleeding zero visibility.
+        inf_meta[row] = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         return;
     }
     if unshadowed {
@@ -243,7 +246,10 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let n_geo = geometric_normal_at(p, at.xyz, n);
     let off = scene_surface_offset(at.xyz, width);
-    let face = select(n_geo, -n_geo, dot(wi, n_geo) < 0.0);
+    // Only flip onto the back face for thin two-sided surfaces (e.g. leaves);
+    // opaque surfaces with tilted shading normals (sloped terrain steps, normal
+    // maps) must always offset strictly outward along `n_geo`.
+    let face = select(n_geo, -n_geo, two_sided && dot(wi, n_geo) < 0.0);
     let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_ALL), inf.info.w);
     inf_rays[row] = SceneRay(at.xyz + face * off, DIRECT_INF_FAR_REACH, wi, cone);
     inf_hits[row] = scene_occlusion_ask(lid, SCENE_ORIGIN_SURFACE);
@@ -272,14 +278,15 @@ fn direct_infinite_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let hit = inf_hits[row];
     let tr = select(vec3<f32>(0.0), scene_occlusion_through(hit), ray.t_max > 0.0);
     let vis = saturate(light_luminance(tr));
+    let blocker_t = scene_occlusion_distance(hit);
     let dist = select(
         select(
             DENOISE_VISIBILITY_MISS,
             DENOISE_VISIBILITY_FAR,
             scene_occlusion_far_answered(hit) && vis < 1.0,
         ),
-        hit.t,
-        hit.t > 0.0,
+        blocker_t,
+        blocker_t > 0.0,
     );
     textureStore(vis_signals, b, i32(slot), vec4<f32>(vis, 1.0, dist, 1.0));
 }

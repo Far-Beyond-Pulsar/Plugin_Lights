@@ -360,12 +360,12 @@ impl InfiniteState {
         env: &mut BuildEnv<'_>,
         config: &DirectConfig,
         signals: Vec<Signal>,
-        lights_sampler_id: u32,
         stream: Stream,
         answers: Arc<stream::Answers>,
         evaluation: LightEvaluation,
         active_slots_gate: Arc<AtomicU32>,
     ) -> Result<Self, String> {
+        let lights_sampler_id = light_samples::id_of(env, "lights").map_or(1, |s| s.0);
         let budget = config
             .infinite_budget
             .min(DIRECTIONAL_VISIBILITY_MAX_LIGHTS as u32);
@@ -575,7 +575,10 @@ impl InfiniteState {
         self.active_slots = if self.budget == 0 || gen.is_none() {
             0
         } else {
-            self.read_suns.map_or(0, |c| c.min(self.budget))
+            // Assume 1 primary sun slot while the first count readback is in
+            // flight so single-sun scenes avoid a frame-0 unlit sun pop and
+            // match slot 0's `sun_gate` membership with zero reschedule churn.
+            self.read_suns.unwrap_or(1).min(self.budget)
         };
         self.active_slots_gate
             .store(self.active_slots, Ordering::Relaxed);
@@ -1084,7 +1087,6 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     let budget = config
         .infinite_budget
         .min(DIRECTIONAL_VISIBILITY_MAX_LIGHTS as u32);
-    let lights_sampler_id = light_samples::id_of(build.env, "lights").map_or(1, |s| s.0);
     let evaluation = light_samples::evaluation(build.env, 1)
         .ok_or_else(|| "direct infinite requires a light evaluation contract".to_string())?;
     let frame = build.env.frame;
@@ -1114,7 +1116,6 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
         build.env,
         config,
         signals.clone(),
-        lights_sampler_id,
         stream,
         answers,
         evaluation,
@@ -1177,13 +1178,20 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     let outer = build.graph.member_gate();
     let mut filtered = Vec::with_capacity(signals.len());
     for (k, signal) in signals.iter().enumerate() {
-        let gate_slots = active_slots_gate.clone();
-        let inner = outer.clone();
-        let slot = k as u32;
-        let gate: helio_core::MemberGate = Arc::new(move || {
-            gate_slots.load(Ordering::Relaxed) > slot && inner.as_ref().is_none_or(|open| open())
-        });
-        build.graph.set_member_gate(Some(gate));
+        if k == 0 {
+            // Keep slot 0's visibility denoiser under the same `sun_gate` as
+            // `DirectInfinite*` so discovering the primary sun never triggers
+            // a 116 <-> 117 pass RenderGraph reschedule or wipes histories.
+            build.graph.set_member_gate(outer.clone());
+        } else {
+            let gate_slots = active_slots_gate.clone();
+            let inner = outer.clone();
+            let slot = k as u32;
+            let gate: helio_core::MemberGate = Arc::new(move || {
+                gate_slots.load(Ordering::Relaxed) > slot && inner.as_ref().is_none_or(|open| open())
+            });
+            build.graph.set_member_gate(Some(gate));
+        }
         let res = denoise::filter(build, signal);
         build.graph.set_member_gate(outer.clone());
         filtered.push(res?);
