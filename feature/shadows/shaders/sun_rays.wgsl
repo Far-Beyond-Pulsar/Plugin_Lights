@@ -91,12 +91,31 @@ fn far_sun(p: vec3<f32>) -> f32 {
     let head = canopy_cover[0];
     let side = u32(head.w);
     if side == 0u || arrayLength(&canopy_cover) < 1u + side * side { return 1.0; }
-    let c = (p.xz - head.xy) / head.z;
-    if c.x < 0.0 || c.y < 0.0 || c.x >= f32(side) || c.y >= f32(side) { return 1.0; }
-    let cell = canopy_cover[1u + u32(c.y) * side + u32(c.x)];
-    if cell.z <= 0.0 { return 1.0; }
-    let deep = clamp((cell.y - p.y) / max(cell.y - cell.x, 1.0), 0.0, 1.0);
-    return 1.0 - FAR_CANOPY_ABSORB * clamp(cell.z, 0.0, 1.0) * deep * share;
+    let g = (p.xz - head.xy) / head.z;
+    if g.x < 0.0 || g.y < 0.0 || g.x >= f32(side) || g.y >= f32(side) { return 1.0; }
+    // Bilinear between the four nearest cells' centres, each cell's dimming worked out at `p` first (as the
+    // canopy sky's `canopy_above` reads the same grid): one nearest cell made a 31 m block of a hard edge
+    // wherever the cover changes, a flat dark patch on a meadow beside a crown's cell. A cell off the grid
+    // or without cover is open sky (1).
+    let c = g - vec2<f32>(0.5);
+    let base = floor(c);
+    let f = c - base;
+    var sun = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<i32>(k & 1, k >> 1);
+        let at = vec2<i32>(base) + o;
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        var cell_sun = 1.0;
+        if all(at >= vec2<i32>(0)) && all(at < vec2<i32>(i32(side))) {
+            let cell = canopy_cover[1u + u32(at.y) * side + u32(at.x)];
+            if cell.z > 0.0 {
+                let deep = clamp((cell.y - p.y) / max(cell.y - cell.x, 1.0), 0.0, 1.0);
+                cell_sun = 1.0 - FAR_CANOPY_ABSORB * clamp(cell.z, 0.0, 1.0) * deep;
+            }
+        }
+        sun += w * cell_sun;
+    }
+    return mix(1.0, sun, share);
 }
 
 // Interleaved gradient noise (Jimenez 2014) of a pixel, advanced by the

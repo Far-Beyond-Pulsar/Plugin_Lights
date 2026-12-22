@@ -807,3 +807,20 @@ fn gpu_a_traced_sun_nobody_samples_takes_no_faces() {
     gpu.params.tuning[3] = 0.;
     assert_eq!(owners(&gpu.run(&rows, &skipped)), [0, 1, 2]);
 }
+
+/// The far canopy dimming of the sun reads the cover grid bilinearly between
+/// cell centres (one nearest cell was a hard-edged block per grid cell).
+#[test]
+fn far_sun_reads_the_cover_grid_bilinearly() {
+    let source = include_str!("../shaders/sun_rays.wgsl");
+    let body = source
+        .split("fn far_sun(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("far_sun present");
+    assert!(body.contains("for (var k = 0; k < 4; k++)"), "four taps, bounded");
+    assert!(
+        !body.contains("canopy_cover[1u + u32(c.y) * side + u32(c.x)]"),
+        "no single nearest-cell read"
+    );
+}
