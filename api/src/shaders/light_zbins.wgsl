@@ -9,6 +9,11 @@
 const LIGHT_ZBIN_DIR_OFFSET: u32 = 16u;
 const LIGHT_ZBIN_BINS_OFFSET: u32 = 48u;
 const LIGHT_ZBINS_COUNT: u32 = 64u;
+// What bounds every reader's loops over the lists (`helio_light_api::
+// LIGHT_ZBIN_DIR_CAPACITY` and `LIGHT_ZBIN_MAX_LOCAL`): the culler never
+// writes more, so they only cut a header that is not the culler's.
+const LIGHT_ZBIN_DIR_CAPACITY: u32 = 32u;
+const LIGHT_ZBIN_MAX_LOCAL: u32 = 65536u;
 
 struct LightZBinHeader {
     num_tiles_x:     u32,
@@ -34,10 +39,10 @@ fn light_zbin_header() -> LightZBinHeader {
         light_zbin_data[0u],
         light_zbin_data[1u],
         light_zbin_data[2u],
-        light_zbin_data[3u],
-        light_zbin_data[4u],
-        light_zbin_data[5u],
-        light_zbin_data[6u],
+        min(light_zbin_data[3u], LIGHT_ZBIN_MAX_LOCAL / 32u),
+        min(light_zbin_data[4u], LIGHT_ZBIN_DIR_CAPACITY),
+        min(light_zbin_data[5u], LIGHT_ZBIN_MAX_LOCAL),
+        min(light_zbin_data[6u], LIGHT_ZBIN_MAX_LOCAL),
         light_zbin_data[7u],
         bitcast<f32>(light_zbin_data[8u]),
         bitcast<f32>(light_zbin_data[9u]),
