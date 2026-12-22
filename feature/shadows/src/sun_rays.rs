@@ -45,9 +45,7 @@ use helio_frame_api::lighting::{
 };
 use helio_frame_api::rays::{RAY_TRANSMISSION, RAY_TRANSMISSION_SNIPPET};
 use helio_frame_api::{FrameNode, Slot};
-use helio_light_api::{
-    DirectInfiniteActive, ShadowSettings, SunMode, DIRECTIONAL_LIGHTS, LIGHT_LIST,
-};
+use helio_light_api::{DirectBuilt, ShadowSettings, SunMode, DIRECTIONAL_LIGHTS, LIGHT_LIST};
 
 /// `SunRayParams` (sun_rays.wgsl).
 #[repr(C)]
@@ -655,7 +653,7 @@ fn enabled(env: &BuildEnv<'_>) -> Option<ShadowSettings> {
 }
 
 fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
-    if build.env.shared(DirectInfiniteActive::default).get() {
+    if build.env.shared(DirectBuilt::default).get().is_some() {
         build.env.shared(crate::SunTraced::default).set(true);
         return Ok(());
     }

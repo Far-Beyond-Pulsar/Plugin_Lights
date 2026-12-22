@@ -73,8 +73,9 @@ struct Globals {
     // 1: a crown's light through its leaves is the broad lobe
     // (`SURFACE_FLAG_BROAD_TRANSMISSION`); 0: one leaf's cosine.
     leaf_transmission_lobe: u32,
-    // 1 while `fs_infinite` draws the lights listed beside
-    // `directional_visibility`: `fs_main` leaves them out.
+    // Not 0 while `fs_infinite` draws the lights listed beside
+    // `directional_visibility`: `fs_main` leaves them out. 2: with their
+    // contact shadows.
     infinite_separate: u32,
 }
 
@@ -860,12 +861,14 @@ fn is_listed_light(light_idx: u32) -> bool {
 
 // The budgeted infinite lights' analytic terms, each times its traced
 // visibility (`sun_visibility` for the sky's sun, else its layer of
-// `directional_visibility`).
+// `directional_visibility`). `march_contact`: the closed form's screen-space
+// contact shadows as well, the only shadow of blades no ray tests.
 fn listed_infinite_lights(
     g: DeferredGeometry,
     surface: SurfaceData,
     pix: vec2<i32>,
     sun_seen: vec4<f32>,
+    march_contact: bool,
 ) -> DeferredDirectAccum {
     var acc = DeferredDirectAccum(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
     let vis_count = min(
@@ -896,6 +899,9 @@ fn listed_infinite_lights(
             } else {
                 let dvis = textureLoad(directional_visibility, vis_pix, i32(layer), 0);
                 sf = clamp(dvis.x, 0.0, 1.0);
+            }
+            if march_contact && sf > 0.0 && light_traces_shadows(light) {
+                sf = min(sf, contact_visibility(light, g.world_pos, select(g.N_plane, -g.N_plane, back)));
             }
         }
         let incidence = light_directional_incidence(light, g.world_pos, g.eye);
@@ -1229,7 +1235,7 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
             }
         }
 
-        let infinite = listed_infinite_lights(g, surface, pix, sun_seen);
+        let infinite = listed_infinite_lights(g, surface, pix, sun_seen, false);
         Lo += infinite.Lo;
         Lo_sheen += infinite.Lo_sheen;
         Lo_coat += infinite.Lo_coat;
@@ -1264,7 +1270,7 @@ fn fs_infinite(in: VSOut) -> @location(0) vec4<f32> {
     // `fs_main` keeps the remapped surfaces' lights.
     if try_surface_debug(g).hit || g.remapped || !ENABLE_LIGHTING { discard; }
 
-    let acc = listed_infinite_lights(g, surface, pix, textureLoad(sun_visibility, pix, 0));
+    let acc = listed_infinite_lights(g, surface, pix, textureLoad(sun_visibility, pix, 0), globals.infinite_separate == 2u);
     return vec4<f32>(acc.Lo * sheen_keep_of(g) + acc.Lo_sheen + acc.Lo_coat, 0.0);
 }
 

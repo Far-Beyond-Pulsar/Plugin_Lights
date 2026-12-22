@@ -5,19 +5,22 @@
 
 use helio_settings::{choice, integer, pick, toggle, Group, Resolved};
 
-/// Whether `DirectInfinite` built into the active render graph, shared via
-/// `BuildEnv::shared` so `SunRayPass` skips building when `DirectInfinite`
-/// already owns `DIRECTIONAL_VISIBILITY`.
+/// What the direct pass built into the graph (`None`: nothing), shared via
+/// `BuildEnv::shared` with the passes after it. Either way it owns the
+/// infinite lights' `DIRECTIONAL_VISIBILITY`, so `SunRayPass` builds nothing;
+/// with `Resampled` the lighting composites its signals, with `Analytic` it
+/// shades the local lights in closed form. This is not the setting: the tier
+/// without ray queries builds `Analytic` whichever is set.
 #[derive(Clone, Default)]
-pub struct DirectInfiniteActive(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct DirectBuilt(std::sync::Arc<std::sync::OnceLock<DirectQuality>>);
 
-impl DirectInfiniteActive {
-    pub fn set(&self, active: bool) {
-        self.0.store(active, std::sync::atomic::Ordering::Relaxed);
+impl DirectBuilt {
+    pub fn set(&self, built: DirectQuality) {
+        let _ = self.0.set(built);
     }
 
-    pub fn get(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    pub fn get(&self) -> Option<DirectQuality> {
+        self.0.get().copied()
     }
 }
 
