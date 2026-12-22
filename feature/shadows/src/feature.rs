@@ -166,6 +166,7 @@ impl Feature for ShadowViewsFeature {
                         mapped_at_creation: false,
                     });
                     let traced = build.env.shared(crate::SunTraced::default).clone();
+                    let demand = build.env.shared(ShadowAtlasDemand::default).clone();
                     build.graph.add_pass(Box::new(
                         ShadowMatrixPass::new(
                             device,
@@ -177,7 +178,8 @@ impl Feature for ShadowViewsFeature {
                             atlas_size,
                         )
                         .with_budget(budget)
-                        .with_sun_traced(traced),
+                        .with_sun_traced(traced)
+                        .with_demand(demand),
                     ));
                     build.env.shared(|| dirty);
                     build.env.shared(|| dirty_buffers);
