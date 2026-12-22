@@ -44,7 +44,7 @@ struct ShadowMatrixParams {
 // A word a caster slot, a bit a face whose matrix changed (`LightDirtyFlags`).
 @group(0) @binding(4) var<storage, read_write> shadow_dirty:   array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> shadow_hashes:  array<u32>;  // FNV hash of every face's matrix
-// Live view-depth PSSM cascade splits (`reduce_view_depth`): `depth_bounds[0]`.
+// The cascade splits, by distance from the eye (`view_depth_bounds.wgsl`): `depth_bounds[0]`.
 @group(0) @binding(6) var<storage, read>       depth_bounds:   array<vec4<f32>>;
 
 // ── Matrix math helpers ───────────────────────────────────────────────────────
@@ -261,7 +261,7 @@ fn compute_directional_cascades(light_idx: u32, direction: vec3f) {
         shadow_matrices[base + cascade_idx].mat = proj * light_view;
     }
 
-    // Slot 4 stores the four live view-depth cascade split distances in `mat[0]`
+    // Slot 4 stores the four live cascade split distances in `mat[0]`
     // so every reader binding `shadow_matrices` reads them with zero extra bindings.
     shadow_matrices[base + 4u].mat = mat4x4f(
         splits,

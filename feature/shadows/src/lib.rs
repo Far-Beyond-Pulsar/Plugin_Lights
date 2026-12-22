@@ -56,7 +56,9 @@ pub struct ShadowMatrixPass {
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     depth_bounds_buf: wgpu::Buffer,
-    depth_bounds_pipeline: helio_core::shader::DeferredCompute,
+    /// `measure_view_range`, then `split_view_range`.
+    depth_bounds_pipelines: [helio_core::shader::DeferredCompute; 2],
+    view_range_buf: wgpu::Buffer,
     depth_bounds_layout: wgpu::BindGroupLayout,
     no_hiz_view: wgpu::TextureView,
     depth_bounds_group: Option<(
@@ -219,6 +221,14 @@ impl ShadowMatrixPass {
                 usage: U::STORAGE | U::COPY_DST,
             },
         );
+        let view_range_buf = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("Shadow view range"),
+                contents: bytemuck::bytes_of(&VIEW_RANGE_NONE),
+                usage: U::STORAGE,
+            },
+        );
         let depth_bounds_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Shadow view depth bounds BGL"),
@@ -273,6 +283,16 @@ impl ShadowMatrixPass {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: rw,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
         let depth_bounds_shader = helio_core::shader::module(
@@ -280,12 +300,8 @@ impl ShadowMatrixPass {
             "Shadow view depth bounds",
             helio_core::include_wgsl!("../shaders/view_depth_bounds.wgsl"),
         );
-        let depth_bounds_pipeline = pipeline(
-            device,
-            &depth_bounds_layout,
-            &depth_bounds_shader,
-            "reduce_view_depth",
-        );
+        let depth_bounds_pipelines = ["measure_view_range", "split_view_range"]
+            .map(|entry| pipeline(device, &depth_bounds_layout, &depth_bounds_shader, entry));
         let no_hiz_view = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("Shadow matrix no HiZ"),
@@ -380,7 +396,8 @@ impl ShadowMatrixPass {
             uniform_buf,
             bind_group: bindings,
             depth_bounds_buf,
-            depth_bounds_pipeline,
+            depth_bounds_pipelines,
+            view_range_buf,
             depth_bounds_layout,
             no_hiz_view,
             depth_bounds_group: None,
@@ -867,8 +884,8 @@ impl RenderPass for ShadowMatrixPass {
             self.readback = Readback::Copied(self.nonce);
             self.rebuild = false;
         }
-        // Reduce previous frame's HiZ/HiZ_NEAREST coarse mip (<= 16x16) to live
-        // view-depth PSSM cascade splits before computing light matrices.
+        // The distances the view saw last frame (HiZ/HiZ_NEAREST) set the
+        // cascade splits before the light matrices are computed.
         let hiz_far = ctx
             .resource_pool
             .get_texture(helio_frame_api::depth::HIZ)
@@ -882,25 +899,14 @@ impl RenderPass for ShadowMatrixPass {
             None => true,
         };
         if needs_rebuild {
-            let coarse_view = |tex: Option<&wgpu::Texture>| -> wgpu::TextureView {
-                let Some(t) = tex else {
-                    return self.no_hiz_view.clone();
-                };
-                let size = t.size();
-                let mips = t.mip_level_count().max(1);
-                let mut mip = 0u32;
-                while (size.width >> mip).max(size.height >> mip) > 16 && mip + 1 < mips {
-                    mip += 1;
-                }
-                t.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("ShadowMatrix HiZ coarse mip"),
-                    base_mip_level: mip,
-                    mip_level_count: Some(1),
-                    ..Default::default()
-                })
+            let pyramid = |tex: Option<&wgpu::Texture>| {
+                tex.map_or_else(
+                    || self.no_hiz_view.clone(),
+                    |t| t.create_view(&wgpu::TextureViewDescriptor::default()),
+                )
             };
-            let far_view = coarse_view(hiz_far.as_ref());
-            let near_view = coarse_view(hiz_near.as_ref());
+            let far_view = pyramid(hiz_far.as_ref());
+            let near_view = pyramid(hiz_near.as_ref());
             let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ShadowMatrix depth bounds BG"),
                 layout: &self.depth_bounds_layout,
@@ -925,6 +931,10 @@ impl RenderPass for ShadowMatrixPass {
                         binding: 4,
                         resource: self.uniform_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: self.view_range_buf.as_entire_binding(),
+                    },
                 ],
             });
             self.depth_bounds_group = Some((hiz_far, hiz_near, bg));
@@ -936,8 +946,13 @@ impl RenderPass for ShadowMatrixPass {
                     label: Some("Shadow view depth bounds"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.depth_bounds_pipeline);
-                pass.set_bind_group(0, &self.depth_bounds_group.as_ref().unwrap().2, &[]);
+                let (far, _, group) = self.depth_bounds_group.as_ref().unwrap();
+                let [measure, split] = &self.depth_bounds_pipelines;
+                pass.set_bind_group(0, group, &[]);
+                pass.set_pipeline(measure);
+                let [x, y] = view_range_groups(far.as_ref());
+                pass.dispatch_workgroups(x, y, 1);
+                pass.set_pipeline(split);
                 pass.dispatch_workgroups(1, 1, 1);
             }
             ctx.end_gpu_scope(&mut cmds, "Shadow Matrix: view depth bounds");
@@ -956,6 +971,19 @@ impl RenderPass for ShadowMatrixPass {
         ctx.end_gpu_scope(&mut cmds, "Shadow Matrix: build matrices");
         Ok(())
     }
+}
+
+/// `view_depth_bounds.wgsl`'s `RANGE_NONE`.
+const VIEW_RANGE_NONE: [u32; 2] = [u32::MAX, 0];
+
+/// `measure_view_range`'s workgroups over `pyramid`: 8x8 cells of its
+/// `MEASURE_LEVEL` (2) or its last level.
+fn view_range_groups(pyramid: Option<&wgpu::Texture>) -> [u32; 2] {
+    let Some(pyramid) = pyramid else {
+        return [1; 2];
+    };
+    let level = (pyramid.mip_level_count() - 1).min(2);
+    [pyramid.width(), pyramid.height()].map(|size| (size >> level).max(1).div_ceil(8))
 }
 #[cfg(test)]
 mod tests;

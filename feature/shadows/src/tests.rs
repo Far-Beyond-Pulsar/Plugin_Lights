@@ -881,12 +881,54 @@ fn gpu_the_atlas_asks_for_the_suns_maps_only_for_transmissive_casters() {
     }
 }
 
-/// Runs the depth range reduction and the cascade matrices for one sun, with
-/// visible surfaces from 6 to 44 m and sky elsewhere. The splits and the four
-/// cascade matrices.
+/// The farthest and the nearest depth pyramids of a reversed-Z depth image.
+fn view_pyramids(gpu: &Gpu, size: [u32; 2], depths: &[f32]) -> [wgpu::Texture; 2] {
+    [f32::min as fn(f32, f32) -> f32, f32::max].map(|reduce| {
+        let levels = size[0].max(size[1]).ilog2() + 1;
+        let (mut texels, mut level, mut of) = (depths.to_vec(), depths.to_vec(), size);
+        for _ in 1..levels {
+            let next = of.map(|n| (n / 2).max(1));
+            let mut reduced = vec![None; (next[0] * next[1]) as usize];
+            for (i, &depth) in level.iter().enumerate() {
+                let (x, y) = (i as u32 % of[0], i as u32 / of[0]);
+                let to = (y / 2).min(next[1] - 1) * next[0] + (x / 2).min(next[0] - 1);
+                let cell: &mut Option<f32> = &mut reduced[to as usize];
+                *cell = Some(cell.map_or(depth, |held| reduce(held, depth)));
+            }
+            level = reduced.into_iter().map(Option::unwrap).collect();
+            texels.extend(&level);
+            of = next;
+        }
+        wgpu::util::DeviceExt::create_texture_with_data(
+            &gpu.device,
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("test HiZ"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&texels),
+        )
+    })
+}
+
+/// Runs the depth range reduction and the cascade matrices for one sun over a
+/// view's reversed-Z `depths` of `size`. The splits and the four cascade
+/// matrices.
 fn sun_cascades(
     gpu: &Gpu,
     camera: helio_core::GpuCameraUniforms,
+    (size, depths): ([u32; 2], &[f32]),
     sun_travel: glam::Vec3,
     media_reach: f32,
 ) -> ([f32; 4], [glam::Mat4; 4]) {
@@ -911,40 +953,8 @@ fn sun_cascades(
             media_reach,
         }),
     );
-    // A depth pyramid's coarse mip: reversed-Z, half surfaces and half sky.
-    let pyramid = |view_depth: f32| {
-        let texels: Vec<f32> = (0..16 * 9)
-            .map(|i| {
-                if i % 2 == 0 {
-                    camera.position_near[3] / view_depth
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        let texture = wgpu::util::DeviceExt::create_texture_with_data(
-            &gpu.device,
-            &gpu.queue,
-            &wgpu::TextureDescriptor {
-                label: Some("test HiZ"),
-                size: wgpu::Extent3d {
-                    width: 16,
-                    height: 9,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            bytemuck::cast_slice(&texels),
-        );
-        texture.create_view(&Default::default())
-    };
-    let (far, near) = (pyramid(40.0), pyramid(6.0));
+    let pyramids = view_pyramids(gpu, size, depths);
+    let [far, near] = pyramids.each_ref().map(|t| t.create_view(&Default::default()));
     let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
     let bounds = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("test depth bounds"),
@@ -955,13 +965,18 @@ fn sun_cascades(
             entry(2, gpu.pass.camera_buf.as_entire_binding()),
             entry(3, gpu.pass.depth_bounds_buf.as_entire_binding()),
             entry(4, gpu.pass.uniform_buf.as_entire_binding()),
+            entry(5, gpu.pass.view_range_buf.as_entire_binding()),
         ],
     });
     let mut e = gpu.device.create_command_encoder(&Default::default());
     {
         let mut pass = e.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&gpu.pass.depth_bounds_pipeline);
         pass.set_bind_group(0, &bounds, &[]);
+        let [measure, split] = &gpu.pass.depth_bounds_pipelines;
+        pass.set_pipeline(measure);
+        let [x, y] = view_range_groups(Some(&pyramids[0]));
+        pass.dispatch_workgroups(x, y, 1);
+        pass.set_pipeline(split);
         pass.dispatch_workgroups(1, 1, 1);
     }
     {
@@ -977,6 +992,55 @@ fn sun_cascades(
     let splits = faces[4].light_view_proj[..4].try_into().unwrap();
     let cascades = std::array::from_fn(|i| glam::Mat4::from_cols_array(&faces[i].light_view_proj));
     (splits, cascades)
+}
+
+/// A wide, level view over flat ground: the horizon's texels share their
+/// pyramid cells with the sky, and the view's corners are farther from the eye
+/// than they are deep. Every surface the view shows lies inside the last split,
+/// by its distance from the eye, which is what picks a cascade.
+#[test]
+fn gpu_the_cascades_reach_the_horizon_and_the_corners_of_the_view() {
+    let gpu = Gpu::new(1, 1);
+    let eye = glam::Vec3::new(0.0, 1.8, 0.0);
+    let (fov_y, near) = (70f32.to_radians(), 0.1);
+    // Odd halves on the way down: the last cells hold what is left over.
+    let size = [350u32, 150];
+    let aspect = size[0] as f32 / size[1] as f32;
+    let view = glam::camera::rh::view::look_to_mat4(eye, glam::Vec3::NEG_Z, glam::Vec3::Y);
+    let proj = helio_core::depth::perspective(fov_y, aspect, near);
+    let camera = helio_core::GpuCameraUniforms::new(
+        view,
+        proj,
+        eye,
+        near,
+        10_000.0,
+        0,
+        [0.0; 2],
+        proj * view,
+    );
+    let tan_y = (fov_y * 0.5).tan();
+    let mut farthest = 0.0f32;
+    let depths: Vec<f32> = (0..size[0] * size[1])
+        .map(|i| {
+            let (x, y) = (i % size[0], i / size[0]);
+            let across = ((x as f32 + 0.5) / size[0] as f32 * 2.0 - 1.0) * tan_y * aspect;
+            let down = ((y as f32 + 0.5) / size[1] as f32 * 2.0 - 1.0) * tan_y;
+            if down <= 0.0 {
+                return 0.0;
+            }
+            let depth = eye.y / down;
+            farthest = farthest.max(depth * glam::Vec3::new(across, down, 1.0).length());
+            near / depth
+        })
+        .collect();
+    let sun = glam::Vec3::new(0.3, -0.8, 0.2).normalize();
+    let (splits, _) = sun_cascades(&gpu, camera, (size, &depths), sun, 0.0);
+    // Past the farthest surface by the reduction's margin (1.1) and its
+    // lattice (an eighth), no more: the maps' texels are for what is seen.
+    assert!(
+        (farthest..farthest * 1.1 * 1.125).contains(&splits[3]),
+        "the last split of {splits:?}, the farthest surface at {farthest} m"
+    );
 }
 
 /// Pulsar-Native#2380's camera, looking up at a canopy with sky behind it: a
@@ -1033,6 +1097,15 @@ fn gpu_media_reach_keeps_sky_rays_inside_the_sun_cascades() {
         count
     };
 
+    // Leaves from 6 to 40 m with sky between them.
+    let depths: Vec<f32> = (0..16 * 9)
+        .map(|i| match i % 4 {
+            0 => near / 6.0,
+            2 => near / 40.0,
+            _ => 0.0,
+        })
+        .collect();
+    let leaves = ([16, 9], depths.as_slice());
     let (elevation, mut bare_total) = (38f32.to_radians(), 0);
     for azimuth in [35f32, 215.0, 270.0] {
         let azimuth = azimuth.to_radians();
@@ -1041,8 +1114,8 @@ fn gpu_media_reach_keeps_sky_rays_inside_the_sun_cascades() {
             elevation.sin(),
             -azimuth.cos() * elevation.cos(),
         );
-        let (bare, bare_cascades) = sun_cascades(&gpu, camera, -toward_sun, 0.0);
-        let (covered, cascades) = sun_cascades(&gpu, camera, -toward_sun, REACH);
+        let (bare, bare_cascades) = sun_cascades(&gpu, camera, leaves, -toward_sun, 0.0);
+        let (covered, cascades) = sun_cascades(&gpu, camera, leaves, -toward_sun, REACH);
         assert!(
             bare[3] < REACH,
             "the surfaces end before the medium: {bare:?}"
