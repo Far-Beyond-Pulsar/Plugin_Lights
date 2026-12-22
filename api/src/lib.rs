@@ -146,6 +146,7 @@ pub const SHADOW_LOOKUP_SNIPPET: helio_core::shader::ShaderSnippet =
 /// (the face of a light's maps that holds the point), `shadow_map_query_point`
 /// (the point slid toward the light by texels of that face) and
 /// `shadow_map_lit` (one comparison against the dynamic and the static
-/// atlases). Ray fog reads the maps through it.
+/// atlases), with `shadow_map_offset_point` for a slide in metres. Both fogs
+/// read the maps through it.
 pub const SHADOW_VISIBILITY_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use shadow_visibility", "shaders/shadow_visibility.wgsl");

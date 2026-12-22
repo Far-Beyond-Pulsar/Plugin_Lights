@@ -63,23 +63,79 @@ pub const fn shadow_matrices<T>() -> helio_core::ResourceKey<T> {
 /// renderer feature setting or shared via `BuildEnv::shared` by a feature
 /// preparer whose pass requires `SHADOW_ATLAS` even on the ray tier with
 /// `DirectQuality::Resampled`).
+///
+/// A reader that samples the maps in mid-air (a participating medium) also
+/// says how far from the eye it samples ([`Self::media_reader`]): the sun's
+/// cascades are otherwise fitted to the visible surfaces only, and every
+/// sample past the farthest of them would read as lit.
 #[derive(Clone, Default)]
-pub struct ShadowAtlasDemand(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct ShadowAtlasDemand {
+    demanded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// One entry a media reader, gone when its [`MediaReach`] is.
+    media_readers:
+        std::sync::Arc<std::sync::Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicU32>>>>,
+}
+
+/// The farthest a media reader's reach counts, metres: the surfaces' cascades
+/// end here too (`view_depth_bounds.wgsl`, `MAX_FAR`).
+pub const MAX_MEDIA_REACH: f32 = 2000.0;
+
+/// One medium's say in how far the sun's cascades reach
+/// ([`ShadowAtlasDemand::media_reader`]). It says so each frame, and zero while
+/// it has nothing to light, so an absent medium costs the cascades nothing.
+pub struct MediaReach(
+    /// The bits of an `f32`, metres.
+    std::sync::Arc<std::sync::atomic::AtomicU32>,
+);
+
+impl MediaReach {
+    /// The medium samples the maps `metres` from the eye this frame (0: not at all).
+    pub fn set(&self, metres: f32) {
+        let metres = if metres.is_finite() {
+            metres.clamp(0.0, MAX_MEDIA_REACH)
+        } else {
+            0.0
+        };
+        self.0
+            .store(metres.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 impl ShadowAtlasDemand {
     /// A demand that is already active (suitable for `RendererConfig::with_feature`).
     pub fn required() -> Self {
-        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-            true,
-        )))
+        let demand = Self::default();
+        demand.request();
+        demand
     }
 
     pub fn request(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.demanded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn is_demanded(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.demanded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A new media reader, asking for nothing until it sets a reach.
+    pub fn media_reader(&self) -> MediaReach {
+        let value = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut readers = self.media_readers.lock().unwrap_or_else(|e| e.into_inner());
+        readers.retain(|r| r.strong_count() > 0);
+        readers.push(std::sync::Arc::downgrade(&value));
+        MediaReach(value)
+    }
+
+    /// How far the sun's cascades must reach for the media this frame, metres:
+    /// the farthest any living reader set (0: none).
+    pub fn media_reach(&self) -> f32 {
+        let readers = self.media_readers.lock().unwrap_or_else(|e| e.into_inner());
+        readers
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|v| f32::from_bits(v.load(std::sync::atomic::Ordering::Relaxed)))
+            .fold(0.0, f32::max)
     }
 }
 
@@ -282,5 +338,30 @@ impl ShadowAtlasControl {
             textures_changed,
             triangles: s.triangles.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod media_reach_tests {
+    use super::*;
+
+    #[test]
+    fn the_farthest_living_reader_sets_the_reach() {
+        let demand = ShadowAtlasDemand::default();
+        assert_eq!(demand.media_reach(), 0.0);
+        let near = demand.media_reader();
+        let far = demand.clone().media_reader();
+        near.set(120.0);
+        far.set(1000.0);
+        assert_eq!(demand.media_reach(), 1000.0);
+        // A medium that went quiet, or a pass that was dropped, asks for nothing.
+        far.set(0.0);
+        assert_eq!(demand.media_reach(), 120.0);
+        drop(near);
+        assert_eq!(demand.media_reach(), 0.0);
+        far.set(f32::INFINITY);
+        assert_eq!(demand.media_reach(), 0.0);
+        far.set(20_000.0);
+        assert_eq!(demand.media_reach(), MAX_MEDIA_REACH);
     }
 }

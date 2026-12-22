@@ -27,6 +27,9 @@ pub const LIGHT_ZBIN_HEADER_WORDS: u32 = 16;
 pub const LIGHT_ZBIN_DIR_OFFSET: u32 = 16;
 /// Maximum directional lights stored in the z-bin header table.
 pub const LIGHT_ZBIN_DIR_CAPACITY: u32 = 32;
+/// The most local lights a frame's lists hold: the culler sizes them for no
+/// more, and no reader's loop over them runs past it.
+pub const LIGHT_ZBIN_MAX_LOCAL: u32 = 65_536;
 /// Word offset of the 64 `(min, max)` z-bin pairs inside [`LIGHT_ZBIN_DATA`].
 pub const LIGHT_ZBIN_BINS_OFFSET: u32 = LIGHT_ZBIN_DIR_OFFSET + LIGHT_ZBIN_DIR_CAPACITY;
 /// Total fixed prefix words before the dynamic sorted/mask/remapped sections.
@@ -60,4 +63,33 @@ pub fn zbin_stand_in(device: &wgpu::Device) -> wgpu::Buffer {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The readers' loops are bounded by the header: every count they walk is
+    /// clamped to the constants the culler sizes its lists by.
+    #[test]
+    fn the_readers_bounds_are_the_culler_s() {
+        let source = include_str!("shaders/light_zbins.wgsl");
+        for (name, value) in [
+            ("LIGHT_ZBIN_DIR_CAPACITY", LIGHT_ZBIN_DIR_CAPACITY),
+            ("LIGHT_ZBIN_MAX_LOCAL", LIGHT_ZBIN_MAX_LOCAL),
+        ] {
+            assert!(
+                source.contains(&format!("const {name}: u32 = {value}u;")),
+                "{name}"
+            );
+        }
+        for clamp in [
+            "min(light_zbin_data[3u], LIGHT_ZBIN_MAX_LOCAL / 32u)",
+            "min(light_zbin_data[4u], LIGHT_ZBIN_DIR_CAPACITY)",
+            "min(light_zbin_data[5u], LIGHT_ZBIN_MAX_LOCAL)",
+            "min(light_zbin_data[6u], LIGHT_ZBIN_MAX_LOCAL)",
+        ] {
+            assert!(source.contains(clamp), "{clamp}");
+        }
+    }
 }
