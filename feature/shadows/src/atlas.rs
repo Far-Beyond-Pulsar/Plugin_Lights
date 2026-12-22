@@ -183,7 +183,7 @@ pub struct ShadowAtlasPass {
     selected: Vec<ShadowFaceService>,
     static_work: bool,
     static_jobs: u32,
-    has_transmissive: bool,
+    pub(crate) has_transmissive: bool,
     active_spread_job: Option<ShadowSpreadJob>,
 
     // Reusable scratch
