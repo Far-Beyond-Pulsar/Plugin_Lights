@@ -36,19 +36,25 @@ fn shadow_map_face(light: GpuLight, p: vec3<f32>, eye: vec3<f32>) -> u32 {
     return light.shadow_index;
 }
 
-// `p` moved toward `light` by `texels` texels of face `face` at `p`, at least
-// `floor_m` metres: a point lying in or beside a caster compares against its
-// own depth and flips lit and shadowed by quantisation (acne stripes that
-// crawl as the sample lattice moves), and this keeps it out of the caster
-// without detaching the shaft from it.
-fn shadow_map_query_point(light: GpuLight, face: u32, p: vec3<f32>, texels: f32, floor_m: f32) -> vec3<f32> {
+// `p` moved toward `light` by `metres`: what a reader that sizes its own
+// offset (a froxel by its width) asks before it picks the face.
+fn shadow_map_offset_point(light: GpuLight, p: vec3<f32>, metres: f32) -> vec3<f32> {
     var toward: vec3<f32>;
     if light.light_type == LIGHT_DIRECTIONAL {
         toward = normalize(-light.direction_outer.xyz);
     } else {
         toward = normalize(light.position_range.xyz - p);
     }
-    return p + toward * max(texels * shadow_texel_world(face, p), floor_m);
+    return p + toward * metres;
+}
+
+// `p` moved toward `light` by `texels` texels of face `face` at `p`, at least
+// `floor_m` metres: a point lying in or beside a caster compares against its
+// own depth and flips lit and shadowed by quantisation (acne stripes that
+// crawl as the sample lattice moves), and this keeps it out of the caster
+// without detaching the shaft from it.
+fn shadow_map_query_point(light: GpuLight, face: u32, p: vec3<f32>, texels: f32, floor_m: f32) -> vec3<f32> {
+    return shadow_map_offset_point(light, p, max(texels * shadow_texel_world(face, p), floor_m));
 }
 
 // One comparison of the projected point against the dynamic casters' atlas and
