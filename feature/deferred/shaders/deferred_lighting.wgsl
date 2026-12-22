@@ -174,7 +174,8 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 // Extra surface data (Rgba16Float): roughness_aniso_x, roughness_aniso_y, aniso_rotation, numeric surface_flags
 @group(1) @binding(9) var gbuf_extra: texture_2d<f32>;
 // The sun's visibility at each pixel (the frame's `sun_visibility`: media's
-// shadow times the occluders' `directional_visibility`), x the
+// shadow times the occluders' `directional_visibility`, or the occluders'
+// alone where no sky combines them), x the
 // visibility and yzw the sun's direction it holds for; zero where none is
 // published.
 @group(1) @binding(10) var sun_visibility: texture_2d<f32>;
@@ -720,9 +721,16 @@ fn try_surface_debug(g: DeferredGeometry) -> DeferredDebug {
     return DeferredDebug(false, vec4<f32>(0.0));
 }
 
+// Whether `sun_seen` holds a term for light-list row `light_idx` (x), and the
+// term (y): the sky's sun, or without a sky the light it names by direction.
 fn sun_visibility_at(pix: vec2<i32>, light_idx: u32, sun_seen: vec4<f32>) -> vec2<f32> {
+    if dot(sun_seen.yzw, sun_seen.yzw) <= 0.5 { return vec2<f32>(0.0, 1.0); }
     let sky_sun_row_id = sky_frame.directional_light_count.y;
-    if sky_sun_row_id != 0u && sky_sun_row_id - 1u == light_idx && dot(sun_seen.yzw, sun_seen.yzw) > 0.5 {
+    var holds = sky_sun_row_id != 0u && sky_sun_row_id - 1u == light_idx;
+    if sky_sun_row_id == 0u && lights[light_idx].light_type == 0u {
+        holds = dot(normalize(sun_seen.yzw), normalize(-lights[light_idx].direction_outer.xyz)) > 0.99999;
+    }
+    if holds {
         return vec2<f32>(1.0, clamp(sun_seen.x, 0.0, 1.0));
     }
     return vec2<f32>(0.0, 1.0);

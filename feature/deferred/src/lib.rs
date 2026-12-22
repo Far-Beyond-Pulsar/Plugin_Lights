@@ -197,6 +197,8 @@ pub struct DeferredLightPass {
     /// 1×1 black Rgba16Float stand-ins for the indirect-specular layers
     /// (no coverage) and the sun's visibility.
     fallback_ssr_view: wgpu::TextureView,
+    /// The occluders' visibility array and its first layer, the sun's, alone.
+    occluded_sun: Option<(wgpu::TextureView, wgpu::TextureView)>,
     fallback_planar_view: wgpu::TextureView,
     fallback_direct_view: wgpu::TextureView,
     fallback_ies_view: wgpu::TextureView,
@@ -782,6 +784,7 @@ impl DeferredLightPass {
             fallback_reflection_captures,
             fallback_surface_view,
             fallback_ssr_view,
+            occluded_sun: None,
             fallback_planar_view,
             fallback_direct_view,
             fallback_ies_view,
@@ -1042,12 +1045,31 @@ impl RenderPass for DeferredLightPass {
                 helio_frame_api::gbuffer::EXTRA,
             ))
             .unwrap_or(&self.fallback_surface_view);
-        // The sun's cloud-combined visibility (`sun_visibility`) and the
-        // budgeted infinite lights' visibility array (`directional_visibility`).
+        // The sun's visibility: occluders' and media's together, or where no
+        // sky combines them (`SUN_VISIBILITY`'s contract) the occluders' own.
+        // With traced infinite lights the occluders' array is read beside
+        // their list instead, and may be smaller than the frame.
+        let occluders = ctx.registry.texture_binding(DIRECTIONAL_VISIBILITY);
+        if self.occluded_sun.as_ref().map(|(array, _)| array) != occluders {
+            self.occluded_sun = occluders.map(|array| {
+                let sun = array.texture().create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("DeferredLight Occluded Sun"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                (array.clone(), sun)
+            });
+        }
         let sun_visibility_view = ctx
             .registry
             .texture_binding(SUN_VISIBILITY)
+            .or_else(|| {
+                let (_, sun) = self.occluded_sun.as_ref()?;
+                (!self.sun_traced).then_some(sun)
+            })
             .unwrap_or(&self.fallback_ssr_view);
+        // The budgeted infinite lights' visibility array (`directional_visibility`).
         let directional_visibility_view = ctx
             .registry
             .texture_binding(DIRECTIONAL_VISIBILITY)
