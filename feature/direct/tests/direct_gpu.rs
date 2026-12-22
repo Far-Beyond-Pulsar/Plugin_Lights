@@ -1124,17 +1124,25 @@ fn the_sun_in_shadow_maps_is_shadowed_by_the_maps_and_by_what_draws_none() {
             assert!(start.elapsed() < GUARD, "no visibility was written");
             continue;
         };
+        // The layer is square, of the internal resolution (the upscaler's);
+        // its top quarter is the sky and the floor's far end.
+        let side = (layers[0].len() / 4).isqrt();
         let count = |columns: std::ops::Range<usize>, keep: fn(f32) -> bool| {
             let texels = layers[0].chunks(4).enumerate();
             texels
-                .filter(|(i, t)| columns.contains(&(i % SIZE as usize)) && keep(t[0]))
+                .filter(|(i, t)| {
+                    i / side >= side / 4 && columns.contains(&(i % side)) && keep(t[0])
+                })
                 .count()
         };
-        let half = SIZE as usize / 2;
+        let half = side / 2;
         let left_lit = count(0..half - 2, |v| v > 0.5);
         let right_dark = count(half + 2..2 * half, |v| v < 0.2);
         let right_lit = count(half + 2..2 * half, |v| v > 0.9);
-        if right_dark > 30 && right_lit > 500 && left_lit < 100 {
+        // Of a half's floor: the kind's shadow covers the left, and the
+        // box's a part of the right.
+        let texels = half * side * 3 / 4;
+        if right_dark * 64 > texels && right_lit * 4 > texels && left_lit * 20 < texels {
             break;
         }
         assert!(

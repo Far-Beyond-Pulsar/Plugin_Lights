@@ -1328,8 +1328,12 @@ mod tests {
             "direct_infinite_prepare",
             "direct_infinite_resolve",
         ] {
-            helio_core::shader::reflection::reflect_entry(&text, entry_name)
-                .unwrap_or_else(|e| panic!("{entry_name}: {e}"));
+            helio_core::shader::verify_entry_layout(
+                &text,
+                entry_name,
+                &[(0, &main_layout_entries())],
+            )
+            .unwrap_or_else(|e| panic!("{entry_name}: {e}"));
         }
 
         let pack_text = helio_core::shader::resolve_with(
@@ -1344,7 +1348,12 @@ mod tests {
         )
         .validate(&pack_mod)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&pack_text)));
-        helio_core::shader::reflection::reflect_entry(&pack_text, "direct_infinite_pack").unwrap();
+        helio_core::shader::verify_entry_layout(
+            &pack_text,
+            "direct_infinite_pack",
+            &[(0, &pack_layout_entries())],
+        )
+        .unwrap();
     }
 
     /// The packed layer multiplies what an earlier occluder published for the

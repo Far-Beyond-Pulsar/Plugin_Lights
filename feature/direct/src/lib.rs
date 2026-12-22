@@ -56,6 +56,7 @@ use helio_feature_api::{
 };
 use helio_frame_api::denoise::{self, Signal, TraceBlock};
 use helio_frame_api::history::{self, Need};
+use helio_frame_api::lighting::traced_specular::{self, TracedSpecular};
 use helio_frame_api::rays::light_samples::{
     self, LightBatch, LightEvaluation, ShaderResourceCounts,
 };
@@ -354,9 +355,9 @@ struct State {
     /// The frame's origin when the view last rendered, its eye then.
     origin: DVec3,
     eye: glam::Vec3,
-    /// Widest roughness traced by an indirect-specular layer (e.g. GI
-    /// reflections), or `0.0` when none is active.
-    traced_specular_roughness: f32,
+    /// The indirect-specular layer whose rays meet lights this pass samples
+    /// (e.g. GI's reflections; it may build after this pass).
+    traced_specular: TracedSpecular,
     stats: helio_core::FrameStats,
     stat: [helio_core::StatSlot; 2],
 }
@@ -448,6 +449,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
             entries.extend((3..9).map(|b| texture(b, float)));
             entries.extend([
                 storage(11, false),
+                storage(13, false),
                 storage(14, false),
                 storage(19, false),
                 storage(20, false),
@@ -498,7 +500,7 @@ impl State {
                 samplers: 0,
             },
         )?;
-        let traced_specular_roughness = helio_frame_api::lighting::traced_specular::roughness(env);
+        let traced_specular = traced_specular::of(env);
         let surface_met = light_samples::surface_met_samplers(env);
         let device = env.device;
         let stats = &env.stats;
@@ -518,7 +520,7 @@ impl State {
             ("DIRECT_SURFACE_MET", f64::from(surface_met)),
             (
                 "DIRECT_TRACED_SPECULAR_BLEND_FROM",
-                f64::from(helio_frame_api::lighting::traced_specular::BLEND_FROM),
+                f64::from(traced_specular::BLEND_FROM),
             ),
         ];
         let pipelines = std::array::from_fn(|i| {
@@ -584,7 +586,7 @@ impl State {
             cache: helio_core::gpu_cache::GpuCache::new(),
             origin: DVec3::ZERO,
             eye: glam::Vec3::ZERO,
-            traced_specular_roughness,
+            traced_specular,
             stats: env.stats.clone(),
         })
     }
@@ -660,7 +662,7 @@ impl State {
                 forward[2],
                 2.0 / (p[5].abs().max(1e-12) * size[1] as f32),
             ],
-            eye: [eye.x, eye.y, eye.z, self.traced_specular_roughness],
+            eye: [eye.x, eye.y, eye.z, self.traced_specular.roughness()],
             previous_eye: [
                 previous_eye.x,
                 previous_eye.y,
@@ -777,6 +779,7 @@ impl State {
                     view(7, sss),
                     view(8, extra),
                     entry(11, &buffers.reservoirs[buffers.latest]),
+                    entry(13, buffers.texels.as_ref()?),
                     entry(14, buffers.neighbours.as_ref()?),
                     entry(19, buffers.v2_rays.as_ref()?),
                     entry(20, buffers.v2_hits.as_ref()?),
@@ -1333,6 +1336,7 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
         denoise::filter(build, &names.specular)?;
         build.graph.set_member_gate(Some(sun_gate));
         infinite::build(build, &config)?;
+        light_samples::pixels_sampled(build.env).set();
         build
             .env
             .shared(helio_light_api::DirectBuilt::default)
@@ -1429,10 +1433,23 @@ mod tests {
             .unwrap();
         assert_eq!(u64::from(frame), FRAME_BYTES);
         assert_eq!(text.matches("@compute").count(), ENTRIES.len());
-        for entry in ENTRIES {
+        for (stage, entry) in ENTRIES.into_iter().enumerate() {
             assert!(text.contains(&format!("fn {entry}(")), "{entry}");
-            helio_core::shader::reflection::reflect_entry(&text, entry)
-                .unwrap_or_else(|e| panic!("{entry}: {e}"));
+            // Each stage's own layout holds what its entry reads (group 1 is
+            // the samplers' evaluation's).
+            let layout = layout_entries_for(stage);
+            for used in helio_core::shader::reflection::reflect_entry(&text, entry)
+                .unwrap_or_else(|e| panic!("{entry}: {e}"))
+                .iter()
+                .filter(|used| used.group == 0)
+            {
+                assert!(
+                    layout.iter().any(|e| e.binding == used.binding),
+                    "{entry} reads `{}` ({}), which its layout lacks",
+                    used.name,
+                    used.binding
+                );
+            }
         }
         assert!(text.contains(&format!(
             "const DIRECT_MAX_NEIGHBOURS: u32 = {MAX_NEIGHBOURS}u;"
