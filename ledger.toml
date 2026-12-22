@@ -162,7 +162,7 @@ status = "verified"
 [[buffer]]
 key = "scene_lights"
 producers = ["LightComponent"]
-consumers = ["helio-pass-deferred-light", "helio-pass-flare", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-light-cull", "helio-pass-light-sampler", "helio-pass-shadow-matrix", "helio-pass-transparent", "helio-pass-vg-shade", "helio-pass-volumetric-fog", "helio-pass-voxel-planet", "helio-pass-water-sim"]
+consumers = ["helio-pass-corona", "helio-pass-deferred-light", "helio-pass-flare", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-light-cull", "helio-pass-light-sampler", "helio-pass-neural-fluids", "helio-pass-neural-fog", "helio-pass-shadow-matrix", "helio-pass-transparent", "helio-pass-vg-shade", "helio-pass-volumetric-fog", "helio-pass-water-sim"]
 owner = "helio-scene-derivations scene join (execution output)"
 disposition = "keep: light rows are joined on the GPU from LightSourceRow and the owner transform/visibility; shadow-matrix assigns atlas slots in them (Phase 2)"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -184,7 +184,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-light-sampler"
 in_default_graph = false
-reads = ["scene_lights"]
+reads = ["lights_to_sample", "scene_lights"]
 owner = "helio-pass-light-sampler"
 disposition = "keep: the lights' sampler behind the frame's light samples (GI's hits, the reference path tracer); reads scene_lights, the scene join's output"
 target_contract = "r2; rendering.md section 4"
@@ -194,7 +194,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-light-cull"
 in_default_graph = false
-reads = ["billboard_instances", "directional_lights", "scene_lights"]
+reads = ["billboard_instances", "directional_lights", "lights_to_sample", "scene_lights"]
 owner = "helio-presets (mapping); helio-pass-light-cull (algorithm)"
 disposition = "keep: reads scene_lights, the scene join's output from each LightComponent's derived LightSourceRow and its owner transform (Phases 2 and 4)"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -285,3 +285,23 @@ disposition = "standalone-host row: linked into the editor only by the meshes ed
 target_contract = "Phase 4; plugin-migration.md (host rows for standalone hosts)"
 test = "plugins/vendor/meshes/snapshot (thumbnails); plugins/vendor/meshes/editor thumbnails"
 status = "verified"
+
+[[buffer]]
+key = "lights_to_sample"
+producers = []
+consumers = ["helio-pass-light-cull", "helio-pass-light-sampler"]
+owner = "helio_light_api (LIGHTS_TO_SAMPLE)"
+disposition = "keep: one row derived with the directional lights, non-zero while the light list holds what only sampled lighting can shade"
+target_contract = "Phase 3; .agents/PLUGIN_API_REFACTOR_PLAN.md section 14"
+test = "none: no named test covers this row yet"
+status = "unverified"
+
+[[pass]]
+crate = "helio-pass-light-direct"
+in_default_graph = false
+reads = ["directional_lights"]
+owner = "helio-pass-light-direct"
+disposition = "keep: direct light from every local light and emitter over the frame's light contract (ReSTIR DI)"
+target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
+test = "plugins/vendor/lights/feature/direct/tests/direct_gpu.rs"
+status = "unverified"
