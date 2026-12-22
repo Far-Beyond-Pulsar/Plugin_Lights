@@ -1263,8 +1263,10 @@ impl RenderPass for DeferredLightPass {
                 .registry
                 .buffer_binding(DIRECTIONAL_VISIBILITY_LIGHTS)
                 .is_some();
-        helio_core::upload::write_buffer(
-            ctx.queue,
+        // With the frame's uploads, after `prepare`'s globals: a queue write
+        // lands before them, which would put its 0 back (`fs_main` would then
+        // light the listed lights that `fs_infinite` adds).
+        ctx.write_buffer(
             &self.globals_buf,
             std::mem::offset_of!(DeferredGlobals, infinite_separate) as u64,
             bytemuck::bytes_of(&u32::from(draw_infinite)),
