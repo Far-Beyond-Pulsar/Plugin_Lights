@@ -6,8 +6,8 @@
 use helio_settings::{choice, integer, pick, toggle, Group, Resolved};
 
 /// What the direct pass built into the graph (`None`: nothing), shared via
-/// `BuildEnv::shared` with the passes after it. Either way it owns the
-/// infinite lights' `DIRECTIONAL_VISIBILITY`, so `SunRayPass` builds nothing;
+/// `BuildEnv::shared` with the passes round it. Either way it owns the
+/// infinite lights' `DIRECTIONAL_VISIBILITY`, the sun's shadow on surfaces;
 /// with `Resampled` the lighting composites its signals, with `Analytic` it
 /// shades the local lights in closed form. This is not the setting: the tier
 /// without ray queries builds `Analytic` whichever is set.

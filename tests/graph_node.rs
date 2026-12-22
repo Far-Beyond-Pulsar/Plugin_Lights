@@ -241,7 +241,9 @@ fn the_graph_builds_the_passes_and_enabled_bypasses_them() {
         // By default the shadow views are built only where the sun has no
         // ray queries to be traced with.
         let (device, _) = device().expect("the same adapter");
-        let traced = SunMode::Rays.traces(&device);
+        let traced = device
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
         let by_default: Vec<_> = case
             .passes
             .iter()

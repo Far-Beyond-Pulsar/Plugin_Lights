@@ -225,7 +225,7 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     // opaque surfaces with tilted shading normals (sloped terrain steps, normal
     // maps) must always offset strictly outward along `n_geo`.
     let face = select(n_geo, -n_geo, two_sided && dot(wi, n_geo) < 0.0);
-    let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_ALL), inf.info.w);
+    let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_SURFACES), inf.info.w);
     inf_rays[row] = SceneRay(at.xyz + face * off, DIRECT_INF_FAR_REACH, wi, cone);
     inf_hits[row] = scene_occlusion_ask(lid, SCENE_ORIGIN_SURFACE);
     inf_meta[row] = vec4<f32>(1.0, 1.0, 0.0, 2.0);

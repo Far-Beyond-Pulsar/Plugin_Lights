@@ -1094,6 +1094,56 @@ fn without_ray_queries_a_software_traced_kind_shadows_the_sun() {
     );
 }
 
+/// With the sun in its shadow maps, on a device with ray queries, the direct
+/// pass's own visibility holds the maps' shadow: of a box no acceleration
+/// structure was built for, so nothing but the maps can know of it. A kind
+/// that draws no shadow map (it stops every ray left of x = 0) still shadows.
+#[test]
+fn the_sun_in_shadow_maps_is_shadowed_by_the_maps_and_by_what_draws_none() {
+    let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+        .with_hardware_ray_queries(true)
+        .with_feature(helio_light_api::ShadowSettings {
+            sun_mode: helio_light_api::SunMode::Maps,
+            ..Default::default()
+        });
+    let traced = helio_feature_api::FeatureSet::new().with(SoftwareTracedKind);
+    let Some(mut run) = Run::with_features(config, &traced, |world| {
+        room(world);
+        // The box's shadow falls to the right.
+        let mut sun = directional_sun(Vec3::new(0.8, -1.0, 0.15), 6.0, 0.01);
+        sun.shadow_index = 0;
+        light(world, sun);
+    }) else {
+        return;
+    };
+    run.rays_held = true;
+    let start = Instant::now();
+    loop {
+        run.frame();
+        let Some((_, layers)) = run.directional_visibility() else {
+            assert!(start.elapsed() < GUARD, "no visibility was written");
+            continue;
+        };
+        let count = |columns: std::ops::Range<usize>, keep: fn(f32) -> bool| {
+            let texels = layers[0].chunks(4).enumerate();
+            texels
+                .filter(|(i, t)| columns.contains(&(i % SIZE as usize)) && keep(t[0]))
+                .count()
+        };
+        let half = SIZE as usize / 2;
+        let left_lit = count(0..half - 2, |v| v > 0.5);
+        let right_dark = count(half + 2..2 * half, |v| v < 0.2);
+        let right_lit = count(half + 2..2 * half, |v| v > 0.9);
+        if right_dark > 30 && right_lit > 500 && left_lit < 100 {
+            break;
+        }
+        assert!(
+            start.elapsed() < GUARD,
+            "left lit {left_lit}, right dark {right_dark}, right lit {right_lit}"
+        );
+    }
+}
+
 /// The closed form marches a traced sun's contact shadow, the only shadow of
 /// what no ray tests (grass; here a box the ray structures do not hold), and
 /// the light's switch turns it off. Where the closed form stands in for the

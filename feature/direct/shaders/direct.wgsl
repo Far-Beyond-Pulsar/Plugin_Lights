@@ -314,7 +314,7 @@ fn visibility_row_parts(x: vec3<f32>, from_face: Leaves, width: f32, light: u32,
     let off = scene_surface_offset(x, width);
     let face = select(from_face.n, -from_face.n, from_face.both_sides && dot(dir, from_face.n) < 0.0);
     let reach = select(max(distance - 2.0 * off, 1e-4), DIRECT_FAR_REACH, distance >= LIGHT_SAMPLE_FAR);
-    let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_ALL), direct.info.w);
+    let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_SURFACES), direct.info.w);
     return VisibilityRow(SceneRay(x + face * off, reach, dir, cone), scene_occlusion_ask(light, SCENE_ORIGIN_SURFACE));
 }
 

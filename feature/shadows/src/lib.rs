@@ -6,7 +6,6 @@ pub mod atlas_tracer;
 pub mod feature;
 mod material_refresh;
 pub mod sun_page_requests;
-pub mod sun_rays;
 pub use atlas::{ShadowAtlasPass, ShadowAtlasRetirePass};
 pub use feature::{shadow_atlas_needed, ShadowViewsFeature};
 // The lights' contract (matrices, budget, settings, flags) is the api's.
@@ -33,21 +32,6 @@ struct CasterParams {
     camera: [f32; 4],
     tuning: [f32; 4],
 }
-/// Whether rays shadow the sun this frame, shared by the sun ray pass (which
-/// sets it before any pass prepares) and the allocator. False without a ray
-/// pass in the graph, so the maps are then drawn as ever.
-#[derive(Clone, Default)]
-pub struct SunTraced(std::sync::Arc<std::sync::atomic::AtomicBool>);
-
-impl SunTraced {
-    pub fn set(&self, traced: bool) {
-        self.0.store(traced, std::sync::atomic::Ordering::Relaxed);
-    }
-    pub fn get(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
 /// Minimum frames between residency solves. The solve is cheap now and a
 /// longer gap only delays new lights getting their maps (shadow pop-in); the
 /// readback in flight already bounds the rate.
@@ -88,7 +72,7 @@ pub struct ShadowMatrixPass {
     /// `DIRECTIONAL_LIGHTS` as the allocator binds it (zeros until published).
     bound_sun: wgpu::Buffer,
     /// Set by the sun ray pass each frame it traces the sun.
-    sun_traced: SunTraced,
+    direct: DirectBuilt,
     /// The primary sun was given no maps by the last solve asked for.
     sun_skipped: bool,
     /// Whether any sun cascade is read this frame (the depth range is reduced).
@@ -404,7 +388,7 @@ impl ShadowMatrixPass {
             shadow_hashes_buf: hashes.clone(),
             bound_lights: lights.clone(),
             bound_sun: no_sun,
-            sun_traced: SunTraced::default(),
+            direct: DirectBuilt::default(),
             sun_skipped: false,
             cascades_live: true,
             shadow_atlas_size: atlas_size,
@@ -440,9 +424,10 @@ impl ShadowMatrixPass {
             selected_height: 0,
         }
     }
-    /// Shares the flag the sun ray pass sets while it traces the sun.
-    pub fn with_sun_traced(mut self, traced: SunTraced) -> Self {
-        self.sun_traced = traced;
+    /// Shares what the direct pass built: where it did, the sun's shadow is its
+    /// visibility, not a lookup in the maps, and only a frame demand keeps them.
+    pub fn with_direct(mut self, direct: DirectBuilt) -> Self {
+        self.direct = direct;
         self
     }
     pub fn with_budget(mut self, budget: ShadowBudget) -> Self {
@@ -671,9 +656,9 @@ impl RenderPass for ShadowMatrixPass {
             self.caster_bind_group = self.allocation_bindings(ctx.device);
             self.rebuild = true;
         }
-        // Skipped only on positive evidence: rays trace the sun and the
+        // Skipped only on positive evidence: the direct pass has the sun and the
         // frame's demands, which this graph collected, do not name its maps.
-        let skip = self.sun_traced.get()
+        let skip = self.direct.get().is_some()
             && sun.is_some()
             && !helio_core::is_demanded(ctx.registry, helio_light_api::SUN_SHADOW_MAPS);
         if skip != self.sun_skipped {

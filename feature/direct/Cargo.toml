@@ -7,6 +7,8 @@ license = "MPL-2.0"
 
 [dependencies]
 helio-light-api = { workspace = true }
+# The canopy's cover grid, which dims the sun past the traced crowns.
+helio-mesh-api = { workspace = true }
 helio-frame-api = { workspace = true }
 helio-feature-api = { workspace = true }
 helio-core = { workspace = true }
@@ -24,6 +26,5 @@ helio = { workspace = true }
 helio-presets = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
 helio-light-host = { workspace = true }
-helio-mesh-api = { workspace = true }
 helio-mesh-host = { workspace = true }
 pulsar_scenedb = { workspace = true }

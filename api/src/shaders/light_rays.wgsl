@@ -14,6 +14,6 @@ fn light_shadow_ray(light: GpuLight, arrival: LightIncidence, origin: vec3<f32>,
     let kind = light_shape(light);
     let inside = select(0.0, light.shape.y, kind == LIGHT_SHAPE_SPHERE || kind == LIGHT_SHAPE_TUBE);
     let reach = select(max(arrival.distance - inside - gap, 0.0), LIGHT_RAY_FAR, light.light_type == LIGHT_DIRECTIONAL);
-    let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_ALL), scene_space_of_slot(light_space(light)));
+    let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_SURFACES), scene_space_of_slot(light_space(light)));
     return SceneRay(origin, reach, arrival.L, cone);
 }

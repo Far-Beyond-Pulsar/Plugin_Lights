@@ -37,29 +37,6 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::rays::RAY_TRANSMISSION_SNIPPET,
 ];
 
-/// The sun's rays as the pass composes them (`sun_rays::shader_source`): the
-/// cut-outs' alpha in front, the meshes' cut-out test, both texture binding
-/// tiers.
-#[test]
-fn the_sun_rays_shader_validates_as_composed() {
-    for mode in [
-        helio_mats::MaterialBindingMode::BindingArray,
-        helio_mats::MaterialBindingMode::Expanded,
-    ] {
-        let binding = helio_mats::MaterialBindingConfig {
-            mode,
-            max_textures: 4,
-        };
-        validate(
-            &format!("sun rays ({mode:?})"),
-            &helio_core::shader::resolve_with(
-                &crate::sun_rays::shader_source(binding),
-                &crate::sun_rays::SNIPPETS,
-            ),
-        );
-    }
-}
-
 /// The lights' shadow shaders as their passes build them. (What casts into
 /// the views, the meshes' shadow passes, and what samples them, fog,
 /// validate in their own crates.)
@@ -85,7 +62,7 @@ fn production_shadow_shaders_validate() {
     }
 }
 
-/// Every reader that builds a `ShadowLight`, and the sun's rays, take the
+/// Every reader that builds a `ShadowLight` takes the
 /// light's size from the one rule (`light_shadow_size`), so a sun's penumbra
 /// is as wide in the deferred and forward lookups as traced.
 #[test]
@@ -107,7 +84,6 @@ fn every_shadow_light_takes_its_penumbra_from_one_rule() {
     }
     assert_eq!(seen, 2);
     let filter = include_str!("../../../api/src/shaders/shadow_filter.wgsl");
-    assert!(include_str!("../shaders/sun_rays.wgsl").contains("light_shadow_size(light)"));
     // The disk path is the quality's own taps, not its own constants.
     assert!(filter.contains("shadow_config.pcss_blocker_samples"));
     assert!(filter.contains("shadow_config.pcss_filter_samples"));
@@ -803,23 +779,6 @@ fn gpu_a_traced_sun_nobody_samples_takes_no_faces() {
     assert_eq!(owners(&gpu.run(&rows, &skipped)), [0, 1, 2]);
 }
 
-/// The far canopy dimming of the sun reads the cover grid bilinearly between
-/// cell centres (one nearest cell was a hard-edged block per grid cell).
-#[test]
-fn far_sun_reads_the_cover_grid_bilinearly() {
-    let source = include_str!("../shaders/sun_rays.wgsl");
-    let body = source
-        .split("fn far_sun(")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}\n").next())
-        .expect("far_sun present");
-    assert!(body.contains("for (var k = 0; k < 4; k++)"), "four taps, bounded");
-    assert!(
-        !body.contains("canopy_cover[1u + u32(c.y) * side + u32(c.x)]"),
-        "no single nearest-cell read"
-    );
-}
-
 /// Calls `with` with the context of a frame that has a sun, whose graph collected
 /// `demands` (`None`: a host that collects none).
 fn frame<R>(
@@ -871,29 +830,30 @@ fn frame<R>(
     })
 }
 
-/// The sun's maps are skipped only on positive evidence: rays trace the sun, and the
+/// The sun's maps are skipped only on positive evidence: the direct pass has the sun, and the
 /// frame's demands were collected and do not name its maps. With them the cascades, so
 /// the nearest pyramid that places them, are not asked for.
 #[test]
-fn gpu_the_suns_maps_follow_the_frames_demands_only_while_rays_trace_it() {
+fn gpu_the_suns_maps_follow_the_frames_demands_only_with_the_direct_pass() {
     let Gpu { device, queue, mut pass, .. } = Gpu::new(64, 8);
-    let traced = SunTraced::default();
-    pass.sun_traced = traced.clone();
     let nobody = helio_core::FrameDemands::default();
     let mut other = helio_core::FrameDemands::default();
     other.demand(helio_light_api::SHADOW_ATLAS);
     let mut fog = helio_core::FrameDemands::default();
     fog.demand(helio_light_api::SUN_SHADOW_MAPS);
-    for (rays, demands, drawn, why) in [
-        (false, Some(&nobody), true, "maps shadow the sun"),
-        (true, Some(&nobody), false, "rays do, and nobody samples the maps"),
+    for (built, demands, drawn, why) in [
+        (false, Some(&nobody), true, "no direct pass: maps shadow the sun"),
+        (true, Some(&nobody), false, "its visibility does, and nobody samples the maps"),
         (true, Some(&other), false, "another resource is not a demand for them"),
         (true, Some(&fog), true, "a consumer asks for them"),
         (true, Some(&nobody), false, "it stopped asking"),
         (true, None, true, "no demands were collected"),
-        (false, Some(&nobody), true, "rays stopped"),
+        (false, Some(&nobody), true, "no direct pass again"),
     ] {
-        traced.set(rays);
+        pass.direct = DirectBuilt::default();
+        if built {
+            pass.direct.set(helio_light_api::DirectQuality::Resampled);
+        }
         let asked = frame(&device, &queue, demands, |ctx| {
             pass.prepare(ctx).unwrap();
             let mut asked = helio_core::FrameDemands::default();

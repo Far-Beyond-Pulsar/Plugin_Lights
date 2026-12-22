@@ -116,7 +116,6 @@ impl Feature for ShadowViewsFeature {
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.occlusion_tracer(crate::atlas_tracer::tracer());
-        registrar.node(crate::sun_rays::node());
         // Hot reload swaps the matrix pass, atlas pass, and retire pass with
         // every pass sharing the dirty flags / buffers.
         registrar.swap_shares::<LightDirtyFlags, ShadowMatrixPass>();
@@ -165,7 +164,10 @@ impl Feature for ShadowViewsFeature {
                         usage: wgpu::BufferUsages::STORAGE,
                         mapped_at_creation: false,
                     });
-                    let traced = build.env.shared(crate::SunTraced::default).clone();
+                    let direct = build
+                        .env
+                        .shared(helio_light_api::DirectBuilt::default)
+                        .clone();
                     build.graph.add_pass(Box::new(
                         ShadowMatrixPass::new(
                             device,
@@ -177,7 +179,7 @@ impl Feature for ShadowViewsFeature {
                             atlas_size,
                         )
                         .with_budget(budget)
-                        .with_sun_traced(traced),
+                        .with_direct(direct),
                     ));
                     build.env.shared(|| dirty);
                     build.env.shared(|| dirty_buffers);
