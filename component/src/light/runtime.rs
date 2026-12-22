@@ -1,6 +1,6 @@
 use engine_class_derive::world_component;
 
-use super::LightComponent;
+use super::{LightComponent, LightType};
 
 /// `LightComponent`'s JSON boundary decoder. Levels authored before the
 /// sub-props migration store the flat property shape the editor once used
@@ -27,9 +27,29 @@ fn decode_light_component(data: &serde_json::Value) -> Result<LightComponent, St
 #[world_component(decode = decode_light_component)]
 impl LightComponent {}
 
+impl LightComponent {
+    /// How far a light matters around its object, for a level that streams
+    /// (`ClassSpec::streams`). A directional light reaches everything, so it
+    /// stays in the world.
+    pub fn streaming_reach(light: &dyn std::any::Any) -> Option<f32> {
+        let light = light.downcast_ref::<Self>()?;
+        (light.general.light_type != LightType::Directional).then_some(light.attenuation.range)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_directional_light_reaches_everything_and_others_their_range() {
+        let mut light = LightComponent::default();
+        light.attenuation.range = 12.0;
+        assert_eq!(LightComponent::streaming_reach(&light), Some(12.0));
+        light.general.light_type = LightType::Directional;
+        assert_eq!(LightComponent::streaming_reach(&light), None);
+        assert_eq!(LightComponent::streaming_reach(&0_u32), None);
+    }
 
     #[test]
     fn decodes_the_nested_shape() {
