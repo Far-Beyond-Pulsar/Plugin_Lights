@@ -182,6 +182,20 @@ pub enum SunMode {
     Rays,
 }
 
+impl SunMode {
+    /// Whether the surfaces of a graph built on `device` take the sun's
+    /// shadow from rays, not from its maps: the mode asks for rays and the
+    /// device has ray queries. A caster that both answers rays and draws into
+    /// the maps asks this, so that no surface counts it twice.
+    pub fn traces(self, device: &wgpu::Device) -> bool {
+        self == Self::Rays
+            && device
+                .features()
+                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            && device.limits().max_tlas_instance_count > 0
+    }
+}
+
 impl Default for ShadowSettings {
     fn default() -> Self {
         Self {
