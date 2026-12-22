@@ -22,7 +22,8 @@ struct BoundsParams {
     light_count: u32,
     shadow_atlas_size: u32,
     split_hold: u32,
-    _pad: u32,
+    /// How far from the eye media sample the maps, m (0: none do).
+    media_reach: f32,
 }
 @group(0) @binding(4) var<uniform> bounds_params: BoundsParams;
 
@@ -137,6 +138,13 @@ fn reduce_view_depth(@builtin(local_invocation_id) lid: vec3<u32>) {
             d_far = max(d_far, d_near + MIN_SPAN);
             depth_bounds[1] = vec4<f32>(d_near, d_far, 0.0, 0.0);
         }
-        depth_bounds[0] = pssm_splits(d_near, d_far);
+        // The range above is the visible surfaces'. A medium samples the maps
+        // in mid-air past the farthest of them (rays against the sky), and
+        // outside every cascade reads as lit, with a straight edge where the
+        // ray leaves the last one's box. Only the last split is raised, so the
+        // nearer cascades keep the surfaces' resolution.
+        var splits = pssm_splits(d_near, d_far);
+        splits.w = max(splits.w, bounds_params.media_reach);
+        depth_bounds[0] = splits;
     }
 }
