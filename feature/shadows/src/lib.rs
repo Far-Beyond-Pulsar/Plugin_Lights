@@ -18,7 +18,8 @@ struct ShadowMatrixUniforms {
     shadow_atlas_size: u32,
     /// `ShadowBudget::cascade_split_hold` (`view_depth_bounds.wgsl`).
     split_hold: u32,
-    _pad: u32,
+    /// `ShadowAtlasDemand::media_reach`, metres (`view_depth_bounds.wgsl`).
+    media_reach: f32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -71,8 +72,10 @@ pub struct ShadowMatrixPass {
     bound_lights: wgpu::Buffer,
     /// `DIRECTIONAL_LIGHTS` as the allocator binds it (zeros until published).
     bound_sun: wgpu::Buffer,
-    /// Set by the sun ray pass each frame it traces the sun.
+    /// Set where the direct pass was built: it traces the sun for itself.
     direct: DirectBuilt,
+    /// How far mid-air readers of the maps sample, asked for at build.
+    demand: ShadowAtlasDemand,
     /// The primary sun was given no maps by the last solve asked for.
     sun_skipped: bool,
     /// Whether any sun cascade is read this frame (the depth range is reduced).
@@ -389,6 +392,7 @@ impl ShadowMatrixPass {
             bound_lights: lights.clone(),
             bound_sun: no_sun,
             direct: DirectBuilt::default(),
+            demand: ShadowAtlasDemand::default(),
             sun_skipped: false,
             cascades_live: true,
             shadow_atlas_size: atlas_size,
@@ -428,6 +432,11 @@ impl ShadowMatrixPass {
     /// visibility, not a lookup in the maps, and only a frame demand keeps them.
     pub fn with_direct(mut self, direct: DirectBuilt) -> Self {
         self.direct = direct;
+        self
+    }
+    /// The graph's atlas demand: its media reach floors the last cascade split.
+    pub fn with_demand(mut self, demand: ShadowAtlasDemand) -> Self {
+        self.demand = demand;
         self
     }
     pub fn with_budget(mut self, budget: ShadowBudget) -> Self {
@@ -826,7 +835,7 @@ impl RenderPass for ShadowMatrixPass {
                 light_count: self.rows,
                 shadow_atlas_size: self.shadow_atlas_size,
                 split_hold: self.budget.cascade_split_hold,
-                _pad: 0,
+                media_reach: self.demand.media_reach(),
             }),
         );
         self.frame += 1;

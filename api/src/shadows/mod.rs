@@ -63,23 +63,47 @@ pub const fn shadow_matrices<T>() -> helio_core::ResourceKey<T> {
 /// renderer feature setting or shared via `BuildEnv::shared` by a feature
 /// preparer whose pass requires `SHADOW_ATLAS` even on the ray tier with
 /// `DirectQuality::Resampled`).
+///
+/// A reader that samples the maps in mid-air (a participating medium) also
+/// says how far from the eye it samples ([`Self::cover_media`]): the sun's
+/// cascades are otherwise fitted to the visible surfaces only, and every
+/// sample past the farthest of them would read as lit.
 #[derive(Clone, Default)]
-pub struct ShadowAtlasDemand(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct ShadowAtlasDemand {
+    demanded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The bits of an `f32`, metres. Non-negative floats order as their bits.
+    media_reach: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
 
 impl ShadowAtlasDemand {
     /// A demand that is already active (suitable for `RendererConfig::with_feature`).
     pub fn required() -> Self {
-        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-            true,
-        )))
+        let demand = Self::default();
+        demand.request();
+        demand
     }
 
     pub fn request(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.demanded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn is_demanded(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.demanded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Asks the sun's cascades to reach at least `metres` from the eye, for a
+    /// medium that samples them that far. The farthest asker wins.
+    pub fn cover_media(&self, metres: f32) {
+        if metres.is_finite() && metres > 0.0 {
+            self.media_reach
+                .fetch_max(metres.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The farthest [`Self::cover_media`] asked for, metres (0: none).
+    pub fn media_reach(&self) -> f32 {
+        f32::from_bits(self.media_reach.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 

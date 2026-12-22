@@ -168,6 +168,7 @@ impl Feature for ShadowViewsFeature {
                         .env
                         .shared(helio_light_api::DirectBuilt::default)
                         .clone();
+                    let demand = build.env.shared(ShadowAtlasDemand::default).clone();
                     build.graph.add_pass(Box::new(
                         ShadowMatrixPass::new(
                             device,
@@ -179,7 +180,8 @@ impl Feature for ShadowViewsFeature {
                             atlas_size,
                         )
                         .with_budget(budget)
-                        .with_direct(direct),
+                        .with_direct(direct)
+                        .with_demand(demand),
                     ));
                     build.env.shared(|| dirty);
                     build.env.shared(|| dirty_buffers);

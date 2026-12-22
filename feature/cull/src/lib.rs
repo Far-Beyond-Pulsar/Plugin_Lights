@@ -30,7 +30,6 @@ use pulsar_scenedb::gpu::BufferKey;
 #[cfg(test)]
 mod tests;
 
-const MAX_ZBIN_LOCAL_CAP: u32 = 65_536;
 const MIN_ZBIN_LOCAL_CAP: u32 = 256;
 const DEFAULT_Z_FAR: f32 = 4096.0;
 const VISIBLE_LIGHT_BYTES: u64 = 16;
@@ -83,7 +82,7 @@ impl BufferLayout {
         let budget_bytes = MAX_ZBIN_TARGET_BYTES.min((max_binding_bytes / 2).max(1024 * 1024));
         let mut max_local = requested_rows
             .next_power_of_two()
-            .clamp(MIN_ZBIN_LOCAL_CAP, MAX_ZBIN_LOCAL_CAP);
+            .clamp(MIN_ZBIN_LOCAL_CAP, LIGHT_ZBIN_MAX_LOCAL);
         loop {
             let words_per_tile = max_local.div_ceil(32);
             let mut fit = None;
