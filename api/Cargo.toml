@@ -17,6 +17,7 @@ host-rows = ["dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pulsar_re
 [dependencies]
 bytemuck = { workspace = true, features = ["derive"] }
 helio-core = { workspace = true }
+helio-feature-api = { workspace = true }
 helio-settings = { workspace = true }
 pulsar_scenedb = { workspace = true }
 wgpu = { workspace = true }

@@ -359,7 +359,7 @@ fn surface_plane_normal(pix: vec2<i32>, world_pos: vec3<f32>, eye: vec3<f32>, fa
 // The lights' filtering (`//!use shadow_filter`) from this view's eye and cascades.
 fn shadow_light(light_idx: u32) -> ShadowLight {
     let light = lights[light_idx];
-    return ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type, shadow_light_size(light.light_type, light.inner_angle, light.shape));
+    return ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type, light_shadow_size(light));
 }
 fn light_transmittance(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     if !ENABLE_SHADOWS { return vec3<f32>(1.0); }
@@ -1218,7 +1218,7 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
         let dd1 = textureLoad(direct_diffuse_1, dd_pix, 0);
         let dd = denoise_irradiance(dd0, dd1, surface.normal);
         let ds = textureLoad(direct_specular_0, ds_pix, 0).rgb;
-        Lo = (dd / BSDF_PI) * diffuse_ref + ds * spec_albedo;
+        Lo = (dd / BSDF_PI) * bsdf_body_reflectance(lit) + ds * spec_albedo;
         // Restore local-light sheen and clearcoat contributions from the
         // irradiance signal's dominant incoming direction (`dd1.xyz`).
         if (g.has_sheen || g.has_coat) && dot(dd1.xyz, dd1.xyz) > 1e-10 {

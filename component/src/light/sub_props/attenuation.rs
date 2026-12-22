@@ -20,7 +20,8 @@ pub struct AttenuationLightProps {
     /// the angular radius of its disk in degrees (the sun is 0.27), which sizes
     /// its shadow's penumbra (widening with the distance from the caster,
     /// `shadow_softness` scales it); 0 is the real sun's 0.27 degrees
-    /// (`shadow_softness` 0 is a hard edge).
+    /// (`shadow_softness` 0 is a hard edge). A sun that shows its Emitter Disk
+    /// is as wide as the disk instead.
     #[property(min = 0.0, max = 100.0, step = 0.01, category = "Attenuation")]
     #[gpu]
     pub source_radius: f32,

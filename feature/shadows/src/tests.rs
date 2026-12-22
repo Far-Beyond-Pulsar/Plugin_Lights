@@ -85,8 +85,9 @@ fn production_shadow_shaders_validate() {
     }
 }
 
-/// Every reader that builds a `ShadowLight` takes the disk's size from the
-/// one rule (`sun_penumbra`), so the deferred and forward lookups agree.
+/// Every reader that builds a `ShadowLight`, and the sun's rays, take the
+/// light's size from the one rule (`light_shadow_size`), so a sun's penumbra
+/// is as wide in the deferred and forward lookups as traced.
 #[test]
 fn every_shadow_light_takes_its_penumbra_from_one_rule() {
     let lights = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -101,18 +102,12 @@ fn every_shadow_light_takes_its_penumbra_from_one_rule() {
                 continue;
             }
             seen += 1;
-            assert!(
-                line.contains(
-                    "shadow_light_size(light.light_type, light.inner_angle, light.shape)"
-                ),
-                "{path}: {line}"
-            );
+            assert!(line.contains("light_shadow_size(light)"), "{path}: {line}");
         }
     }
     assert_eq!(seen, 2);
     let filter = include_str!("../../../api/src/shaders/shadow_filter.wgsl");
-    assert!(filter
-        .contains("fn shadow_light_size(light_type: u32, inner_angle: f32, shape: vec4<f32>)"));
+    assert!(include_str!("../shaders/sun_rays.wgsl").contains("light_shadow_size(light)"));
     // The disk path is the quality's own taps, not its own constants.
     assert!(filter.contains("shadow_config.pcss_blocker_samples"));
     assert!(filter.contains("shadow_config.pcss_filter_samples"));

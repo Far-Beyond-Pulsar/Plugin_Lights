@@ -66,7 +66,7 @@ use helio_frame_api::{FrameNode, Slot};
 use helio_light_api::DirectSettings;
 
 /// The snippets `direct.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 11] = [
     HASH_SNIPPET,
     stream::SNIPPET,
     light_samples::SNIPPET,
@@ -77,7 +77,15 @@ pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
     history::SURFACE_SEEN_SNIPPET,
     denoise::IRRADIANCE_SNIPPET,
     helio_frame_api::reservoir::SNIPPET,
+    FACE_NORMAL_SNIPPET,
 ];
+
+/// `//!use direct_face_normal`: the normal of the face a G-buffer pixel lies
+/// on, which the lights' shadow rays leave their surface along.
+pub(crate) const FACE_NORMAL_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+    "//!use direct_face_normal",
+    "../shaders/direct_face_normal.wgsl"
+);
 
 /// A reservoir's bytes (`DirectReservoir`).
 pub const RESERVOIR_BYTES: u64 = 36;

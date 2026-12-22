@@ -19,6 +19,7 @@
 //!use frame_surface_seen
 //!use frame_denoise_irradiance
 //!use frame_reservoir
+//!use direct_face_normal
 //
 // A frame, a traced texel `i` (receiver `x`, normal `n`, its G-buffer
 // surface), in six dispatches across four stages with traces/exact resolve
@@ -39,7 +40,8 @@
 // 2.  `direct_temporal` + `direct_spatial_rows`: evaluates temporal "at"
 //     answers inline (`light_evaluate_at`), combines candidate + temporal by
 //     pairwise MIS into `current[i]`; selects `k` spatial neighbours and
-//     writes visibility stream V2 (`direct_spatial`, 2k rays/texel).
+//     writes visibility stream V2 (`direct_spatial`, 2k rays/texel). The
+//     temporal stage limits a reservoir that outshines its 8x8 group.
 // 3.  `direct_combine`: evaluates spatial "at" answers inline, combines `own`
 //     with its neighbours by pairwise MIS, keeps winning `(light, point, vis,
 //     weight)`, and writes 1 "at" row per traced pixel into `direct_exact`
@@ -110,7 +112,7 @@ override DIRECT_TRACED_SPECULAR_BLEND_FROM: f32 = 0.75;
 // [2*i+1]: written by `direct_candidates` as `(distance, light_bits, point_bits, mean)`.
 @group(0) @binding(12) var<storage, read_write> picks: array<vec4<f32>>;
 // Three vec4 a texel:
-// [3*i]:   `(prev_index, confidence, 0, 0)`.
+// [3*i]:   `(prev_index, confidence, the face's packed normal, 0)`.
 // [3*i+1]: `(canonical_radiance * vis, dir_bits)`.
 // [3*i+2]: `(distance, 0, 0, 0)`.
 @group(0) @binding(13) var<storage, read_write> texels: array<vec4<f32>>;
@@ -137,6 +139,8 @@ var<workgroup> wg_lo1: array<vec3<f32>, 64>;
 var<workgroup> wg_hi1: array<vec3<f32>, 64>;
 var<workgroup> wg_tile_light: array<u32, 64>;
 var<workgroup> wg_tile_prob: array<f32, 64>;
+// What each texel of a group reflects, and 1 where that is anything.
+var<workgroup> wg_reflects: array<vec2<f32>, 64>;
 
 // ── The frame ───────────────────────────────────────────────────────────────
 
@@ -299,26 +303,37 @@ struct VisibilityRow {
     ask: SceneHit,
 }
 
-fn visibility_row_parts(x: vec3<f32>, n: vec3<f32>, width: f32, light: u32, dir: vec3<f32>, distance: f32) -> VisibilityRow {
+// The face a ray leaves its surface by: its normal (`direct_face_normal`, not the
+// normal its pixel is shaded with), and whether light arrives through it from behind.
+struct Leaves {
+    n: vec3<f32>,
+    both_sides: bool,
+}
+
+fn visibility_row_parts(x: vec3<f32>, from_face: Leaves, width: f32, light: u32, dir: vec3<f32>, distance: f32) -> VisibilityRow {
     let off = scene_surface_offset(x, width);
-    let face = select(n, -n, dot(dir, n) < 0.0);
+    let face = select(from_face.n, -from_face.n, from_face.both_sides && dot(dir, from_face.n) < 0.0);
     let reach = select(max(distance - 2.0 * off, 1e-4), DIRECT_FAR_REACH, distance >= LIGHT_SAMPLE_FAR);
     let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_ALL), direct.info.w);
     return VisibilityRow(SceneRay(x + face * off, reach, dir, cone), scene_occlusion_ask(light, SCENE_ORIGIN_SURFACE));
 }
 
-fn visibility_row_sample(x: vec3<f32>, n: vec3<f32>, width: f32, s: LightSample) -> VisibilityRow {
-    if light_sample_found(s) {
-        return visibility_row_parts(x, n, width, light_sample_light(s), light_sample_dir(s), light_sample_distance(s));
-    }
+fn no_row() -> VisibilityRow {
     return VisibilityRow(no_ray(), SceneHit(0.0, 0u, 0u, 0u));
 }
 
-fn visibility_row_draw(x: vec3<f32>, n: vec3<f32>, width: f32, light: u32, d: LightDraw) -> VisibilityRow {
-    if light != 0u && !d.unshadowed && any(d.radiance > vec3<f32>(0.0)) {
-        return visibility_row_parts(x, n, width, light, d.dir, d.distance);
+fn visibility_row_sample(x: vec3<f32>, from_face: Leaves, width: f32, s: LightSample) -> VisibilityRow {
+    if light_sample_found(s) {
+        return visibility_row_parts(x, from_face, width, light_sample_light(s), light_sample_dir(s), light_sample_distance(s));
     }
-    return VisibilityRow(no_ray(), SceneHit(0.0, 0u, 0u, 0u));
+    return no_row();
+}
+
+fn visibility_row_draw(x: vec3<f32>, from_face: Leaves, width: f32, light: u32, d: LightDraw) -> VisibilityRow {
+    if light != 0u && !d.unshadowed && any(d.radiance > vec3<f32>(0.0)) {
+        return visibility_row_parts(x, from_face, width, light, d.dir, d.distance);
+    }
+    return no_row();
 }
 
 fn write_ray_1(row: u32, v: VisibilityRow) {
@@ -356,6 +371,11 @@ fn receiver_of(b: vec2<u32>) -> Receiver {
     r.n = helio_gbuffer_normal(textureLoad(gbuf_normal, r.p, 0).xyz);
     r.width = block_width(at.xyz);
     return r;
+}
+
+// The face traced pixel `i` lies on, which `direct_candidates` kept.
+fn leaves(i: u32, both_sides: bool) -> Leaves {
+    return Leaves(scene_unpack_unit(bitcast<u32>(texels[3u * i].z)), both_sides);
 }
 
 fn prepared_at(p: vec2<i32>, x: vec3<f32>, eye: vec3<f32>) -> BsdfPrepared {
@@ -491,12 +511,16 @@ fn direct_candidates(
     picks[2u * i + 1u] = vec4<f32>(0.0);
     let none = LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u);
     if !here.found {
-        write_ray_1(2u * i, visibility_row_sample(here.x, here.n, 0.0, none));
-        write_ray_1(2u * i + 1u, visibility_row_sample(here.x, here.n, 0.0, none));
+        write_ray_1(2u * i, no_row());
+        write_ray_1(2u * i + 1u, no_row());
         return;
     }
     let surface = surface_at(here.p);
     let behind = lit_from_behind(surface);
+    let from_face = Leaves(
+        direct_face_normal(here.p, here.x, here.n, internal_size(), direct.eye.xyz, direct.forward.xyz, here.width),
+        behind,
+    );
     let prepared = bsdf_prepare(surface, normalize(direct.eye.xyz - here.x));
     let here_z = max(dot(here.x - direct.eye.xyz, direct.forward.xyz), 0.0);
     let bucket_base = select(0u, 32u, tile_z_split > 0.0 && here_z > tile_z_split);
@@ -553,36 +577,36 @@ fn direct_candidates(
         }
     }
     texels[3u * i].x = bitcast<f32>(prev_index);
+    texels[3u * i].z = bitcast<f32>(scene_pack_unit(from_face.n));
     picks[2u * i] = vec4<f32>(light_sample_radiance(kept), bitcast<f32>(kept.dir));
     picks[2u * i + 1u] = vec4<f32>(light_sample_distance(kept), bitcast<f32>(kept.light), bitcast<f32>(kept.point), mean);
     if kept_unshadowed {
-        write_ray_1(2u * i, visibility_row_sample(here.x, here.n, 0.0, none));
+        write_ray_1(2u * i, no_row());
     } else {
-        write_ray_1(2u * i, visibility_row_sample(here.x, here.n, here.width, kept));
+        write_ray_1(2u * i, visibility_row_sample(here.x, from_face, here.width, kept));
     }
     if prev.light != 0u {
         let a_px = light_evaluate_at(at_query(here.x, here.width, here.n, behind, prev.light, prev.point), prev.light, prev.point);
-        write_ray_1(2u * i + 1u, visibility_row_draw(here.x, here.n, here.width, prev.light, a_px));
+        write_ray_1(2u * i + 1u, visibility_row_draw(here.x, from_face, here.width, prev.light, a_px));
     } else {
-        write_ray_1(2u * i + 1u, visibility_row_sample(here.x, here.n, 0.0, none));
+        write_ray_1(2u * i + 1u, no_row());
     }
 }
 
 // ── 2. Temporal reuse, and the spatial rows ─────────────────────────────────
 
-@compute @workgroup_size(8, 8)
-fn direct_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
-    let traced = traced_size();
-    if any(id.xy >= traced) { return; }
-    let i = id.y * traced.x + id.x;
-    let here = receiver_of(id.xy);
+// Resamples traced pixel `b`'s candidate with its previous reservoir into
+// `current`; returns the luminance the kept sample reflects.
+fn resample_temporal(b: vec2<u32>) -> f32 {
+    let i = b.y * traced_size().x + b.x;
+    let here = receiver_of(b);
     let eye = direct.eye.xyz;
     texels[3u * i + 1u] = vec4<f32>(0.0);
     texels[3u * i + 2u] = vec4<f32>(DIRECT_NO_HIT, 0.0, 0.0, 0.0);
     if !here.found {
         picks[2u * i] = vec4<f32>(0.0);
         current[i] = res_pack(no_res(), eye);
-        return;
+        return 0.0;
     }
     let surface = surface_at(here.p);
     let behind = lit_from_behind(surface);
@@ -616,7 +640,7 @@ fn direct_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         texels[3u * i + 2u] = vec4<f32>(a_fx.distance, 0.0, 0.0, 0.0);
         picks[2u * i] = vec4<f32>(vis_f, 0.0);
         current[i] = res_pack(out, eye);
-        return;
+        return out.weight * out.target_here;
     }
 
     let pc_f = bsdf_luminance(reflected_draw(prepared, a_fx) * vis_f);
@@ -683,6 +707,49 @@ fn direct_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         picks[2u * i] = vec4<f32>(0.0);
     }
     current[i] = res_pack(out, eye);
+    return out.weight * out.target_here;
+}
+
+// A reservoir that reflects far more than its group's lit texels do is a rare
+// sample whose weight reuse then hands on for `M` frames and to every
+// neighbour: a speck that boils. It is limited where history takes it, and
+// keeps one sample's confidence, so the next frames replace it (the boiling
+// filter of RTXDI). Limiting it only where it is shaded would leave the stored
+// weight to come back each frame.
+const DIRECT_BOIL_RATIO: f32 = 20.0;
+const DIRECT_BOIL_LIT: f32 = 8.0;
+
+@compute @workgroup_size(8, 8)
+fn direct_temporal(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let traced = traced_size();
+    let tid = lid.y * 8u + lid.x;
+    var reflects = 0.0;
+    if all(id.xy < traced) {
+        reflects = resample_temporal(id.xy);
+    }
+    wg_reflects[tid] = vec2<f32>(reflects, select(0.0, 1.0, reflects > 0.0));
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if tid < s {
+            wg_reflects[tid] += wg_reflects[tid + s];
+        }
+        workgroupBarrier();
+    }
+    // Nothing boils without reuse: each frame's sample is its own.
+    let lit = wg_reflects[0].y;
+    if !reusing() || !(reflects > 0.0) || lit < DIRECT_BOIL_LIT { return; }
+    let most = DIRECT_BOIL_RATIO * wg_reflects[0].x / lit;
+    if reflects > most {
+        let i = id.y * traced.x + id.x;
+        let eye = direct.eye.xyz;
+        var kept = res_unpack(current[i], eye);
+        kept.weight *= most / reflects;
+        kept.m = min(kept.m, 1.0);
+        current[i] = res_pack(kept, eye);
+    }
 }
 
 fn neighbour_at(i: u32, b: vec2<u32>, k: u32) -> vec2<i32> {
@@ -708,7 +775,6 @@ fn direct_spatial_rows(@builtin(global_invocation_id) id: vec3<u32>) {
     let behind = here.found && lit_from_behind(surface_at(here.p));
     let footprint = footprint_at(own.x);
     let reach = (direct.reuse.w * f32(side()) * 1.41421356 + 1.0) * footprint;
-    let none = LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u);
     for (var k = 0u; k < DIRECT_MAX_NEIGHBOURS; k++) {
         var found = DIRECT_NONE;
         if own.surface && reusing() && k < neighbour_count() {
@@ -729,153 +795,111 @@ fn direct_spatial_rows(@builtin(global_invocation_id) id: vec3<u32>) {
                 let width = block_width(r.x);
                 if r.light != 0u {
                     let a_c = light_evaluate_at(at_query(own.x, here.width, own.n, behind, r.light, r.point), r.light, r.point);
-                    write_ray_2(base + 2u * k, visibility_row_draw(own.x, own.n, here.width, r.light, a_c));
+                    write_ray_2(base + 2u * k, visibility_row_draw(own.x, leaves(i, behind), here.width, r.light, a_c));
                 } else {
-                    write_ray_2(base + 2u * k, visibility_row_sample(own.x, own.n, 0.0, none));
+                    write_ray_2(base + 2u * k, no_row());
                 }
                 if own.light != 0u {
                     let a_n = light_evaluate_at(at_query(r.x, width, r.n, behind, own.light, own.point), own.light, own.point);
-                    write_ray_2(base + 2u * k + 1u, visibility_row_draw(r.x, r.n, width, own.light, a_n));
+                    write_ray_2(base + 2u * k + 1u, visibility_row_draw(r.x, leaves(found, behind), width, own.light, a_n));
                 } else {
-                    write_ray_2(base + 2u * k + 1u, visibility_row_sample(own.x, own.n, 0.0, none));
+                    write_ray_2(base + 2u * k + 1u, no_row());
                 }
             } else {
-                write_ray_2(base + 2u * k, visibility_row_sample(own.x, own.n, 0.0, none));
-                write_ray_2(base + 2u * k + 1u, visibility_row_sample(own.x, own.n, 0.0, none));
+                write_ray_2(base + 2u * k, no_row());
+                write_ray_2(base + 2u * k + 1u, no_row());
             }
         }
     }
     if neighbour_count() == 0u {
-        write_ray_2(base, visibility_row_sample(own.x, own.n, 0.0, none));
-        write_ray_2(base + 1u, visibility_row_sample(own.x, own.n, 0.0, none));
+        write_ray_2(base, no_row());
+        write_ray_2(base + 1u, no_row());
     }
 }
 
 // ── 3. Spatial combine + 1 exact-emission "at" query per traced pixel ───────
 
 @compute @workgroup_size(8, 8)
-fn direct_combine(
-    @builtin(global_invocation_id) id: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
+fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
     let traced = traced_size();
-    let in_bounds = all(id.xy < traced);
-    let tid = lid.y * 8u + lid.x;
-    var has_out = false;
-    var i = 0u;
-    var own_x = vec3<f32>(0.0);
-    var own_n = vec3<f32>(0.0);
-    var here_width = 0.0;
-    var behind = false;
-    var win_light = 0u;
-    var win_point = 0u;
-    var win_vis = vec3<f32>(0.0);
-    var weight = 0.0;
-    var contrib = 0.0;
-    if in_bounds {
-        i = id.y * traced.x + id.x;
-        let eye = direct.eye.xyz;
-        let own = res_unpack(current[i], eye);
-        own_x = own.x;
-        own_n = own.n;
-        if !own.surface {
-            picks[2u * i] = vec4<f32>(0.0);
-            queries_exact[i] = no_query();
-        } else {
-            has_out = true;
-            let here = receiver_of(id.xy);
-            here_width = here.width;
-            let surface = surface_at(here.p);
-            behind = lit_from_behind(surface);
-            let prepared = bsdf_prepare(surface, normalize(eye - own.x));
-            let base = i * stride_c();
+    if any(id.xy >= traced) { return; }
+    let i = id.y * traced.x + id.x;
+    let eye = direct.eye.xyz;
+    let own = res_unpack(current[i], eye);
+    if !own.surface {
+        picks[2u * i] = vec4<f32>(0.0);
+        queries_exact[i] = no_query();
+        return;
+    }
+    let here = receiver_of(id.xy);
+    let surface = surface_at(here.p);
+    let behind = lit_from_behind(surface);
+    let prepared = bsdf_prepare(surface, normalize(eye - own.x));
+    let base = i * stride_c();
 
-            var count = 0u;
-            var total = own.m;
-            if reusing() {
-                for (var k = 0u; k < neighbour_count(); k++) {
-                    let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
-                    if q != DIRECT_NONE {
-                        count += 1u;
-                        total += res_unpack(current[q], eye).m;
-                    }
-                }
+    var count = 0u;
+    var total = own.m;
+    if reusing() {
+        for (var k = 0u; k < neighbour_count(); k++) {
+            let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
+            if q != DIRECT_NONE {
+                count += 1u;
+                total += res_unpack(current[q], eye).m;
             }
-            let others = f32(count);
-            win_light = own.light;
-            win_point = own.point;
-            win_vis = picks[2u * i].xyz;
-            weight = own.weight;
-            var win_target = own.target_here;
-
-            if count > 0u {
-                var own_m = 0.0;
-                for (var k = 0u; k < neighbour_count(); k++) {
-                    let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
-                    if q == DIRECT_NONE { continue; }
-                    let r = res_unpack(current[q], eye);
-                    let qp = vec2<i32>(traced_pixel(vec2<u32>(q % traced.x, q / traced.x)));
-                    let theirs = prepared_at(qp, r.x, eye);
-                    let row = base + 2u * k + 1u;
-                    var pj = 0.0;
-                    if own.light != 0u {
-                        let a_n = light_evaluate_at(at_query(r.x, block_width(r.x), r.n, behind, own.light, own.point), own.light, own.point);
-                        pj = bsdf_luminance(reflected_draw(theirs, a_n) * seen(a_n, rays_2[row], hits_2[row]));
-                    }
-                    let share = reservoir_pair_share(own.m, r.m, others, total);
-                    own_m += reservoir_pairwise(own.m / others, own.target_here, r.m, pj, share);
-                }
-                var comb = reservoir_combine();
-                comb = reservoir_add(comb, 0u, own_m * own.target_here * own.weight, own.target_here, own.m, 0.0);
-                for (var k = 0u; k < neighbour_count(); k++) {
-                    let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
-                    if q == DIRECT_NONE { continue; }
-                    let r = res_unpack(current[q], eye);
-                    let row = base + 2u * k;
-                    var a = light_draw_none();
-                    if r.light != 0u {
-                        a = light_evaluate_at(at_query(own.x, here.width, own.n, behind, r.light, r.point), r.light, r.point);
-                    }
-                    let vis = seen(a, rays_2[row], hits_2[row]);
-                    let pc = bsdf_luminance(reflected_draw(prepared, a) * vis);
-                    let share = reservoir_pair_share(own.m, r.m, others, total);
-                    let m = reservoir_pairwise(r.m, r.target_here, own.m / others, pc, share);
-                    let before = comb.chosen;
-                    comb = reservoir_add(comb, k + 1u, m * pc * r.weight, pc, r.m, choice(i, 120u + k));
-                    if comb.chosen != before {
-                        win_light = r.light;
-                        win_point = r.point;
-                        win_vis = vis;
-                        win_target = pc;
-                    }
-                }
-                weight = reservoir_weight(comb);
-            }
-            contrib = max(weight * win_target, 0.0);
         }
     }
-    // RTXDI-style workgroup boiling filter: suppress extreme outlier spikes
-    // (> 20x tile mean of active lit texels) before exact shading/denoising.
-    wg_z[tid] = vec2<f32>(contrib, select(0.0, 1.0, has_out && contrib > 0.0));
-    workgroupBarrier();
-    for (var s = 32u; s > 0u; s >>= 1u) {
-        if tid < s {
-            wg_z[tid] += wg_z[tid + s];
+    let others = f32(count);
+    var win_light = own.light;
+    var win_point = own.point;
+    var win_vis = picks[2u * i].xyz;
+    var weight = own.weight;
+
+    if count > 0u {
+        var own_m = 0.0;
+        for (var k = 0u; k < neighbour_count(); k++) {
+            let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
+            if q == DIRECT_NONE { continue; }
+            let r = res_unpack(current[q], eye);
+            let qp = vec2<i32>(traced_pixel(vec2<u32>(q % traced.x, q / traced.x)));
+            let theirs = prepared_at(qp, r.x, eye);
+            let row = base + 2u * k + 1u;
+            var pj = 0.0;
+            if own.light != 0u {
+                let a_n = light_evaluate_at(at_query(r.x, block_width(r.x), r.n, behind, own.light, own.point), own.light, own.point);
+                pj = bsdf_luminance(reflected_draw(theirs, a_n) * seen(a_n, rays_2[row], hits_2[row]));
+            }
+            let share = reservoir_pair_share(own.m, r.m, others, total);
+            own_m += reservoir_pairwise(own.m / others, own.target_here, r.m, pj, share);
         }
-        workgroupBarrier();
-    }
-    if !has_out { return; }
-    let active_count = wg_z[0].y;
-    if active_count >= 8.0 && contrib > 0.0 {
-        let boil_limit = 20.0 * (wg_z[0].x / active_count);
-        if boil_limit > 0.0 && contrib > boil_limit {
-            weight *= boil_limit / contrib;
+        var comb = reservoir_combine();
+        comb = reservoir_add(comb, 0u, own_m * own.target_here * own.weight, own.target_here, own.m, 0.0);
+        for (var k = 0u; k < neighbour_count(); k++) {
+            let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
+            if q == DIRECT_NONE { continue; }
+            let r = res_unpack(current[q], eye);
+            let row = base + 2u * k;
+            var a = light_draw_none();
+            if r.light != 0u {
+                a = light_evaluate_at(at_query(own.x, here.width, own.n, behind, r.light, r.point), r.light, r.point);
+            }
+            let vis = seen(a, rays_2[row], hits_2[row]);
+            let pc = bsdf_luminance(reflected_draw(prepared, a) * vis);
+            let share = reservoir_pair_share(own.m, r.m, others, total);
+            let m = reservoir_pairwise(r.m, r.target_here, own.m / others, pc, share);
+            let before = comb.chosen;
+            comb = reservoir_add(comb, k + 1u, m * pc * r.weight, pc, r.m, choice(i, 120u + k));
+            if comb.chosen != before {
+                win_light = r.light;
+                win_point = r.point;
+                win_vis = vis;
+            }
         }
+        weight = reservoir_weight(comb);
     }
 
     picks[2u * i] = vec4<f32>(win_vis, weight);
     if win_light != 0u && weight > 0.0 && any(win_vis > vec3<f32>(0.0)) {
-        queries_exact[i] = at_query(own_x, here_width, own_n, behind, win_light, win_point);
+        queries_exact[i] = at_query(own.x, here.width, own.n, behind, win_light, win_point);
     } else {
         queries_exact[i] = no_query();
     }
@@ -917,10 +941,13 @@ fn direct_shade(@builtin(global_invocation_id) id: vec3<u32>) {
         let distance = light_sample_distance(exact);
         let cos_i = dot(own.n, wi);
         let s = prepared.s;
-        if cos_i > 0.0 {
-            let e = light * weight * cos_i * bsdf_diffuse_light_share(s, cos_i);
+        let e = light * weight * bsdf_body_light(prepared, wi);
+        if any(e > vec3<f32>(0.0)) {
             var input = DenoiseIrradianceInput(vec4<f32>(0.0), vec4<f32>(0.0));
-            input = denoise_irradiance_add(input, e, wi);
+            // Light through a leaf counts as arriving in front of it, mirrored:
+            // the signal's direction is what a turned neighbour takes more
+            // or less of it by.
+            input = denoise_irradiance_add(input, e, wi + own.n * max(-2.0 * cos_i, 0.0));
             // `irradiance.wgsl` uses `d0.w` as the record's surface validity
             // radius (not light distance); capping to `here.width` preserves
             // sharp 1/r^2 light pools and spot cones while the denoiser's

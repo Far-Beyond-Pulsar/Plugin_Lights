@@ -20,7 +20,8 @@
 //!   sampled: `light_sample_evaluate`, `light_shape_pdf`),
 //!   [`LIGHT_LTC_SNIPPET`] (`//!use light_ltc`, its closed form),
 //!   [`LIGHT_FORWARD_SNIPPET`] (`//!use light_forward`, the forward light
-//!   function), [`SHADOW_ATLAS_SNIPPET`] (`//!use shadow_atlas`),
+//!   function), [`LIGHT_RAY_SNIPPET`] (`//!use light_rays`, the shadow ray
+//!   toward a light), [`SHADOW_ATLAS_SNIPPET`] (`//!use shadow_atlas`),
 //!   [`SHADOW_LOOKUP_SNIPPET`] (`//!use shadow_lookup`),
 //!   [`CONTACT_SHADOW_SNIPPET`] (`//!use contact_shadow`) and
 //!   [`SUN_OCCLUSION_SNIPPET`] (`//!use sun_occlusion`).
@@ -115,6 +116,12 @@ pub const LIGHT_LTC_SNIPPET: helio_core::shader::ShaderSnippet =
 /// direct light of the pixel's tile, for drawers that light what they draw.
 pub const LIGHT_FORWARD_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use light_forward", "shaders/light_forward.wgsl");
+
+/// The ray from a point toward a light (`//!use light_rays`, with
+/// [`LIGHT_LIST_SNIPPET`] and the frame's `frame_ray_stream`):
+/// `light_shadow_ray`, for a reader that traces its visibility inline.
+pub const LIGHT_RAY_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use light_rays", "shaders/light_rays.wgsl");
 
 /// The shadow atlas (`//!use shadow_atlas`): `LightMatrix`,
 /// `point_light_face`, the budgeted atlas's addressing (`budget_*`) and

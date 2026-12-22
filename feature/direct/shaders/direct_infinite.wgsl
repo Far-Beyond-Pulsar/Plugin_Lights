@@ -8,6 +8,7 @@
 //!use frame_denoise_irradiance
 //!use frame_denoise_visibility
 //!use light_list
+//!use direct_face_normal
 
 const DIRECT_INF_FAR_REACH: f32 = 1e6;
 
@@ -85,34 +86,8 @@ fn surface_at(q: vec2<i32>) -> SurfaceData {
     ));
 }
 
-// Reconstructs the geometric face normal from minimum-view-depth-gradient
-// finite differences so sun shadow rays offset strictly along the true
-// surface face rather than a tilted shading/normal-map normal.
 fn geometric_normal_at(p: vec2<i32>, center: vec3<f32>, shading: vec3<f32>) -> vec3<f32> {
-    let max_p = vec2<i32>(inf.size.xy) - vec2<i32>(1);
-    let eye_dist = max(length(center - inf.eye.xyz), 1e-3);
-    let fwd = inf.forward.xyz;
-    let pl = position_at(max(p - vec2<i32>(1, 0), vec2<i32>(0)));
-    let pr = position_at(min(p + vec2<i32>(1, 0), max_p));
-    let pd = position_at(max(p - vec2<i32>(0, 1), vec2<i32>(0)));
-    let pu = position_at(min(p + vec2<i32>(0, 1), max_p));
-    let dl = select(1e30, abs(dot(pl.xyz - center, fwd)), pl.w > 0.0);
-    let dr = select(1e30, abs(dot(pr.xyz - center, fwd)), pr.w > 0.0);
-    let dd = select(1e30, abs(dot(pd.xyz - center, fwd)), pd.w > 0.0);
-    let du = select(1e30, abs(dot(pu.xyz - center, fwd)), pu.w > 0.0);
-    let edge_limit = min(0.05 * eye_dist, max(3.0 * block_width(center), 0.2));
-    if min(dl, dr) > edge_limit || min(dd, du) > edge_limit {
-        return shading;
-    }
-    let dx = select(center - pl.xyz, pr.xyz - center, dr < dl);
-    let dy = select(center - pd.xyz, pu.xyz - center, du < dd);
-    let g = cross(dy, dx);
-    let len2 = dot(g, g);
-    if len2 < 1e-12 {
-        return shading;
-    }
-    let n_geo = g * inverseSqrt(len2);
-    return select(-n_geo, n_geo, dot(n_geo, shading) >= 0.0);
+    return direct_face_normal(p, center, shading, inf.size.xy, inf.eye.xyz, inf.forward.xyz, block_width(center));
 }
 
 fn no_ray() -> SceneRay {

@@ -39,7 +39,7 @@ const DEFAULT_SUN_ANGULAR_RADIUS: f32 = 0.004_675;
 const SELECTION_BYTES: u64 = 16 + (MAX_DIRECTIONAL_LIGHTS as u64) * 32;
 
 /// Snippets `direct_infinite.wgsl` is built with.
-pub const INFINITE_SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
+pub const INFINITE_SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
     HASH_SNIPPET,
     sampling::SNIPPET,
     stream::SNIPPET,
@@ -48,6 +48,7 @@ pub const INFINITE_SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
     denoise::IRRADIANCE_SNIPPET,
     denoise::VISIBILITY_SNIPPET,
     LIGHT_LIST_SNIPPET,
+    crate::FACE_NORMAL_SNIPPET,
 ];
 
 #[repr(C)]
