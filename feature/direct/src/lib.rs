@@ -1191,14 +1191,26 @@ fn stream_names(stream: &Stream) -> [&'static str; 3] {
 /// Adds the direct pass's stages, the occlusion traces, and the final exact-emission
 /// resolve between them (module docs). Builds nothing where no sampler answers or
 /// the frame publishes no history.
+///
+/// Without ray queries the lights are not resampled (software marches cost
+/// several times the closed form). The infinite lights' visibility is still
+/// traced there when a kind's own tracer answers: that kind (terrain) draws no
+/// shadow map, so its rays are its only way into the sun's shadow. A graph
+/// whose casters are all in the shadow atlas is lit from the atlas.
 pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result<(), String> {
     if !settings.enabled
         || !view_of(build.env).is_primary()
-        || !helio_feature_api::ray_queries_supported(build.env)
         || stream::traced_occlusion(build.env) == 0
     {
         return Ok(());
     }
+    let quality = if helio_feature_api::ray_queries_supported(build.env) {
+        settings.quality
+    } else if stream::traced(build.env) > 0 {
+        helio_light_api::DirectQuality::Analytic
+    } else {
+        return Ok(());
+    };
     let Some(evaluation) = light_samples::evaluation(build.env, 1) else {
         return Ok(());
     };
@@ -1207,12 +1219,12 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
         return Ok(());
     }
     let config = DirectConfig::of(settings);
-    if settings.quality == helio_light_api::DirectQuality::Analytic {
+    if quality == helio_light_api::DirectQuality::Analytic {
         infinite::build(build, &config)?;
         build
             .env
-            .shared(helio_light_api::DirectInfiniteActive::default)
-            .set(true);
+            .shared(helio_light_api::DirectBuilt::default)
+            .set(quality);
         return Ok(());
     }
     let frame = build.env.frame;
@@ -1315,8 +1327,8 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
         infinite::build(build, &config)?;
         build
             .env
-            .shared(helio_light_api::DirectInfiniteActive::default)
-            .set(true);
+            .shared(helio_light_api::DirectBuilt::default)
+            .set(quality);
         Ok::<(), String>(())
     })();
     build.graph.set_member_gate(outer);

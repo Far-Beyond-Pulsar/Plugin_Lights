@@ -27,9 +27,10 @@ use std::time::{Duration, Instant};
 
 use glam::{Mat4, Vec3};
 use helio::{
-    required_experimental_features, required_wgpu_features, required_wgpu_limits, Camera,
+    required_experimental_features, required_wgpu_features_with, required_wgpu_limits, Camera,
     RendererBuilder, RendererConfig,
 };
+use helio_frame_api::rays::stream::{RayClass, RegisterRayTracer, Stream, Tracer};
 use helio_light_api::{DirectSettings, GpuLight, LightRow};
 use helio_light_host::LightComponent;
 use helio_mats::host_rows::MaterialComponent;
@@ -167,6 +168,11 @@ fn sphere_light(at: Vec3, radius: f32, intensity: f32, colour: [f32; 3]) -> GpuL
 
 /// The floor and the occluder.
 fn room(world: &mut pulsar_scenedb::World) {
+    floor(world);
+    occluder(world);
+}
+
+fn floor(world: &mut pulsar_scenedb::World) {
     spawn_box(
         world,
         Vec3::new(0.0, -0.25, 0.0),
@@ -175,6 +181,9 @@ fn room(world: &mut pulsar_scenedb::World) {
         0.4,
         0.0,
     );
+}
+
+fn occluder(world: &mut pulsar_scenedb::World) {
     spawn_box(
         world,
         Vec3::new(0.0, 0.5, 0.0),
@@ -232,6 +241,10 @@ struct Run {
     scene: pulsar_scenedb::SceneDb,
     renderer: helio::Renderer,
     rays: SceneDbRayTracing,
+    /// Whether the ray structures keep the scene as it was: what is spawned
+    /// from then on is drawn and in no ray. From the start on a device
+    /// without ray queries, which holds none.
+    rays_held: bool,
     target_tex: wgpu::Texture,
     target: wgpu::TextureView,
 }
@@ -260,9 +273,23 @@ impl Run {
         config: RendererConfig,
         fill: impl FnOnce(&mut pulsar_scenedb::World),
     ) -> Option<Self> {
+        Self::with_features(config, &helio_feature_api::FeatureSet::new(), fill)
+    }
+
+    /// With `extra` features beside the meshes' and the lights', on a device
+    /// without ray queries where `config` says so.
+    fn with_features(
+        config: RendererConfig,
+        extra: &helio_feature_api::FeatureSet,
+        fill: impl FnOnce(&mut pulsar_scenedb::World),
+    ) -> Option<Self> {
         let adapter = adapter()?;
-        let features = required_wgpu_features(helio::usable_adapter_features(&adapter));
-        if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+        let features = required_wgpu_features_with(
+            helio::usable_adapter_features(&adapter),
+            config.hardware_ray_queries,
+        );
+        if config.hardware_ray_queries && !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        {
             eprintln!("no ray queries: skipped");
             return None;
         }
@@ -280,7 +307,7 @@ impl Run {
             RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
                 .with_graph(helio_mesh_host::presets::with(
                     helio_presets::Preset::Deferred,
-                    &helio_feature_api::FeatureSet::new(),
+                    extra,
                 ))
                 .with_external_device()
                 .build(
@@ -312,6 +339,7 @@ impl Run {
             scene,
             renderer,
             rays,
+            rays_held: !config.hardware_ray_queries,
             target_tex,
             target,
         })
@@ -323,7 +351,9 @@ impl Run {
 
     fn frame_with(&mut self, cam: &Camera) {
         self.scene.world.flush_gpu_mirror(&self.queue);
-        self.rays.prepare(&self.scene.world).unwrap();
+        if !self.rays_held {
+            self.rays.prepare(&self.scene.world).unwrap();
+        }
         self.rays.publish(&mut self.renderer);
         self.renderer.render(cam, &self.target).unwrap();
     }
@@ -747,11 +777,7 @@ fn deferred_composite_combines_direct_and_respects_view_gating() {
         .iter()
         .filter(|p| p[0] > 40 || p[1] > 40 || p[2] > 40)
         .count();
-    let mean_luma: f64 = pixels
-        .iter()
-        .map(|p| (f64::from(p[0]) + 2.0 * f64::from(p[1]) + f64::from(p[2])) / 4.0)
-        .sum::<f64>()
-        / pixels.len() as f64;
+    let mean_luma = mean_luma(pixels.iter());
     assert!(
         bright > 200 && mean_luma > 10.0,
         "composite rendered too dark: bright={bright}, mean_luma={mean_luma:.2}"
@@ -784,6 +810,347 @@ fn deferred_composite_combines_direct_and_respects_view_gating() {
     capture.frame();
 }
 
+/// The mean luma (0 to 255) of `pixels`.
+fn mean_luma<'a>(pixels: impl Iterator<Item = &'a [u8; 4]>) -> f64 {
+    let (sum, count) = pixels.fold((0.0, 0u32), |(sum, count), p| {
+        let luma = (f64::from(p[0]) + 2.0 * f64::from(p[1]) + f64::from(p[2])) / 4.0;
+        (sum + luma, count + 1)
+    });
+    sum / f64::from(count.max(1))
+}
+
+/// The image once the room is drawn with its sun traced (the passes' pipelines
+/// build meanwhile: until the meshes' is there the visibility is written over
+/// an empty image) and the denoiser has settled.
+fn sunlit_image(run: &mut Run) -> Vec<[u8; 4]> {
+    let start = Instant::now();
+    while run.directional_visibility().is_none()
+        || mean_luma(read_rgba8(&run.device, &run.queue, &run.target_tex).iter()) == 0.0
+    {
+        assert!(
+            start.elapsed() < GUARD,
+            "the room was never drawn with its sun traced"
+        );
+        run.frame();
+    }
+    for _ in 0..32 {
+        run.frame();
+    }
+    read_rgba8(&run.device, &run.queue, &run.target_tex)
+}
+
+/// The sun is lit once whichever way the direct light is evaluated: the
+/// closed form adds the traced suns in a draw of their own, and its light
+/// loop must leave them out.
+#[test]
+fn the_closed_form_lights_the_sun_as_the_resampled_composite_does() {
+    let sun_dir = Vec3::new(-0.35, -1.0, 0.15).normalize();
+    let image = |quality| -> Option<Vec<[u8; 4]>> {
+        let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
+            DirectSettings {
+                enabled: true,
+                quality,
+                ..Default::default()
+            },
+        );
+        let mut run = Run::with_config(config, |world| {
+            room(world);
+            light(world, directional_sun(sun_dir, 2.0, 0.01));
+        })?;
+        Some(sunlit_image(&mut run))
+    };
+    let Some(resampled) = image(helio_light_api::DirectQuality::Resampled) else {
+        return;
+    };
+    let analytic = image(helio_light_api::DirectQuality::Analytic).unwrap();
+    let (resampled, analytic) = (mean_luma(resampled.iter()), mean_luma(analytic.iter()));
+    eprintln!("sunlit room: resampled {resampled:.1}, closed form {analytic:.1}");
+    assert!(
+        resampled > 20.0 && resampled < 200.0,
+        "the room's exposure tells nothing: {resampled:.1}"
+    );
+    assert!(
+        (analytic / resampled - 1.0).abs() < 0.03,
+        "closed form {analytic:.1} against resampled {resampled:.1}"
+    );
+}
+
+/// A kind that draws no shadow map (terrain) and answers rays without ray
+/// queries: it stops every occlusion ray that starts at x < 0.
+struct SoftwareTracedKind;
+
+const SOFTWARE_TRACER_WGSL: &str = "
+//!use frame_ray_stream
+@group(0) @binding(0) var<storage, read> header: RayStreamHeader;
+@group(0) @binding(1) var<storage, read> rays: array<SceneRay>;
+@group(0) @binding(2) var<storage, read_write> hits: array<SceneHit>;
+@compute @workgroup_size(64)
+fn stop_the_left_half(@builtin(global_invocation_id) id: vec3<u32>) {
+    let row = ray_stream_row(id);
+    if row >= header.count || rays[row].t_max <= 0.0 || rays[row].origin.x >= 0.0 { return; }
+    hits[row] = scene_occlusion_at(hits[row], vec3<f32>(0.0), 5.0);
+}
+";
+
+impl helio_feature_api::Feature for SoftwareTracedKind {
+    fn id(&self) -> &'static str {
+        "test.software_traced_kind"
+    }
+
+    fn register(&self, registrar: &mut helio_feature_api::FeatureRegistrar<'_>) {
+        registrar.ray_tracer(Tracer {
+            name: "software_traced_kind",
+            supported: Arc::new(|_| true),
+            trace: Arc::new(|build, stream, _| {
+                if stream.class == RayClass::Occlusion {
+                    let pass = SoftwareTracerPass::new(build.env.device, *stream);
+                    build.graph.add_pass(Box::new(pass));
+                }
+                Ok(())
+            }),
+            surface: Arc::new(|_, _, _| Ok(())),
+        });
+    }
+}
+
+struct SoftwareTracerPass {
+    stream: Stream,
+    reads: &'static [&'static str],
+    writes: &'static [&'static str],
+    layout: wgpu::BindGroupLayout,
+    pipeline: helio_core::shader::DeferredCompute,
+}
+
+impl SoftwareTracerPass {
+    fn new(device: &wgpu::Device, stream: Stream) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Software tracer"),
+            entries: &[0, 1, 2].map(|binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage {
+                        read_only: binding < 2,
+                    },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }),
+        });
+        let module = helio_core::shader::module_with(
+            device,
+            "Software tracer",
+            SOFTWARE_TRACER_WGSL,
+            &[helio_frame_api::rays::stream::SNIPPET],
+        );
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Software tracer"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = helio_core::shader::create_compute_pipeline_deferred(
+            device,
+            wgpu::ComputePipelineDescriptor {
+                label: Some("Software tracer"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("stop_the_left_half"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
+        Self {
+            stream,
+            reads: helio_frame_api::static_names(&[stream.header, stream.rays]),
+            writes: helio_frame_api::static_names(&[stream.hits]),
+            layout,
+            pipeline,
+        }
+    }
+}
+
+impl helio_core::RenderPass for SoftwareTracerPass {
+    fn name(&self) -> &'static str {
+        "SoftwareTracer"
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        self.reads
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        self.writes
+    }
+
+    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
+        builder.read(self.stream.header);
+        builder.read(self.stream.rays);
+        builder.write_buffer(self.stream.hits);
+    }
+
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        _target: &'a wgpu::TextureView,
+        _depth: &'a wgpu::TextureView,
+        _resources: &'a helio_core::ResourceRegistry<'a>,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        None
+    }
+
+    fn execute(&mut self, ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
+        let names = [self.stream.header, self.stream.rays, self.stream.hits];
+        let [Some(header), Some(rays), Some(hits)] =
+            names.map(|name| ctx.registry.buffer_binding(name))
+        else {
+            return Ok(());
+        };
+        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Software tracer"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: header.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: rays.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: hits.as_entire_binding(),
+                },
+            ],
+        });
+        let mut cmds = ctx.graphics_cmds();
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Software tracer"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups_indirect(header, 0);
+        Ok(())
+    }
+}
+
+/// Without ray queries, a kind that is in no shadow map still shadows the
+/// sun through its own tracer, the local lights still light the picture (in
+/// closed form: no resampled pass builds), and a scene whose casters are all
+/// in the shadow atlas traces nothing.
+#[test]
+fn without_ray_queries_a_software_traced_kind_shadows_the_sun() {
+    let sun_dir = Vec3::new(-0.35, -1.0, 0.15).normalize();
+    let new = |extra: &helio_feature_api::FeatureSet, lamp: bool| {
+        let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+            .with_hardware_ray_queries(false);
+        Run::with_features(config, extra, |world| {
+            room(world);
+            light(world, directional_sun(sun_dir, 2.0, 0.01));
+            if lamp {
+                light(world, rect_light(Vec3::new(-1.5, 2.0, 1.0), 20.0));
+            }
+        })
+    };
+    let traced = helio_feature_api::FeatureSet::new().with(SoftwareTracedKind);
+    // The floor beside the box, left and right of x = 0: the image's columns
+    // away from its middle.
+    let halves = |pixels: &[[u8; 4]]| {
+        let side = |columns: std::ops::Range<usize>| {
+            mean_luma(
+                pixels
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| columns.contains(&(i % SIZE as usize)))
+                    .map(|(_, p)| p),
+            )
+        };
+        (side(8..24), side(40..56))
+    };
+    let Some(mut run) = new(&traced, false) else {
+        return;
+    };
+    assert!(
+        run.shade().is_none(),
+        "the lights are resampled without ray queries"
+    );
+    let (left, right) = halves(&sunlit_image(&mut run));
+    drop(run);
+    let (left_lamp, _) = halves(&sunlit_image(&mut new(&traced, true).unwrap()));
+    eprintln!("software traced: left {left:.1}, right {right:.1}, left with a lamp {left_lamp:.1}");
+    assert!(
+        left < 0.6 * right,
+        "the kind's shadow is not in the picture: left={left:.1} right={right:.1}"
+    );
+    assert!(
+        left_lamp > 1.3 * left,
+        "the lamp is not in the picture: {left_lamp:.1} against {left:.1}"
+    );
+    let plain = new(&helio_feature_api::FeatureSet::new(), false).unwrap();
+    assert!(
+        plain.infinite().is_none(),
+        "the atlas's casters are traced as well"
+    );
+}
+
+/// The closed form marches a traced sun's contact shadow, the only shadow of
+/// what no ray tests (grass; here a box the ray structures do not hold), and
+/// the light's switch turns it off. Where the closed form stands in for the
+/// resampled tier (no ray queries) it marches none, as that tier.
+#[test]
+fn the_chosen_closed_form_marches_a_traced_sun_s_contact_shadow() {
+    let traced = helio_feature_api::FeatureSet::new().with(SoftwareTracedKind);
+    // The texels the light's contact shadow darkens and brightens.
+    let changed = |chosen: bool| -> Option<(u32, u32)> {
+        let image = |contact: bool| -> Option<Vec<[u8; 4]>> {
+            let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+                .with_hardware_ray_queries(chosen)
+                .with_feature(DirectSettings {
+                    enabled: true,
+                    quality: if chosen {
+                        helio_light_api::DirectQuality::Analytic
+                    } else {
+                        helio_light_api::DirectQuality::Resampled
+                    },
+                    ..Default::default()
+                });
+            let mut run = Run::with_features(config, &traced, |world| {
+                floor(world);
+                let mut sun = directional_sun(Vec3::new(-0.35, -1.0, 0.15), 2.0, 0.01);
+                sun.set_shadow_policy(1.0, 1024, true, true, contact);
+                light(world, sun);
+            })?;
+            sunlit_image(&mut run);
+            run.rays_held = true;
+            occluder(&mut run.scene.world);
+            Some(sunlit_image(&mut run))
+        };
+        let (with, without) = (image(true)?, image(false)?);
+        let luma = |p: &[u8; 4]| mean_luma(std::iter::once(p));
+        let mut count = (0, 0);
+        for (a, b) in with.iter().zip(&without) {
+            count.0 += u32::from(luma(a) < 0.7 * luma(b));
+            count.1 += u32::from(luma(b) < 0.7 * luma(a));
+        }
+        Some(count)
+    };
+    if let Some((darker, brighter)) = changed(true) {
+        eprintln!("contact shadow: {darker} texels darker, {brighter} brighter");
+        assert!(
+            darker >= 8 && brighter == 0,
+            "the contact shadow is not in the picture: {darker} darker, {brighter} brighter"
+        );
+    }
+    if let Some(count) = changed(false) {
+        assert_eq!(
+            count,
+            (0, 0),
+            "the stand-in closed form marches contact shadows"
+        );
+    }
+}
+
 /// The closed-form setting reads the sun rays it traces: a sun with no shadow
 /// map is shadowed by a slab over the room (out of the camera's sight).
 #[test]
@@ -811,22 +1178,7 @@ fn the_closed_form_setting_shadows_a_sun_without_a_shadow_map() {
             }
             light(world, directional_sun(sun_dir, 6.0, 0.01));
         })?;
-        let start = Instant::now();
-        while run.directional_visibility().is_none() {
-            assert!(start.elapsed() < GUARD, "no sun rays were traced");
-            run.frame();
-        }
-        for _ in 0..32 {
-            run.frame();
-        }
-        let pixels = read_rgba8(&run.device, &run.queue, &run.target_tex);
-        Some(
-            pixels
-                .iter()
-                .map(|p| (f64::from(p[0]) + 2.0 * f64::from(p[1]) + f64::from(p[2])) / 4.0)
-                .sum::<f64>()
-                / pixels.len() as f64,
-        )
+        Some(mean_luma(sunlit_image(&mut run).iter()))
     };
     let (Some(open), Some(covered)) = (luma(false), luma(true)) else {
         return;

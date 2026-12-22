@@ -113,8 +113,9 @@ struct DeferredGlobals {
     /// 1: a crown's light through its leaves is the broad lobe
     /// (`ShadowSettings::leaf_transmission_lobe`).
     leaf_transmission_lobe: u32,
-    /// 1 while `fs_infinite` draws the infinite lights listed beside
-    /// `directional_visibility` (set by `execute`, which knows).
+    /// Not 0 while `fs_infinite` draws the infinite lights listed beside
+    /// `directional_visibility` (set by `execute`, which knows); 2: with
+    /// their contact shadows (`set_traced_contact`).
     infinite_separate: u32,
 }
 
@@ -130,6 +131,7 @@ pub struct DeferredLightPass {
     globals_buf: wgpu::Buffer,
     shadow_config_buf: wgpu::Buffer,
     contact_reach: f32,
+    traced_contact: bool,
     sun_traced: bool,
     direct_resampled: bool,
     leaf_transmission_lobe: bool,
@@ -792,6 +794,7 @@ impl DeferredLightPass {
             ies_profiles: None,
             ies_sampler,
             contact_reach: helio_light_api::ShadowSettings::default().contact_distance,
+            traced_contact: true,
             sun_traced: false,
             direct_resampled: false,
             leaf_transmission_lobe: helio_light_api::ShadowSettings::default()
@@ -845,6 +848,12 @@ impl DeferredLightPass {
 
     pub fn set_contact_reach(&mut self, metres: f32) {
         self.contact_reach = metres.max(0.0);
+    }
+
+    /// Whether the infinite lights `fs_infinite` adds take their contact
+    /// shadows beside their traced visibility.
+    pub fn set_traced_contact(&mut self, on: bool) {
+        self.traced_contact = on;
     }
 
     pub fn set_shadow_quality(
@@ -1263,13 +1272,17 @@ impl RenderPass for DeferredLightPass {
                 .registry
                 .buffer_binding(DIRECTIONAL_VISIBILITY_LIGHTS)
                 .is_some();
-        // With the frame's uploads, after `prepare`'s globals: a queue write
-        // lands before them, which would put its 0 back (`fs_main` would then
-        // light the listed lights that `fs_infinite` adds).
+        // Through the graph's uploads, as `prepare` wrote the block: a queue
+        // write would land before them, and the block's 0 over this word.
+        let separate = match (draw_infinite, self.traced_contact) {
+            (false, _) => 0u32,
+            (true, false) => 1,
+            (true, true) => 2,
+        };
         ctx.write_buffer(
             &self.globals_buf,
             std::mem::offset_of!(DeferredGlobals, infinite_separate) as u64,
-            bytemuck::bytes_of(&u32::from(draw_infinite)),
+            bytemuck::bytes_of(&separate),
         );
 
         let lights_handle = ctx.scene_buffers.get(BufferKey::of(LIGHT_LIST));
