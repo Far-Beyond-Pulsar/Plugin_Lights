@@ -1004,6 +1004,43 @@ fn shade_deferred_light(
     return out;
 }
 
+// The Shadow Heatmap's bounds (`SHADOW_HEAT_MAX_LIGHTS` and
+// `SHADOW_HEAT_MAX_CASTERS` on the Rust side): it evaluates shadows light by
+// light, so a walk over every row of the light list with no bound runs past
+// the driver's watchdog.
+const SHADOW_HEAT_MAX_LIGHTS: u32 = 4096u;
+const SHADOW_HEAT_MAX_CASTERS: u32 = 256u;
+
+// The Shadow Heatmap: the mean shadow factor over the light list's rows. Only
+// the live lights are walked (the z-bin lists' directional and local ones); a
+// row with no light counts as lit. A pixel the bounds cut is tinted magenta.
+fn shadow_heat(world_pos: vec3<f32>, N: vec3<f32>, frag_coord: vec2<f32>) -> vec4<f32> {
+    let h = light_zbin_header();
+    let walked = h.dir_count + min(h.remapped_count, SHADOW_HEAT_MAX_LIGHTS);
+    var cut = h.remapped_count > SHADOW_HEAT_MAX_LIGHTS;
+    var casters = 0u;
+    var shadowed = 0.0;
+    for (var i = 0u; i < walked; i++) {
+        var light_idx: u32;
+        if i < h.dir_count {
+            light_idx = light_zbin_dir_index(i);
+        } else {
+            light_idx = light_zbin_remapped_light(h, i - h.dir_count);
+        }
+        if !light_casts_shadows(lights[light_idx]) { continue; }
+        if casters >= SHADOW_HEAT_MAX_CASTERS {
+            cut = true;
+            continue;
+        }
+        casters++;
+        shadowed += 1.0 - shadow_factor(light_idx, world_pos, N, frag_coord, globals.frame);
+    }
+    let rows = f32(globals.light_count);
+    let sf = (rows - shadowed) / max(rows, 1.0);
+    let color = vec3<f32>(sf);
+    return vec4<f32>(select(color, mix(color, vec3<f32>(1.0, 0.0, 1.0), 0.5), cut), 1.0);
+}
+
 // Every light's closed-form terms: the whole frame without the composite
 // (`fs_main`), and the remapped pixels over it (`fs_remapped`).
 fn shade_closed_form(in: VSOut) -> vec4<f32> {
@@ -1042,12 +1079,7 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     let surface_flags = surface.flags;
 
     if globals.debug_mode == 10u {
-        var shadow_sum = 0.0;
-        for (var i = 0u; i < globals.light_count; i++) {
-            shadow_sum += shadow_factor(i, world_pos, N, in.clip_pos.xy, globals.frame);
-        }
-        let sf = shadow_sum / max(f32(globals.light_count), 1.0);
-        return vec4<f32>(sf, sf, sf, 1.0);
+        return shadow_heat(world_pos, N, in.clip_pos.xy);
     }
 
     if globals.debug_mode == 11u && globals.light_count > 0u {

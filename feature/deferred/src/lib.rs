@@ -1670,7 +1670,7 @@ impl RenderPass for DeferredLightPass {
             DebugViewDescriptor {
                 name: "Shadow Heatmap",
                 debug_mode: 10,
-                description: "Shadow factor: white=lit, black=shadowed",
+                description: "Shadow factor: white=lit, black=shadowed. Magenta tint: too many lights here to evaluate them all",
             },
             DebugViewDescriptor {
                 name: "Light Depth",
@@ -2343,6 +2343,28 @@ mod layout_tests {
         assert_eq!(composite, COMPOSITE_SAMPLED_TEXTURE_COUNT);
         assert_eq!(reflection, REFLECTION_SAMPLED_TEXTURE_COUNT);
         assert!(base <= 16 && composite <= 16 && reflection <= 16);
+    }
+
+    /// The Shadow Heatmap evaluates shadows light by light: its walk is
+    /// bounded, over the live lights and not every row of the light list.
+    #[test]
+    fn the_shadow_heatmap_s_walk_is_bounded() {
+        let source = include_str!("../shaders/deferred_lighting.wgsl");
+        for (name, value) in [
+            ("SHADOW_HEAT_MAX_LIGHTS", 4096),
+            (
+                "SHADOW_HEAT_MAX_CASTERS",
+                helio_light_api::MAX_SHADOW_CASTERS,
+            ),
+        ] {
+            assert!(
+                source.contains(&format!("const {name}: u32 = {value}u;")),
+                "{name}"
+            );
+        }
+        assert!(source.contains("min(h.remapped_count, SHADOW_HEAT_MAX_LIGHTS)"));
+        assert!(source.contains("casters >= SHADOW_HEAT_MAX_CASTERS"));
+        assert!(!source.contains("shadow_sum"));
     }
 
     /// Every pixel runs this shader: no per-frame table (the atmosphere's
