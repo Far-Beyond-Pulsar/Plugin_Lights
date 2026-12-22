@@ -82,6 +82,8 @@ impl Join {
     fn run_at(&mut self, scene: &mut SceneDb, origin: glam::DVec3) -> SceneBufferProjection {
         // The meshes' material instances are a scene subsystem's.
         pulsar_world_registry::install_scene_subsystems(scene);
+        // As the renderer does before it flushes (hidden rows).
+        engine_backend::scene::shown::publish(&mut scene.world);
         scene.step();
         let mirror = scene.world.gpu_mirror().expect("mirror attached").clone();
         let mut inputs = SceneBufferProjection::from_store_all(mirror.store());
@@ -280,6 +282,25 @@ fn the_join_follows_the_engines_authored_rows() {
     );
     attachments::set_enabled(&mut scene.world, instance, true);
     attachments::set_enabled(&mut scene.world, light_instance, true);
+
+    // A hidden parent hides what is under it, and shows it again (Pulsar-Native#2534).
+    let group = place(&mut scene, "group", [0.0; 3]);
+    scene.world.reparent(lamp, Some(group)).unwrap();
+    scene.world.get_mut::<Visibility>(group).unwrap().visible = false;
+    let out = join.run(&mut scene);
+    assert_eq!(
+        join.light_row(&out, light_instance).color_intensity,
+        [0.0; 4],
+        "hidden parent"
+    );
+    scene.world.get_mut::<Visibility>(group).unwrap().visible = true;
+    let out = join.run(&mut scene);
+    assert_ne!(
+        join.light_row(&out, light_instance).color_intensity,
+        [0.0; 4],
+        "shown with its parent"
+    );
+    scene.world.reparent(lamp, None).unwrap();
 
     scene.world.get_mut::<Visibility>(lamp).unwrap().visible = false;
     let out = join.run(&mut scene);
