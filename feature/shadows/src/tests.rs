@@ -835,16 +835,36 @@ fn frame<R>(
 /// the nearest pyramid that places them, are not asked for.
 #[test]
 fn gpu_the_suns_maps_follow_the_frames_demands_only_with_the_direct_pass() {
-    let Gpu { device, queue, mut pass, .. } = Gpu::new(64, 8);
+    let Gpu {
+        device,
+        queue,
+        mut pass,
+        ..
+    } = Gpu::new(64, 8);
     let nobody = helio_core::FrameDemands::default();
     let mut other = helio_core::FrameDemands::default();
     other.demand(helio_light_api::SHADOW_ATLAS);
     let mut fog = helio_core::FrameDemands::default();
     fog.demand(helio_light_api::SUN_SHADOW_MAPS);
     for (built, demands, drawn, why) in [
-        (false, Some(&nobody), true, "no direct pass: maps shadow the sun"),
-        (true, Some(&nobody), false, "its visibility does, and nobody samples the maps"),
-        (true, Some(&other), false, "another resource is not a demand for them"),
+        (
+            false,
+            Some(&nobody),
+            true,
+            "no direct pass: maps shadow the sun",
+        ),
+        (
+            true,
+            Some(&nobody),
+            false,
+            "its visibility does, and nobody samples the maps",
+        ),
+        (
+            true,
+            Some(&other),
+            false,
+            "another resource is not a demand for them",
+        ),
         (true, Some(&fog), true, "a consumer asks for them"),
         (true, Some(&nobody), false, "it stopped asking"),
         (true, None, true, "no demands were collected"),
@@ -876,8 +896,13 @@ fn gpu_the_atlas_asks_for_the_suns_maps_only_for_transmissive_casters() {
     for transmissive in [false, true, false] {
         atlas.has_transmissive = transmissive;
         let mut asked = helio_core::FrameDemands::default();
-        frame(&device, &queue, None, |ctx| atlas.declare_frame_demands(ctx, &mut asked));
-        assert_eq!(asked.contains(helio_light_api::SUN_SHADOW_MAPS), transmissive);
+        frame(&device, &queue, None, |ctx| {
+            atlas.declare_frame_demands(ctx, &mut asked)
+        });
+        assert_eq!(
+            asked.contains(helio_light_api::SUN_SHADOW_MAPS),
+            transmissive
+        );
     }
 }
 
@@ -954,7 +979,9 @@ fn sun_cascades(
         }),
     );
     let pyramids = view_pyramids(gpu, size, depths);
-    let [far, near] = pyramids.each_ref().map(|t| t.create_view(&Default::default()));
+    let [far, near] = pyramids
+        .each_ref()
+        .map(|t| t.create_view(&Default::default()));
     let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
     let bounds = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("test depth bounds"),
