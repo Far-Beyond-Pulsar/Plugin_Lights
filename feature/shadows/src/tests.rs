@@ -925,3 +925,178 @@ fn gpu_the_atlas_asks_for_the_suns_maps_only_for_transmissive_casters() {
         assert_eq!(asked.contains(helio_light_api::SUN_SHADOW_MAPS), transmissive);
     }
 }
+
+/// Runs the depth range reduction and the cascade matrices for one sun, with
+/// visible surfaces from 6 to 44 m and sky elsewhere. The splits and the four
+/// cascade matrices.
+fn sun_cascades(
+    gpu: &Gpu,
+    camera: helio_core::GpuCameraUniforms,
+    sun_travel: glam::Vec3,
+    media_reach: f32,
+) -> ([f32; 4], [glam::Mat4; 4]) {
+    let sun = helio_light_api::GpuLight {
+        direction_outer: sun_travel.extend(0.0).to_array(),
+        color_intensity: [1.0, 1.0, 1.0, 100_000.0],
+        shadow_index: 0,
+        light_type: helio_light_api::LightType::Directional as u32,
+        ..Default::default()
+    };
+    gpu.queue
+        .write_buffer(&gpu.lights, 0, bytemuck::bytes_of(&sun));
+    gpu.queue
+        .write_buffer(&gpu.pass.camera_buf, 0, bytemuck::cast_slice(&[camera; 2]));
+    gpu.queue.write_buffer(
+        &gpu.pass.uniform_buf,
+        0,
+        bytemuck::bytes_of(&ShadowMatrixUniforms {
+            light_count: 1,
+            shadow_atlas_size: 2048,
+            split_hold: 0,
+            media_reach,
+        }),
+    );
+    // A depth pyramid's coarse mip: reversed-Z, half surfaces and half sky.
+    let pyramid = |view_depth: f32| {
+        let texels: Vec<f32> = (0..16 * 9)
+            .map(|i| {
+                if i % 2 == 0 {
+                    camera.position_near[3] / view_depth
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let texture = wgpu::util::DeviceExt::create_texture_with_data(
+            &gpu.device,
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("test HiZ"),
+                size: wgpu::Extent3d {
+                    width: 16,
+                    height: 9,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&texels),
+        );
+        texture.create_view(&Default::default())
+    };
+    let (far, near) = (pyramid(40.0), pyramid(6.0));
+    let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+    let bounds = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("test depth bounds"),
+        layout: &gpu.pass.depth_bounds_layout,
+        entries: &[
+            entry(0, wgpu::BindingResource::TextureView(&far)),
+            entry(1, wgpu::BindingResource::TextureView(&near)),
+            entry(2, gpu.pass.camera_buf.as_entire_binding()),
+            entry(3, gpu.pass.depth_bounds_buf.as_entire_binding()),
+            entry(4, gpu.pass.uniform_buf.as_entire_binding()),
+        ],
+    });
+    let mut e = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = e.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&gpu.pass.depth_bounds_pipeline);
+        pass.set_bind_group(0, &bounds, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    {
+        let mut pass = e.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&gpu.pass.pipeline);
+        pass.set_bind_group(0, &gpu.pass.bind_group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    gpu.queue.submit([e.finish()]);
+    let faces: Vec<GpuShadowMatrix> =
+        bytemuck::pod_collect_to_vec(&gpu.read(&gpu.pass.desired_matrices));
+    // Slot 4's first column holds the splits.
+    let splits = faces[4].light_view_proj[..4].try_into().unwrap();
+    let cascades = std::array::from_fn(|i| glam::Mat4::from_cols_array(&faces[i].light_view_proj));
+    (splits, cascades)
+}
+
+/// Pulsar-Native#2380's camera, looking up at a canopy with sky behind it: a
+/// medium marches the sky rays far past the farthest leaf, and every sample
+/// must still fall inside the cascade it is looked up in. Outside reads as
+/// lit, which drew a straight-edged white wedge in the ray fog.
+#[test]
+fn gpu_media_reach_keeps_sky_rays_inside_the_sun_cascades() {
+    let gpu = Gpu::new(1, 1);
+    let eye = glam::Vec3::new(-12.0, 1.75, -42.0);
+    let (yaw, pitch) = (-0.61f32, 0.96f32);
+    let forward = glam::Vec3::new(
+        yaw.sin() * pitch.cos(),
+        pitch.sin(),
+        -yaw.cos() * pitch.cos(),
+    );
+    let (fov_y, aspect, near) = (std::f32::consts::FRAC_PI_4, 16.0 / 9.0, 0.1);
+    let view = glam::camera::rh::view::look_to_mat4(eye, forward, glam::Vec3::Y);
+    let proj = helio_core::depth::perspective(fov_y, aspect, near);
+    let camera = helio_core::GpuCameraUniforms::new(
+        view,
+        proj,
+        eye,
+        near,
+        10_000.0,
+        0,
+        [0.0; 2],
+        proj * view,
+    );
+    let right = forward.cross(glam::Vec3::Y).normalize();
+    let up = right.cross(forward);
+    let tan_y = (fov_y * 0.5).tan();
+    const REACH: f32 = 120.0;
+
+    // Sky samples that the cascade they are looked up in does not hold.
+    let outside = |splits: [f32; 4], cascades: &[glam::Mat4; 4]| {
+        let mut count = 0;
+        for x in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+            for y in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+                let dir = (forward + right * (x * tan_y * aspect) + up * (y * tan_y)).normalize();
+                for step in 1..=240 {
+                    let t = step as f32 * REACH / 240.0;
+                    // `shadow_csm_select`'s primary cascade.
+                    let cascade = splits[..3].iter().position(|&s| t < s * 1.05).unwrap_or(3);
+                    let clip = cascades[cascade] * (eye + dir * t).extend(1.0);
+                    let inside = clip.x.abs() <= clip.w
+                        && clip.y.abs() <= clip.w
+                        && clip.z >= 0.0
+                        && clip.z <= clip.w;
+                    count += u32::from(!inside);
+                }
+            }
+        }
+        count
+    };
+
+    let (elevation, mut bare_total) = (38f32.to_radians(), 0);
+    for azimuth in [35f32, 215.0, 270.0] {
+        let azimuth = azimuth.to_radians();
+        let toward_sun = glam::Vec3::new(
+            azimuth.sin() * elevation.cos(),
+            elevation.sin(),
+            -azimuth.cos() * elevation.cos(),
+        );
+        let (bare, bare_cascades) = sun_cascades(&gpu, camera, -toward_sun, 0.0);
+        let (covered, cascades) = sun_cascades(&gpu, camera, -toward_sun, REACH);
+        assert!(
+            bare[3] < REACH,
+            "the surfaces end before the medium: {bare:?}"
+        );
+        bare_total += outside(bare, &bare_cascades);
+        assert!(covered[3] >= REACH, "{covered:?}");
+        // The surfaces' nearer cascades are what they were.
+        assert_eq!(covered[..3], bare[..3]);
+        assert_eq!(outside(covered, &cascades), 0, "sun azimuth {azimuth} rad");
+    }
+    assert!(bare_total > 0, "the camera no longer leaves the cascades");
+}
