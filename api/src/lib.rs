@@ -45,7 +45,7 @@ pub mod shadows;
 pub mod sun_occlusion;
 
 pub use binning::*;
-pub use direct::{DirectInfiniteActive, DirectQuality, DirectSettings, DIRECT};
+pub use direct::{DirectBuilt, DirectQuality, DirectSettings, DIRECT};
 
 /// One 16-byte row, derived with [`DIRECTIONAL_LIGHTS`]: non-zero while the
 /// light list holds what only sampled lighting can shade, a lit local light
