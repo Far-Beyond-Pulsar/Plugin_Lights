@@ -112,11 +112,17 @@ fn budget_depth(atlas:texture_depth_2d_array,pixel:vec2i,layer:u32,disabled:u32)
 // depth). Each of the four nearest texels is depth-tested on its own, then
 // the results are weighted bilinearly: filtering the pane depth first and
 // testing once failed along every pane edge next to a texel with no pane.
+// A second layer, when the atlas has one (the glass thickness setting), holds
+// the signed optical depth of the casters' volumes (the absorption per metre
+// times the metres between their faces; the sign follows the winding), and
+// what is behind the pane is also absorbed by it (Beer-Lambert).
 fn budget_glass_tint(transmittance:texture_2d_array<f32>,uv:vec2f,layer:i32,receiver:f32)->vec3f {
     let face=u32(layer);
     if !budget_valid(face,16u) {return vec3f(1);}
     let physical=i32(budget_layer(face));
-    if physical>=i32(textureNumLayers(transmittance)) {return vec3f(1);}
+    let layers=i32(textureNumLayers(transmittance));
+    let thick=layers>1;
+    if physical>=layers-i32(thick) {return vec3f(1);}
     let dims=vec2f(textureDimensions(transmittance));
     let p=budget_uv(uv,face,dims)*dims-0.5;
     let base=floor(p);let f=fract(p);var tint=vec3f(0);
@@ -128,7 +134,9 @@ fn budget_glass_tint(transmittance:texture_2d_array<f32>,uv:vec2f,layer:i32,rece
         let pixel=clamp(vec2i(base)+o,vec2i(offset*dims),vec2i((offset+vec2f(size))*dims)-1);
         let t=textureLoad(transmittance,pixel,physical,0);
         let w=select(1.0-f.x,f.x,o.x==1)*select(1.0-f.y,f.y,o.y==1);
-        tint+=w*select(vec3f(1),1.0-t.rgb,receiver<t.a);
+        var through=1.0-t.rgb;
+        if thick {through*=exp(-abs(textureLoad(transmittance,pixel,1,0).rgb));}
+        tint+=w*select(vec3f(1),through,receiver<t.a);
     }
     return mix(vec3f(1),tint,budget_strength(face));
 }

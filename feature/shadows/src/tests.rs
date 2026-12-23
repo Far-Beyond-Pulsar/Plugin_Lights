@@ -893,7 +893,8 @@ fn gpu_the_suns_maps_follow_the_frames_demands_only_with_the_direct_pass() {
 fn gpu_the_atlas_asks_for_the_suns_maps_only_for_transmissive_casters() {
     let Gpu { device, queue, .. } = Gpu::new(64, 8);
     let dirty = helio_light_api::ShadowDirtyBuffers::new(&device);
-    let (mut atlas, _retire) = ShadowAtlasPass::new_pair(&device, 256, dirty, Default::default());
+    let (mut atlas, _retire) =
+        ShadowAtlasPass::new_pair(&device, 256, dirty, Default::default(), false);
     for transmissive in [false, true, false] {
         atlas.has_transmissive = transmissive;
         let mut asked = helio_core::FrameDemands::default();
@@ -1156,4 +1157,140 @@ fn gpu_media_reach_keeps_sky_rays_inside_the_sun_cascades() {
         assert_eq!(outside(covered, &cascades), 0, "sun azimuth {azimuth} rad");
     }
     assert!(bare_total > 0, "the camera no longer leaves the cascades");
+}
+
+/// A receiver behind glass is filtered by the surface tint of layer 0 and, when
+/// the atlas has the optical depth layer, by `exp(-|optical depth|)` of the
+/// volume (the sign only says which way the faces were wound). A receiver in
+/// front of the glass is not, and a one layer atlas reads exactly as it did.
+#[test]
+fn gpu_the_glass_tint_absorbs_by_the_optical_depth_layer() {
+    let Gpu { device, queue, .. } = Gpu::new(64, 8);
+    let source = helio_core::shader::resolve_with(
+        "//!use shadow_atlas
+@group(0) @binding(0) var<storage, read> shadow_matrices: array<LightMatrix>;
+@group(0) @binding(1) var one: texture_2d_array<f32>;
+@group(0) @binding(2) var two: texture_2d_array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<vec4f>;
+@compute @workgroup_size(1)
+fn main() {
+    out[0] = vec4f(budget_glass_tint(one, vec2f(0.5), 0, 0.2), 0.0);
+    out[1] = vec4f(budget_glass_tint(two, vec2f(0.5), 0, 0.2), 0.0);
+    out[2] = vec4f(budget_glass_tint(two, vec2f(0.5), 0, 0.9), 0.0);
+}
+",
+        &[helio_light_api::SHADOW_ATLAS_SNIPPET],
+    );
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("glass tint"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("glass tint"),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    // One unbudgeted face (all zero: layer 0, whole atlas, full strength).
+    let matrices = buffer(&device, "matrices", 96, wgpu::BufferUsages::STORAGE);
+    // Every texel: a surface that blocks half the red, its nearest pane at
+    // `1 - depth` 0.5; then the optical depth -1, 0, 2.
+    let half = |v: f32| -> u16 {
+        match v {
+            v if v == 0.0 => 0,
+            0.5 => 0x3800,
+            -1.0 => 0xbc00,
+            2.0 => 0x4000,
+            _ => unreachable!("half float of {v}"),
+        }
+    };
+    let atlas = |layers: u32| {
+        let texels: Vec<u16> = (0..layers)
+            .flat_map(|layer| {
+                let texel = if layer == 0 {
+                    [0.5, 0.0, 0.0, 0.5]
+                } else {
+                    [-1.0, 0.0, 2.0, 0.0]
+                };
+                std::iter::repeat_n(texel.map(half), 16).flatten()
+            })
+            .collect();
+        wgpu::util::DeviceExt::create_texture_with_data(
+            &device,
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: Some("transmittance"),
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: helio_light_api::SHADOW_TRANSMITTANCE_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&texels),
+        )
+        .create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        })
+    };
+    let (one, two) = (atlas(1), atlas(2));
+    let out = buffer(
+        &device,
+        "out",
+        48,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let staging = buffer(
+        &device,
+        "staging",
+        48,
+        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+    );
+    let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("glass tint"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            entry(0, matrices.as_entire_binding()),
+            entry(1, wgpu::BindingResource::TextureView(&one)),
+            entry(2, wgpu::BindingResource::TextureView(&two)),
+            entry(3, out.as_entire_binding()),
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&out, 0, &staging, 0, 48);
+    queue.submit([encoder.finish()]);
+    staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = staging.slice(..).get_mapped_range().unwrap();
+    let tint: &[f32] = bytemuck::cast_slice(&bytes);
+    let near = |at: usize, want: [f32; 3]| {
+        for c in 0..3 {
+            let got = tint[at * 4 + c];
+            assert!(
+                (got - want[c]).abs() < 1e-3,
+                "tint {at}: {got} for {}",
+                want[c]
+            );
+        }
+    };
+    near(0, [0.5, 1.0, 1.0]);
+    near(1, [0.5 * (-1.0f32).exp(), 1.0, (-2.0f32).exp()]);
+    near(2, [1.0, 1.0, 1.0]);
 }
