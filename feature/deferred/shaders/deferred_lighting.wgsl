@@ -754,7 +754,7 @@ fn finish_deferred_lighting(
     if g.two_sided {
         let behind = surface_ambient(g.world_pos - g.eye, -g.N, sky_scale, g.content_space == 0u);
         let open = surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u);
-        through_ambient = ambient_through(behind, open, gi, gi_weight) * g.sss_color;
+        through_ambient = ambient_through(behind, open, gi, gi_weight) * bsdf_through_reflectance(g.lit_surface, g.NdV);
     }
 
     let ambient_final = hemi + through_ambient;
@@ -1149,7 +1149,7 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
 
     let lit = lit_of(g);
     let body = bsdf_body_reflectance(lit);
-    let diffuse_ref = body - bsdf_through_colour(g.lit_surface);
+    let diffuse_ref = body - lit.through;
 
     var Lo = vec3<f32>(0.0);
     if ENABLE_LIGHTING {

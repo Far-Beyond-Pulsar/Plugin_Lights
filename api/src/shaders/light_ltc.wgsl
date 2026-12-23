@@ -266,7 +266,7 @@ fn light_ltc_lobes(light: GpuLight, p: vec3<f32>, s: SurfaceData, wo: vec3<f32>)
     let two_sided = (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u;
     let poly = light_ltc_polygon(light, p);
     if poly.inside {
-        return LightLtcLobes(le * (diffuse + select(vec3<f32>(0.0), s.subsurface_color, two_sided)), le * (specular_albedo + layers));
+        return LightLtcLobes(le * (diffuse + bsdf_through_reflectance(s, cos_o)), le * (specular_albedo + layers));
     }
     // The surface's frame with the view in its x-z plane, as the table was
     // fitted.
@@ -292,7 +292,23 @@ fn light_ltc_lobes(light: GpuLight, p: vec3<f32>, s: SurfaceData, wo: vec3<f32>)
         specular += layers * form;
     }
     if two_sided {
-        body += s.subsurface_color * light_ltc_integrate(poly, transpose(mat3x3<f32>(t1, t2, -n)));
+        let behind = light_ltc_integrate(poly, transpose(mat3x3<f32>(t1, t2, -n)));
+        let directional = surface_transmission_directional(s);
+        if directional > 0.0 {
+            // The directional lobe has no closed form: its value toward the light's centre while the light is
+            // small, and what it returns of light from everywhere as the light comes to fill the view from here.
+            let toward = centre / max(length(centre), 1e-9);
+            let across = light_shape_basis(toward);
+            let form_centre = light_ltc_integrate(poly, transpose(mat3x3<f32>(across[0], across[1], toward)));
+            let crown = bsdf_is_crown(s);
+            let whole = select(BSDF_THROUGH_LEAF_SHARE, BSDF_THROUGH_CROWN_SHARE, crown);
+            let at_centre = bsdf_through_directional(crown, wo, toward, dot(n, toward));
+            let lobe_light = mix(at_centre, whole.x + whole.y * cos_o, clamp(form_centre, 0.0, 1.0)) * form_centre;
+            let reflected = bsdf_reflected(bsdf_albedo(cos_o, bsdf_alphas(s)), s.specular_f0);
+            body += bsdf_through_colour(s, reflected) * mix(behind, lobe_light, directional);
+        } else {
+            body += s.subsurface_color * behind;
+        }
     }
     return LightLtcLobes(le * body, le * specular);
 }
