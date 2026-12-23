@@ -8,13 +8,22 @@ description = "Lights (`pulsar.lights`): the plugin's root crate, the one place 
 autoexamples = false
 
 [features]
+default = ["gpu"]
+# What draws the plugin's components. A dedicated server builds the plugin
+# without it: the components are there, with nothing to show them.
+gpu = [
+    "dep:helio-light-api",
+    "lights_component/gpu",
+    "helio_component/gpu",
+    "engine_backend/render",
+]
 # The plugin as a library of its own, loaded by the editor from plugins/editor:
 # cargo build -p <this package> --release --features dll
 dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # The editor's registrations (the hierarchy icon, the Create menu's lights,
 # the environment mixer's entries and starter setups) and the crates they
 # need. A game links the root without it, so it takes no editor dependency.
-editor = ["dep:lights_editor", "dep:ui_level_editor", "lights_component/editor"]
+editor = ["gpu", "dep:lights_editor", "dep:ui_level_editor", "lights_component/editor"]
 
 [dependencies]
 # The plugin library's editor plugin entry point (feature `dll`).
@@ -22,11 +31,11 @@ plugin_editor_api = { workspace = true, optional = true }
 # The plugin gate and the registrations' collection.
 pulsar_plugins = { workspace = true }
 # The plugin's crates.
-lights_component = { workspace = true }
-helio-light-api = { workspace = true }
+lights_component = { path = "component", default-features = false }
+helio-light-api = { workspace = true, optional = true }
 lights_editor = { workspace = true, optional = true }
 # The engine seams the plugin registers into.
-engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 helio_component = { workspace = true }
 pulsar_settings = { workspace = true }
 pulsar_world_registry = { workspace = true }
