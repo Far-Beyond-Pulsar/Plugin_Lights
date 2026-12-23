@@ -102,6 +102,7 @@ fn create_d2_array(
         format: wgpu::TextureFormat::Rgba16Float,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let array_view = tex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),

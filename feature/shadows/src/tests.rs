@@ -461,6 +461,7 @@ fn gpu_tile_sampling_fades_and_honors_author_policy() {
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let attachment = texture.create_view(&Default::default());
     let sampled = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -983,6 +984,7 @@ fn sun_cascades(
                 format: wgpu::TextureFormat::R32Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             bytemuck::cast_slice(&texels),

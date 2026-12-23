@@ -237,6 +237,7 @@ impl ShadowAtlasPass {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let array_view = texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some(label),
@@ -274,6 +275,7 @@ impl ShadowAtlasPass {
             format: SHADOW_TRANSMITTANCE_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let transmittance_array_view = trans_tex.create_view(&wgpu::TextureViewDescriptor {
             label: Some("ShadowAtlas/Transmittance Array"),
@@ -682,6 +684,7 @@ impl ShadowAtlasPass {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default());
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
