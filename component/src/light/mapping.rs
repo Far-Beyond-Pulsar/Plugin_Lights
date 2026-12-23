@@ -1,10 +1,6 @@
 use std::f32::consts::PI;
 
 use helio_light_api::{GpuLight, LightShape, LightType as HelioLightType};
-use serde_json::Value;
-
-use super::LightComponent;
-
 impl super::LightComponentGpuMirror {
     /// Translate this `#[gpu]`-mirrored companion into Helio's GPU light
     /// representation -- single source of truth for the `LightComponent` ->
@@ -190,28 +186,9 @@ fn physical_intensity(
     (value / lumens_per_candela).min(f32::MAX)
 }
 
-impl LightComponent {
-    pub fn from_component_data(data: &Value) -> Self {
-        let mut light = Self::default();
-        if let Some(obj) = data.as_object() {
-            light.general.apply_from_component_data(obj);
-            light.intensity.apply_from_component_data(obj);
-            light.color.apply_from_component_data(obj);
-            light.attenuation.apply_from_component_data(obj);
-            light.shadows.apply_from_component_data(obj);
-            light.volumetrics.apply_from_component_data(obj);
-            light.light_function.apply_from_component_data(obj);
-            light.emitter_disk.apply_from_component_data(obj);
-            light.performance.apply_from_component_data(obj);
-            light.advanced.apply_from_component_data(obj);
-        }
-        light
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::{AreaShape, IntensityUnits, LightType};
+    use super::super::{AreaShape, IntensityUnits, LightComponent, LightType};
     use super::*;
     use pulsar_world_registry::GpuMirrored;
 
