@@ -12,6 +12,7 @@ default = ["gpu"]
 gpu = [
     "dep:bytemuck",
     "dep:helio-core",
+    "dep:helio-feature-api",
     "dep:helio-settings",
     "dep:pulsar_scenedb",
     "dep:wgpu",
@@ -24,6 +25,7 @@ host-rows = ["gpu", "dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pu
 [dependencies]
 bytemuck = { workspace = true, features = ["derive"], optional = true }
 helio-core = { workspace = true, optional = true }
+helio-feature-api = { workspace = true, optional = true }
 helio-settings = { workspace = true, optional = true }
 pulsar_scenedb = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }

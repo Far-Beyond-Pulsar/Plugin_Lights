@@ -22,8 +22,14 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 fn light_visibility(light: GpuLight, world_pos: vec3<f32>, N: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
     if !light_casts_shadows(light) { return vec3<f32>(1.0); }
     let eye = cameras[0].position_near.xyz;
-    let seen = ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type, shadow_light_size(light.light_type, light.inner_angle, light.shape));
+    let seen = ShadowLight(light.position_range.xyz, light.direction_outer.xyz, light.shadow_index, light.light_type, light_shadow_size(light));
     let factor = shadow_map_factor(seen, world_pos, N, eye, frag_xy);
     if factor <= 0.0 { return vec3<f32>(0.0); }
     return vec3<f32>(factor) * shadow_map_tint(seen, world_pos, N, eye);
+}
+
+// Every light is asked for: a shadow map look-up costs no more than shading
+// the light does.
+fn light_visibility_samples() -> u32 {
+    return 0u;
 }

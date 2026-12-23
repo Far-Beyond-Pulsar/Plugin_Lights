@@ -54,6 +54,12 @@ pub const LIGHT_LTC_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const LIGHT_FORWARD_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use light_forward", "shaders/light_forward.wgsl");
 
+/// The ray from a point toward a light (`//!use light_rays`, with
+/// [`LIGHT_LIST_SNIPPET`] and the frame's `frame_ray_stream`):
+/// `light_shadow_ray`, for a reader that traces its visibility inline.
+pub const LIGHT_RAY_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use light_rays", "shaders/light_rays.wgsl");
+
 /// The shadow atlas (`//!use shadow_atlas`): `LightMatrix`,
 /// `point_light_face`, the budgeted atlas's addressing (`budget_*`) and
 /// sampling (`budget_compare`, `budget_depth`, `budget_glass_tint`).

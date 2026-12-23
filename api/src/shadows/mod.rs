@@ -139,6 +139,23 @@ impl ShadowAtlasDemand {
     }
 }
 
+/// Whether the graph being built draws shadow maps: the shadow views' node has
+/// run, and built them ([`ShadowDirtyBuffers`] is their graph's). For a node
+/// after them.
+pub fn shadow_maps_built(env: &mut helio_feature_api::BuildEnv<'_>) -> bool {
+    env.shared_existing::<ShadowDirtyBuffers>().is_some()
+}
+
+/// Whether a pass that lights points no ray stream stands for (a glass
+/// layer's fragment, fog) traces their shadows inline in the graph being
+/// built: there are ray queries, and no shadow maps to read, since the ray
+/// tier draws none for its opaque surfaces. With maps it reads them, which a
+/// graph without ray queries always builds. For a node after the shadow
+/// views' ([`shadow_maps_built`]).
+pub fn shadows_traced(env: &mut helio_feature_api::BuildEnv<'_>) -> bool {
+    helio_feature_api::ray_queries_supported(env) && !shadow_maps_built(env)
+}
+
 /// The shadow views' dirty flags, one word a caster: the shadow views set bit
 /// `f` of it when the matrix of the caster's face `f` changes, and whatever draws into
 /// the shadow casters reads them to know which faces to redraw (the meshes'

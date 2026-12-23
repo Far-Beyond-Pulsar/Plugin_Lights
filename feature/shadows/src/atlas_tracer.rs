@@ -1,10 +1,12 @@
-//! Shadow-atlas occlusion tracer for the no-ray-query tier (`lights` plugin).
+//! Shadow-atlas occlusion tracer (`lights` plugin): on the no-ray-query tier,
+//! and with the sun in shadow maps (`SunMode::Maps`) on any.
 //!
 //! Registered via `RegisterRayTracer::occlusion_tracer` with
-//! `supported = |env| !helio_feature_api::ray_queries_supported(env)`.
-//! Answers `RayClass::Occlusion` streams (ReSTIR DI visibility, infinite-light
-//! visibility, GI hit occlusion) against the lights plugin's shadow atlases so
-//! both tiers converge through the same shared ray-stream architecture.
+//! [`supported`]. Without ray queries it answers every `RayClass::Occlusion`
+//! stream (ReSTIR DI visibility, infinite-light visibility, GI hit occlusion)
+//! against the lights plugin's shadow atlases; with them, only the streams that
+//! ask for the maps (`Stream::from_shadow_maps`), which the meshes' tracer
+//! leaves alone. Both tiers converge through the same ray-stream architecture.
 
 use std::sync::Arc;
 
@@ -14,9 +16,9 @@ use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as
 use helio_frame_api::rays::light_samples;
 use helio_frame_api::rays::stream::{RayClass, Stream, Tracer, TracerId};
 use helio_light_api::{
-    shadow_matrices, ShadowMatricesFrameData, LIGHT_LIST, LIGHT_LIST_SNIPPET, SHADOW_ATLAS,
-    SHADOW_ATLAS_SNIPPET, SHADOW_LOOKUP_SNIPPET, SHADOW_MATRICES, SHADOW_TRANSMITTANCE,
-    STATIC_SHADOW_ATLAS,
+    shadow_matrices, ShadowMatricesFrameData, ShadowSettings, SunMode, LIGHT_LIST,
+    LIGHT_LIST_SNIPPET, SHADOW_ATLAS, SHADOW_ATLAS_SNIPPET, SHADOW_LOOKUP_SNIPPET, SHADOW_MATRICES,
+    SHADOW_TRANSMITTANCE, STATIC_SHADOW_ATLAS,
 };
 
 pub const TRACER: &str = "lights_atlas_occlusion";
@@ -367,14 +369,24 @@ impl RenderPass for AtlasOcclusionPass {
     }
 }
 
-/// The shadow-atlas occlusion tracer registered by `ShadowViewsFeature` on
-/// hardware without ray queries (`!ray_queries_supported(env)`).
+/// Whether the atlas answers any stream of this graph: the device has no ray
+/// queries, or the sun is set to its shadow maps.
+fn supported(env: &helio_feature_api::BuildEnv<'_>) -> bool {
+    !helio_feature_api::ray_queries_supported(env)
+        || env
+            .setting::<ShadowSettings>()
+            .is_some_and(|shadows| shadows.sun_mode == SunMode::Maps)
+}
+
+/// The shadow-atlas occlusion tracer registered by `ShadowViewsFeature`.
 pub fn tracer() -> Tracer {
     Tracer {
         name: TRACER,
-        supported: Arc::new(|env| !helio_feature_api::ray_queries_supported(env)),
+        supported: Arc::new(|env| supported(env)),
         trace: Arc::new(|build, stream, _id: TracerId| {
-            if stream.class != RayClass::Occlusion {
+            if stream.class != RayClass::Occlusion
+                || (!stream.shadow_maps && helio_feature_api::ray_queries_supported(build.env))
+            {
                 return Ok(());
             }
             let device = build.env.device.clone();

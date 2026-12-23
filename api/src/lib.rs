@@ -20,7 +20,8 @@
 //!   sampled: `light_sample_evaluate`, `light_shape_pdf`),
 //!   [`LIGHT_LTC_SNIPPET`] (`//!use light_ltc`, its closed form),
 //!   [`LIGHT_FORWARD_SNIPPET`] (`//!use light_forward`, the forward light
-//!   function), [`SHADOW_ATLAS_SNIPPET`] (`//!use shadow_atlas`),
+//!   function), [`LIGHT_RAY_SNIPPET`] (`//!use light_rays`, the shadow ray
+//!   toward a light), [`SHADOW_ATLAS_SNIPPET`] (`//!use shadow_atlas`),
 //!   [`SHADOW_LOOKUP_SNIPPET`] (`//!use shadow_lookup`),
 //!   [`CONTACT_SHADOW_SNIPPET`] (`//!use contact_shadow`) and
 //!   [`SUN_OCCLUSION_SNIPPET`] (`//!use sun_occlusion`).

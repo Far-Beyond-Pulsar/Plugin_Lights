@@ -69,11 +69,7 @@ impl Feature for DeferredLightingFeature {
                         .env
                         .shared(helio_light_api::DirectBuilt::default)
                         .get();
-                    let sun_traced = (shadows.sun_mode == helio_light_api::SunMode::Rays
-                        && helio_feature_api::ray_queries_supported(build.env)
-                        && helio_frame_api::view::view_of(build.env).is_primary())
-                        || direct.is_some();
-                    pass.set_sun_traced(sun_traced);
+                    pass.set_sun_traced(direct.is_some());
                     pass.set_direct_resampled(
                         direct == Some(helio_light_api::DirectQuality::Resampled),
                     );
