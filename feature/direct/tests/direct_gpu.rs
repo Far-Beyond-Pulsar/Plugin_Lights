@@ -621,35 +621,19 @@ fn infinite_lights_order_brightest_first_and_write_disc_visibility_array() {
     // Brightest sun (`ids_ref[1]`) is layer 0, dimmer sun (`ids_ref[0]`) is layer 1.
     assert_eq!(ids[4] & 0x0fff_ffff, ids_ref[1]);
     assert_eq!(ids[5] & 0x0fff_ffff, ids_ref[0]);
-    // Verify layer 0 carries bright_dir's `toward` (`-bright_dir`), occluded + unoccluded pixels.
-    let expected0 = -bright_dir;
+    // Each holds a term, the brightest sun's with and without an occluder.
     let lit0 = layers[0].chunks(4).filter(|t| t[0] > 0.9).count();
     let shadowed0 = layers[0].chunks(4).filter(|t| t[0] < 0.2).count();
     assert!(
         lit0 > 100 && shadowed0 > 10,
         "layer 0 lit={lit0} shadowed={shadowed0}"
     );
-    let dir0 = layers[0]
-        .chunks(4)
-        .find(|t| t[0] > 0.9)
-        .expect("lit texel in layer 0");
-    assert!(
-        (Vec3::new(dir0[1], dir0[2], dir0[3]) - expected0).length() < 0.02,
-        "layer 0 dir mismatch: got {:?}, expected {:?}",
-        &dir0[1..4],
-        expected0
-    );
-    let expected1 = -dim_dir;
-    let dir1 = layers[1]
-        .chunks(4)
-        .find(|t| t[0] > 0.9)
-        .expect("lit texel in layer 1");
-    assert!(
-        (Vec3::new(dir1[1], dir1[2], dir1[3]) - expected1).length() < 0.02,
-        "layer 1 dir mismatch: got {:?}, expected {:?}",
-        &dir1[1..4],
-        expected1
-    );
+    for (k, layer) in layers.iter().enumerate() {
+        assert!(
+            layer.chunks(4).all(|t| t[3] == 1.0),
+            "layer {k} holds no term somewhere"
+        );
+    }
 }
 
 #[test]
@@ -876,8 +860,13 @@ fn the_closed_form_lights_the_sun_as_the_resampled_composite_does() {
 }
 
 /// A kind that draws no shadow map (terrain) and answers rays without ray
-/// queries: it stops every occlusion ray that starts at x < 0.
-struct SoftwareTracedKind;
+/// queries: of every occlusion ray that starts at x < 0 it lets `through` pass,
+/// per channel.
+struct SoftwareTracedKind {
+    through: [f32; 3],
+}
+
+const OPAQUE_KIND: SoftwareTracedKind = SoftwareTracedKind { through: [0.0; 3] };
 
 const SOFTWARE_TRACER_WGSL: &str = "
 //!use frame_ray_stream
@@ -885,10 +874,10 @@ const SOFTWARE_TRACER_WGSL: &str = "
 @group(0) @binding(1) var<storage, read> rays: array<SceneRay>;
 @group(0) @binding(2) var<storage, read_write> hits: array<SceneHit>;
 @compute @workgroup_size(64)
-fn stop_the_left_half(@builtin(global_invocation_id) id: vec3<u32>) {
+fn cover_the_left_half(@builtin(global_invocation_id) id: vec3<u32>) {
     let row = ray_stream_row(id);
     if row >= header.count || rays[row].t_max <= 0.0 || rays[row].origin.x >= 0.0 { return; }
-    hits[row] = scene_occlusion_at(hits[row], vec3<f32>(0.0), 5.0);
+    hits[row] = scene_occlusion_at(hits[row], THROUGH, 5.0);
 }
 ";
 
@@ -898,12 +887,13 @@ impl helio_feature_api::Feature for SoftwareTracedKind {
     }
 
     fn register(&self, registrar: &mut helio_feature_api::FeatureRegistrar<'_>) {
+        let through = self.through;
         registrar.ray_tracer(Tracer {
             name: "software_traced_kind",
             supported: Arc::new(|_| true),
-            trace: Arc::new(|build, stream, _| {
+            trace: Arc::new(move |build, stream, _| {
                 if stream.class == RayClass::Occlusion {
-                    let pass = SoftwareTracerPass::new(build.env.device, *stream);
+                    let pass = SoftwareTracerPass::new(build.env.device, *stream, through);
                     build.graph.add_pass(Box::new(pass));
                 }
                 Ok(())
@@ -922,7 +912,10 @@ struct SoftwareTracerPass {
 }
 
 impl SoftwareTracerPass {
-    fn new(device: &wgpu::Device, stream: Stream) -> Self {
+    fn new(device: &wgpu::Device, stream: Stream, through: [f32; 3]) -> Self {
+        let [r, g, b] = through;
+        let source =
+            format!("{SOFTWARE_TRACER_WGSL}const THROUGH = vec3<f32>({r:?}, {g:?}, {b:?});\n");
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Software tracer"),
             entries: &[0, 1, 2].map(|binding| wgpu::BindGroupLayoutEntry {
@@ -941,7 +934,7 @@ impl SoftwareTracerPass {
         let module = helio_core::shader::module_with(
             device,
             "Software tracer",
-            SOFTWARE_TRACER_WGSL,
+            source.as_str(),
             &[helio_frame_api::rays::stream::SNIPPET],
         );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -955,7 +948,7 @@ impl SoftwareTracerPass {
                 label: Some("Software tracer"),
                 layout: Some(&pipeline_layout),
                 module: &module,
-                entry_point: Some("stop_the_left_half"),
+                entry_point: Some("cover_the_left_half"),
                 compilation_options: Default::default(),
                 cache: None,
             },
@@ -1053,7 +1046,7 @@ fn without_ray_queries_a_software_traced_kind_shadows_the_sun() {
             }
         })
     };
-    let traced = helio_feature_api::FeatureSet::new().with(SoftwareTracedKind);
+    let traced = helio_feature_api::FeatureSet::new().with(OPAQUE_KIND);
     // The floor beside the box, left and right of x = 0: the image's columns
     // away from its middle.
     let halves = |pixels: &[[u8; 4]]| {
@@ -1094,6 +1087,58 @@ fn without_ray_queries_a_software_traced_kind_shadows_the_sun() {
     );
 }
 
+/// The sun through coloured glass lights what is behind it in the glass's
+/// colour: the visibility keeps it through the filter, and the picture shows
+/// it. (A scalar visibility made it grey, of the glass's luminance.)
+#[test]
+fn the_sun_through_coloured_glass_keeps_its_colour() {
+    const GLASS: [f32; 3] = [0.8, 0.2, 0.05];
+    let glass = SoftwareTracedKind { through: GLASS };
+    let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+        .with_hardware_ray_queries(false);
+    let kinds = helio_feature_api::FeatureSet::new().with(glass);
+    let Some(mut run) = Run::with_features(config, &kinds, |world| {
+        room(world);
+        let toward = Vec3::new(-0.35, -1.0, 0.15).normalize();
+        light(world, directional_sun(toward, 2.0, 0.01));
+    }) else {
+        return;
+    };
+    let picture = sunlit_image(&mut run);
+    let (_, layers) = run.directional_visibility().expect("the sun is traced");
+    let side = (layers[0].len() / 4).isqrt();
+    // The floor left of the glass's edge and clear of the box.
+    let behind: Vec<&[f32]> = layers[0]
+        .chunks(4)
+        .enumerate()
+        .filter(|(i, _)| i / side >= side * 3 / 4 && (side / 8..side * 3 / 8).contains(&(i % side)))
+        .map(|(_, t)| t)
+        .collect();
+    let mean = [0, 1, 2].map(|c| behind.iter().map(|t| t[c]).sum::<f32>() / behind.len() as f32);
+    let shown = [0, 1, 2].map(|c| {
+        let texels = picture.iter().enumerate();
+        texels
+            .filter(|(i, _)| {
+                let side = SIZE as usize;
+                let (x, y) = (i % side, i / side);
+                y >= side * 3 / 4 && (side / 8..side * 3 / 8).contains(&x)
+            })
+            .map(|(_, p)| u32::from(p[c]))
+            .sum::<u32>()
+    });
+    eprintln!("behind the glass: visibility {mean:.3?}, picture {shown:?}");
+    for c in 0..3 {
+        assert!(
+            (mean[c] - GLASS[c]).abs() < 0.01,
+            "the glass lets {GLASS:?} through, the sun's visibility holds {mean:?}"
+        );
+    }
+    assert!(
+        shown[0] > 2 * shown[1] && shown[1] > shown[2],
+        "the floor behind red glass is not red: {shown:?}"
+    );
+}
+
 /// With the sun in its shadow maps, on a device with ray queries, the direct
 /// pass's own visibility holds the maps' shadow: of a box no acceleration
 /// structure was built for, so nothing but the maps can know of it. A kind
@@ -1106,7 +1151,7 @@ fn the_sun_in_shadow_maps_is_shadowed_by_the_maps_and_by_what_draws_none() {
             sun_mode: helio_light_api::SunMode::Maps,
             ..Default::default()
         });
-    let traced = helio_feature_api::FeatureSet::new().with(SoftwareTracedKind);
+    let traced = helio_feature_api::FeatureSet::new().with(OPAQUE_KIND);
     let Some(mut run) = Run::with_features(config, &traced, |world| {
         room(world);
         // The box's shadow falls to the right.
@@ -1158,7 +1203,7 @@ fn the_sun_in_shadow_maps_is_shadowed_by_the_maps_and_by_what_draws_none() {
 /// resampled tier (no ray queries) it marches none, as that tier.
 #[test]
 fn the_chosen_closed_form_marches_a_traced_sun_s_contact_shadow() {
-    let traced = helio_feature_api::FeatureSet::new().with(SoftwareTracedKind);
+    let traced = helio_feature_api::FeatureSet::new().with(OPAQUE_KIND);
     // The texels the light's contact shadow darkens and brightens.
     let changed = |chosen: bool| -> Option<(u32, u32)> {
         let image = |contact: bool| -> Option<Vec<[u8; 4]>> {

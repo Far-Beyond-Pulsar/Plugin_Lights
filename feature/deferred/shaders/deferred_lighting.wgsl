@@ -1,5 +1,7 @@
 //!use helio_prelude
 //!use frame_ray_stream
+//!use frame_hash
+//!use frame_light_samples
 //!use frame_surface
 //!use frame_bsdf
 //!use frame_denoise_irradiance
@@ -176,9 +178,8 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 @group(1) @binding(9) var gbuf_extra: texture_2d<f32>;
 // The sun's visibility at each pixel (the frame's `sun_visibility`: media's
 // shadow times the occluders' `directional_visibility`, or the occluders'
-// alone where no sky combines them), x the
-// visibility and yzw the sun's direction it holds for; zero where none is
-// published.
+// alone where no sky combines them): rgb the share of its light that arrives,
+// a whether the pixel holds a term; zero where none is published.
 @group(1) @binding(10) var sun_visibility: texture_2d<f32>;
 // The frame's indirect occlusion (`helio_frame_api::lighting::indirect_occlusion::
 // TEXTURE`): the screen-space visibility of the hemisphere and its bent
@@ -673,19 +674,22 @@ fn try_surface_debug(g: DeferredGeometry) -> DeferredDebug {
     return DeferredDebug(false, vec4<f32>(0.0));
 }
 
-// Whether `sun_seen` holds a term for light-list row `light_idx` (x), and the
-// term (y): the sky's sun, or without a sky the light it names by direction.
-fn sun_visibility_at(pix: vec2<i32>, light_idx: u32, sun_seen: vec4<f32>) -> vec2<f32> {
-    if dot(sun_seen.yzw, sun_seen.yzw) <= 0.5 { return vec2<f32>(0.0, 1.0); }
+// The light-list row layer `layer` of `directional_visibility` is for,
+// one-based (0: none).
+fn listed_light_row_id(layer: u32) -> u32 {
+    if layer >= directional_visibility_lights[0].x { return 0u; }
+    let id = directional_visibility_lights[1u + (layer >> 2u)][layer & 3u];
+    return select(0u, light_id_local(id) + 1u, id != 0u);
+}
+
+// The term `sun_seen` holds for light-list row `light_idx` (rgb), and whether
+// it holds one (a): it is the sky's sun's, or without a sky the first light
+// listed beside the occluders' visibility.
+fn sun_visibility_at(light_idx: u32, sun_seen: vec4<f32>) -> vec4<f32> {
     let sky_sun_row_id = sky_frame.directional_light_count.y;
-    var holds = sky_sun_row_id != 0u && sky_sun_row_id - 1u == light_idx;
-    if sky_sun_row_id == 0u && lights[light_idx].light_type == 0u {
-        holds = dot(normalize(sun_seen.yzw), normalize(-lights[light_idx].direction_outer.xyz)) > 0.99999;
-    }
-    if holds {
-        return vec2<f32>(1.0, clamp(sun_seen.x, 0.0, 1.0));
-    }
-    return vec2<f32>(0.0, 1.0);
+    let row_id = select(listed_light_row_id(0u), sky_sun_row_id, sky_sun_row_id != 0u);
+    if sun_seen.a <= 0.5 || row_id != light_idx + 1u { return vec4<f32>(1.0, 1.0, 1.0, 0.0); }
+    return vec4<f32>(saturate(sun_seen.rgb), 1.0);
 }
 
 fn finish_deferred_lighting(
@@ -768,23 +772,11 @@ fn finish_deferred_lighting(
     return vec4<f32>(color, g.lit_surface.alpha);
 }
 
-// The light id of layer `layer` of `directional_visibility` (0: none).
-fn listed_light_id(layer: u32) -> u32 {
-    let v = directional_visibility_lights[1u + (layer >> 2u)];
-    let c = layer & 3u;
-    return select(
-        select(v.z, v.w, c == 3u),
-        select(v.x, v.y, c == 1u),
-        c < 2u,
-    );
-}
-
 // Whether light-list row `light_idx` is listed beside the visibility layers.
 fn is_listed_light(light_idx: u32) -> bool {
     let count = min(directional_visibility_lights[0].x, 32u);
     for (var layer = 0u; layer < count; layer++) {
-        let id = listed_light_id(layer);
-        if id != 0u && (id & 0x0fffffffu) == light_idx { return true; }
+        if listed_light_row_id(layer) == light_idx + 1u { return true; }
     }
     return false;
 }
@@ -809,9 +801,9 @@ fn listed_infinite_lights(
     let vis_pix = min(pix, vis_size - 1);
     let lit = lit_of(g);
     for (var layer = 0u; layer < vis_count; layer++) {
-        let light_id = listed_light_id(layer);
-        if light_id == 0u { continue; }
-        let light_idx = light_id & 0x0fffffffu;
+        let row_id = listed_light_row_id(layer);
+        if row_id == 0u { continue; }
+        let light_idx = row_id - 1u;
         if light_idx >= globals.light_count { continue; }
         let light = lights[light_idx];
         if light.light_type != 0u || light.color_intensity.w <= 0.0 { continue; }
@@ -820,21 +812,17 @@ fn listed_infinite_lights(
         let facing = dot(g.N, normalize(-light.direction_outer.xyz));
         let back = facing < -1e-4 && g.two_sided;
         if facing <= 0.0 && !back { continue; }
-        var sf = 1.0;
+        var arrives = vec3<f32>(1.0);
         if !g.remapped {
-            let sun_hit = sun_visibility_at(pix, light_idx, sun_seen);
-            if sun_hit.x > 0.5 {
-                sf = sun_hit.y;
-            } else {
-                let dvis = textureLoad(directional_visibility, vis_pix, i32(layer), 0);
-                sf = clamp(dvis.x, 0.0, 1.0);
-            }
-            if march_contact && sf > 0.0 && light_traces_shadows(light) {
-                sf = min(sf, contact_visibility(light, g.world_pos, select(g.N_plane, -g.N_plane, back)));
+            var term = sun_visibility_at(light_idx, sun_seen);
+            if term.a <= 0.5 { term = textureLoad(directional_visibility, vis_pix, i32(layer), 0); }
+            if term.a > 0.5 { arrives = saturate(term.rgb); }
+            if march_contact && any(arrives > vec3<f32>(0.0)) && light_traces_shadows(light) {
+                arrives = min(arrives, vec3<f32>(contact_visibility(light, g.world_pos, select(g.N_plane, -g.N_plane, back))));
             }
         }
         let incidence = light_directional_incidence(light, g.world_pos, g.eye);
-        lo += bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * sf;
+        lo += bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * arrives;
     }
     return lo;
 }
@@ -897,23 +885,24 @@ fn shade_deferred_light(
     let N_receiver = select(g.N_plane, -g.N_plane, back && g.two_sided);
     var sf = 1.0;
     var transmit = vec3<f32>(1.0);
-    let sun_hit = sun_visibility_at(pix, light_idx, sun_seen);
-    let sun_is_traced = !g.remapped && light.light_type == 0u && globals.sun_traced != 0u && sun_hit.x > 0.5;
+    let sun_term = sun_visibility_at(light_idx, sun_seen);
+    let sun_is_traced = !g.remapped && light.light_type == 0u && globals.sun_traced != 0u && sun_term.a > 0.5;
     if sun_is_traced {
-        sf = sun_hit.y;
+        transmit = sun_term.rgb;
         if !g.two_sided {
-            sf = min(sf, contact_visibility(light, g.world_pos, N_receiver));
+            transmit = min(transmit, vec3<f32>(contact_visibility(light, g.world_pos, N_receiver)));
         }
     } else if !g.remapped {
         sf = shadow_factor(light_idx, g.world_pos, N_receiver, clip_xy, globals.frame);
     } else if g.content_space == 0u && light.light_type != 0u {
         sf = raster_shadow_factor(light_idx, g.world_pos, N_lit, clip_xy);
     }
-    if sf > 0.0 && (!g.remapped || (g.content_space == 0u && light.light_type != 0u)) {
+    // A traced sun's rays took the colour of what they crossed themselves.
+    if !sun_is_traced && sf > 0.0 && (!g.remapped || (g.content_space == 0u && light.light_type != 0u)) {
         transmit = light_transmittance(light_idx, g.world_pos, N_lit);
     }
-    if !sun_is_traced && !g.remapped && light.light_type == 0u && sun_hit.x > 0.5 {
-        sf *= sun_hit.y;
+    if !sun_is_traced && !g.remapped && light.light_type == 0u {
+        transmit *= sun_term.rgb;
     }
     if shaped {
         return transmit * light_ltc(light, g.world_pos, g.lit_surface, g.V) * sf;
@@ -1067,7 +1056,7 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
 
     let sun_seen = textureLoad(sun_visibility, pix, 0);
     if globals.debug_mode == 26u {
-        return vec4<f32>(vec3<f32>(clamp(sun_seen.x, 0.0, 1.0)), 1.0);
+        return vec4<f32>(select(vec3<f32>(1.0), saturate(sun_seen.rgb), sun_seen.a > 0.5), 1.0);
     }
     var lo = vec3<f32>(0.0);
     let lit = lit_of(g);
@@ -1150,7 +1139,7 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
 
     let sun_seen = textureLoad(sun_visibility, pix, 0);
     if globals.debug_mode == 26u {
-        return vec4<f32>(vec3<f32>(clamp(sun_seen.x, 0.0, 1.0)), 1.0);
+        return vec4<f32>(select(vec3<f32>(1.0), saturate(sun_seen.rgb), sun_seen.a > 0.5), 1.0);
     }
 
     let lit = lit_of(g);
