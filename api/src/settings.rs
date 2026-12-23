@@ -102,38 +102,14 @@ pub const SHADOWS: Group = Group {
             "Shadows",
             &[choice("maps", "Shadow maps"), choice("rays", "Ray traced")],
             "rays",
-            "What shadows the primary sun: rays from each pixel to the sun's disk (the default; the cascaded shadow maps stay the sun's shadow on a device without hardware ray queries), or the cascaded shadow maps everywhere",
-        ),
-        integer(
-            "sun_ray_samples",
-            "Sun Rays per Pixel",
-            "Shadows",
-            (1, 16),
-            4,
-            "Shadow rays a pixel traces a frame towards the sun's disk when the sun is ray traced",
-        ),
-        integer(
-            "sun_ray_cut_outs",
-            "Sun Ray Cut-Out Tests",
-            "Shadows",
-            (0, 16),
-            16,
-            "Leaves, grass and fences a sun ray tests for holes before it counts as blocked: fewer is cheaper in foliage and darker under dense canopies; 0 shadows every cut-out as a solid card",
-        ),
-        number(
-            "sun_ray_range",
-            "Sun Ray Range (m)",
-            "Shadows",
-            (0.0, 20000.0, 100.0),
-            2000.0,
-            "Trace the ray-traced sun only within this distance of the eye (0: every pixel, every ray to the horizon): past it a pixel takes the far canopy stand-in or is lit unshadowed (fading in over the last fifth) and a ray is no longer than the range, so coarse far terrain does not throw large hard-edged shadows onto the near scene, and far pixels cost no rays",
+            "What shadows the sun: rays from each pixel to the sun's disk (the default), or its cascaded shadow maps, as on a device without hardware ray queries: cheaper on a slow GPU, coarser and only as far as the cascades reach. Voxel terrain is traced either way",
         ),
         toggle(
             "sun_far_cover",
             "Far Sun From Canopy Cover",
             "Shadows",
             true,
-            "Dim the sun by the canopy's cover where a surface lies under it (1 - 0.8 x cover x depth into the canopy: the ground fully, the crown tops not at all), from the cover grid, at any distance; past the traced range it is all the sun's shadow: a forest's floor stays shaded. Needs the canopy cover grid (ray tracing: canopy cover radius)",
+            "Dim the sun by the canopy's cover where a surface lies under it (1 - 0.8 x cover x depth into the canopy: the ground fully, the crown tops not at all), from the cover grid, past the distance below: a far forest's floor stays shaded. Needs the canopy cover grid (ray tracing: canopy cover radius)",
         ),
         number(
             "sun_far_cover_from",
@@ -142,13 +118,6 @@ pub const SHADOWS: Group = Group {
             (0.0, 20000.0, 100.0),
             1800.0,
             "Distance from the eye past which the canopy cover dims the sun (fading in over the fifth before it); 0: at every distance. Nearer, the traced impostor shadows (Mesh Impostors: Traced Sun Shadows, stored plants included) shade the canopy and the ground under it tree by tree, out to about 1.8 km, so the cover would shade them twice",
-        ),
-        toggle(
-            "sun_volume_shadows",
-            "Sun Meets Canopy Boxes",
-            "Shadows",
-            false,
-            "The ray-traced sun also meets the coarse canopy boxes: a box is a cell's axis-aligned bounds, so on a slope it holds air above the crowns and throws large straight-edged shadows. Off: the canopy cover grid dims the ground under the canopy instead",
         ),
         toggle(
             "leaf_transmission_lobe",
@@ -180,6 +149,13 @@ pub const SHADOWS: Group = Group {
             true,
             "Redraw only the shadow pages a moving caster touches",
         ),
+        toggle(
+            "glass_thickness",
+            "Glass Shadow Thickness",
+            "Shadows",
+            false,
+            "Shadow maps measure how thick the glass a light crosses is and darken and colour its shadow by it, not by its surface tint alone. The coloured shadow map takes twice its memory (on top of Shadow Memory) and translucent casters are drawn once more. Meshes with holes (open, not closed) are wrong. Shadow maps only: traced shadows are unchanged",
+        ),
     ],
 };
 
@@ -196,6 +172,7 @@ impl ShadowSettings {
             },
             ..Self::default()
         };
+        shadows.glass_thickness = settings.bool("glass_thickness");
         let f = |key| settings.number(key) as f32;
         let budget = &mut shadows.budget;
         budget.memory_bytes = (settings.number("memory_mb") * 1024.0 * 1024.0) as u64;
@@ -218,15 +195,9 @@ impl ShadowSettings {
             "rays" => SunMode::Rays,
             _ => SunMode::Maps,
         };
-        shadows.sun_ray_samples =
-            (settings.number("sun_ray_samples") as u32).clamp(1, SunMode::MAX_SAMPLES);
-        shadows.sun_ray_cut_outs =
-            (settings.number("sun_ray_cut_outs") as u32).min(SunMode::MAX_CUT_OUTS);
         shadows.leaf_transmission_lobe = settings.bool("leaf_transmission_lobe");
-        shadows.sun_ray_range = (settings.number("sun_ray_range") as f32).max(0.0);
         shadows.sun_far_cover = settings.bool("sun_far_cover");
         shadows.sun_far_cover_from = (settings.number("sun_far_cover_from") as f32).max(0.0);
-        shadows.sun_volume_shadows = settings.bool("sun_volume_shadows");
         shadows
     }
 }
@@ -272,35 +243,32 @@ mod tests {
 
     #[test]
     fn the_sun_is_shadowed_by_rays_unless_maps_are_chosen() {
-        let sun = |mode: &'static str, samples: f64| {
+        let sun = |mode: &'static str| {
             let settings = SHADOWS.resolve(|key| match key {
                 "sun_mode" => Some(helio_settings::Value::Text(mode.into())),
-                "sun_ray_samples" => Some(helio_settings::Value::Number(samples)),
                 _ => None,
             });
             ShadowSettings::from_settings(&settings)
         };
         assert_eq!(ShadowSettings::default().sun_mode, SunMode::Rays);
-        assert_eq!(sun("maps", 4.0).sun_mode, SunMode::Maps);
-        assert_eq!(sun("rays", 4.0).sun_mode, SunMode::Rays);
-        assert_eq!(sun("rays", 1000.0).sun_ray_samples, SunMode::MAX_SAMPLES);
-        assert_eq!(sun("rays", 0.0).sun_ray_samples, 1);
+        assert_eq!(sun("maps").sun_mode, SunMode::Maps);
+        assert_eq!(sun("rays").sun_mode, SunMode::Rays);
     }
 
     #[test]
-    fn sun_rays_test_every_cut_out_unless_asked_for_fewer() {
-        let cut_outs = |value: Option<f64>| {
+    fn glass_shadow_thickness_is_off_unless_chosen() {
+        let thickness = |value: Option<bool>| {
             let settings = SHADOWS.resolve(|key| {
-                (key == "sun_ray_cut_outs")
-                    .then_some(value.map(helio_settings::Value::Number))
+                (key == "glass_thickness")
+                    .then_some(value.map(helio_settings::Value::Bool))
                     .flatten()
             });
-            ShadowSettings::from_settings(&settings).sun_ray_cut_outs
+            ShadowSettings::from_settings(&settings).glass_thickness
         };
-        assert_eq!(cut_outs(None), SunMode::MAX_CUT_OUTS);
-        assert_eq!(cut_outs(Some(4.0)), 4);
-        assert_eq!(cut_outs(Some(0.0)), 0);
-        assert_eq!(cut_outs(Some(1000.0)), SunMode::MAX_CUT_OUTS);
+        assert!(!ShadowSettings::default().glass_thickness);
+        assert!(!thickness(None));
+        assert!(!thickness(Some(false)));
+        assert!(thickness(Some(true)));
     }
 
     #[test]

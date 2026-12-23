@@ -37,29 +37,6 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::rays::RAY_TRANSMISSION_SNIPPET,
 ];
 
-/// The sun's rays as the pass composes them (`sun_rays::shader_source`): the
-/// cut-outs' alpha in front, the meshes' cut-out test, both texture binding
-/// tiers.
-#[test]
-fn the_sun_rays_shader_validates_as_composed() {
-    for mode in [
-        helio_mats::MaterialBindingMode::BindingArray,
-        helio_mats::MaterialBindingMode::Expanded,
-    ] {
-        let binding = helio_mats::MaterialBindingConfig {
-            mode,
-            max_textures: 4,
-        };
-        validate(
-            &format!("sun rays ({mode:?})"),
-            &helio_core::shader::resolve_with(
-                &crate::sun_rays::shader_source(binding),
-                &crate::sun_rays::SNIPPETS,
-            ),
-        );
-    }
-}
-
 /// The lights' shadow shaders as their passes build them. (What casts into
 /// the views, the meshes' shadow passes, and what samples them, fog,
 /// validate in their own crates.)
@@ -85,8 +62,9 @@ fn production_shadow_shaders_validate() {
     }
 }
 
-/// Every reader that builds a `ShadowLight` takes the disk's size from the
-/// one rule (`sun_penumbra`), so the deferred and forward lookups agree.
+/// Every reader that builds a `ShadowLight` takes the
+/// light's size from the one rule (`light_shadow_size`), so a sun's penumbra
+/// is as wide in the deferred and forward lookups as traced.
 #[test]
 fn every_shadow_light_takes_its_penumbra_from_one_rule() {
     let lights = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -101,18 +79,11 @@ fn every_shadow_light_takes_its_penumbra_from_one_rule() {
                 continue;
             }
             seen += 1;
-            assert!(
-                line.contains(
-                    "shadow_light_size(light.light_type, light.inner_angle, light.shape)"
-                ),
-                "{path}: {line}"
-            );
+            assert!(line.contains("light_shadow_size(light)"), "{path}: {line}");
         }
     }
     assert_eq!(seen, 2);
     let filter = include_str!("../../../api/src/shaders/shadow_filter.wgsl");
-    assert!(filter
-        .contains("fn shadow_light_size(light_type: u32, inner_angle: f32, shape: vec4<f32>)"));
     // The disk path is the quality's own taps, not its own constants.
     assert!(filter.contains("shadow_config.pcss_blocker_samples"));
     assert!(filter.contains("shadow_config.pcss_filter_samples"));
@@ -808,23 +779,6 @@ fn gpu_a_traced_sun_nobody_samples_takes_no_faces() {
     assert_eq!(owners(&gpu.run(&rows, &skipped)), [0, 1, 2]);
 }
 
-/// The far canopy dimming of the sun reads the cover grid bilinearly between
-/// cell centres (one nearest cell was a hard-edged block per grid cell).
-#[test]
-fn far_sun_reads_the_cover_grid_bilinearly() {
-    let source = include_str!("../shaders/sun_rays.wgsl");
-    let body = source
-        .split("fn far_sun(")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}\n").next())
-        .expect("far_sun present");
-    assert!(body.contains("for (var k = 0; k < 4; k++)"), "four taps, bounded");
-    assert!(
-        !body.contains("canopy_cover[1u + u32(c.y) * side + u32(c.x)]"),
-        "no single nearest-cell read"
-    );
-}
-
 /// Calls `with` with the context of a frame that has a sun, whose graph collected
 /// `demands` (`None`: a host that collects none).
 fn frame<R>(
@@ -876,29 +830,50 @@ fn frame<R>(
     })
 }
 
-/// The sun's maps are skipped only on positive evidence: rays trace the sun, and the
+/// The sun's maps are skipped only on positive evidence: the direct pass has the sun, and the
 /// frame's demands were collected and do not name its maps. With them the cascades, so
 /// the nearest pyramid that places them, are not asked for.
 #[test]
-fn gpu_the_suns_maps_follow_the_frames_demands_only_while_rays_trace_it() {
-    let Gpu { device, queue, mut pass, .. } = Gpu::new(64, 8);
-    let traced = SunTraced::default();
-    pass.sun_traced = traced.clone();
+fn gpu_the_suns_maps_follow_the_frames_demands_only_with_the_direct_pass() {
+    let Gpu {
+        device,
+        queue,
+        mut pass,
+        ..
+    } = Gpu::new(64, 8);
     let nobody = helio_core::FrameDemands::default();
     let mut other = helio_core::FrameDemands::default();
     other.demand(helio_light_api::SHADOW_ATLAS);
     let mut fog = helio_core::FrameDemands::default();
     fog.demand(helio_light_api::SUN_SHADOW_MAPS);
-    for (rays, demands, drawn, why) in [
-        (false, Some(&nobody), true, "maps shadow the sun"),
-        (true, Some(&nobody), false, "rays do, and nobody samples the maps"),
-        (true, Some(&other), false, "another resource is not a demand for them"),
+    for (built, demands, drawn, why) in [
+        (
+            false,
+            Some(&nobody),
+            true,
+            "no direct pass: maps shadow the sun",
+        ),
+        (
+            true,
+            Some(&nobody),
+            false,
+            "its visibility does, and nobody samples the maps",
+        ),
+        (
+            true,
+            Some(&other),
+            false,
+            "another resource is not a demand for them",
+        ),
         (true, Some(&fog), true, "a consumer asks for them"),
         (true, Some(&nobody), false, "it stopped asking"),
         (true, None, true, "no demands were collected"),
-        (false, Some(&nobody), true, "rays stopped"),
+        (false, Some(&nobody), true, "no direct pass again"),
     ] {
-        traced.set(rays);
+        pass.direct = DirectBuilt::default();
+        if built {
+            pass.direct.set(helio_light_api::DirectQuality::Resampled);
+        }
         let asked = frame(&device, &queue, demands, |ctx| {
             pass.prepare(ctx).unwrap();
             let mut asked = helio_core::FrameDemands::default();
@@ -917,21 +892,69 @@ fn gpu_the_suns_maps_follow_the_frames_demands_only_while_rays_trace_it() {
 fn gpu_the_atlas_asks_for_the_suns_maps_only_for_transmissive_casters() {
     let Gpu { device, queue, .. } = Gpu::new(64, 8);
     let dirty = helio_light_api::ShadowDirtyBuffers::new(&device);
-    let (mut atlas, _retire) = ShadowAtlasPass::new_pair(&device, 256, dirty, Default::default());
+    let (mut atlas, _retire) =
+        ShadowAtlasPass::new_pair(&device, 256, dirty, Default::default(), false);
     for transmissive in [false, true, false] {
         atlas.has_transmissive = transmissive;
         let mut asked = helio_core::FrameDemands::default();
-        frame(&device, &queue, None, |ctx| atlas.declare_frame_demands(ctx, &mut asked));
-        assert_eq!(asked.contains(helio_light_api::SUN_SHADOW_MAPS), transmissive);
+        frame(&device, &queue, None, |ctx| {
+            atlas.declare_frame_demands(ctx, &mut asked)
+        });
+        assert_eq!(
+            asked.contains(helio_light_api::SUN_SHADOW_MAPS),
+            transmissive
+        );
     }
 }
 
-/// Runs the depth range reduction and the cascade matrices for one sun, with
-/// visible surfaces from 6 to 44 m and sky elsewhere. The splits and the four
-/// cascade matrices.
+/// The farthest and the nearest depth pyramids of a reversed-Z depth image.
+fn view_pyramids(gpu: &Gpu, size: [u32; 2], depths: &[f32]) -> [wgpu::Texture; 2] {
+    [f32::min as fn(f32, f32) -> f32, f32::max].map(|reduce| {
+        let levels = size[0].max(size[1]).ilog2() + 1;
+        let (mut texels, mut level, mut of) = (depths.to_vec(), depths.to_vec(), size);
+        for _ in 1..levels {
+            let next = of.map(|n| (n / 2).max(1));
+            let mut reduced = vec![None; (next[0] * next[1]) as usize];
+            for (i, &depth) in level.iter().enumerate() {
+                let (x, y) = (i as u32 % of[0], i as u32 / of[0]);
+                let to = (y / 2).min(next[1] - 1) * next[0] + (x / 2).min(next[0] - 1);
+                let cell: &mut Option<f32> = &mut reduced[to as usize];
+                *cell = Some(cell.map_or(depth, |held| reduce(held, depth)));
+            }
+            level = reduced.into_iter().map(Option::unwrap).collect();
+            texels.extend(&level);
+            of = next;
+        }
+        wgpu::util::DeviceExt::create_texture_with_data(
+            &gpu.device,
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("test HiZ"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&texels),
+        )
+    })
+}
+
+/// Runs the depth range reduction and the cascade matrices for one sun over a
+/// view's reversed-Z `depths` of `size`. The splits and the four cascade
+/// matrices.
 fn sun_cascades(
     gpu: &Gpu,
     camera: helio_core::GpuCameraUniforms,
+    (size, depths): ([u32; 2], &[f32]),
     sun_travel: glam::Vec3,
     media_reach: f32,
 ) -> ([f32; 4], [glam::Mat4; 4]) {
@@ -956,40 +979,10 @@ fn sun_cascades(
             media_reach,
         }),
     );
-    // A depth pyramid's coarse mip: reversed-Z, half surfaces and half sky.
-    let pyramid = |view_depth: f32| {
-        let texels: Vec<f32> = (0..16 * 9)
-            .map(|i| {
-                if i % 2 == 0 {
-                    camera.position_near[3] / view_depth
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        let texture = wgpu::util::DeviceExt::create_texture_with_data(
-            &gpu.device,
-            &gpu.queue,
-            &wgpu::TextureDescriptor {
-                label: Some("test HiZ"),
-                size: wgpu::Extent3d {
-                    width: 16,
-                    height: 9,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            bytemuck::cast_slice(&texels),
-        );
-        texture.create_view(&Default::default())
-    };
-    let (far, near) = (pyramid(40.0), pyramid(6.0));
+    let pyramids = view_pyramids(gpu, size, depths);
+    let [far, near] = pyramids
+        .each_ref()
+        .map(|t| t.create_view(&Default::default()));
     let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
     let bounds = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("test depth bounds"),
@@ -1000,13 +993,18 @@ fn sun_cascades(
             entry(2, gpu.pass.camera_buf.as_entire_binding()),
             entry(3, gpu.pass.depth_bounds_buf.as_entire_binding()),
             entry(4, gpu.pass.uniform_buf.as_entire_binding()),
+            entry(5, gpu.pass.view_range_buf.as_entire_binding()),
         ],
     });
     let mut e = gpu.device.create_command_encoder(&Default::default());
     {
         let mut pass = e.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&gpu.pass.depth_bounds_pipeline);
         pass.set_bind_group(0, &bounds, &[]);
+        let [measure, split] = &gpu.pass.depth_bounds_pipelines;
+        pass.set_pipeline(measure);
+        let [x, y] = view_range_groups(Some(&pyramids[0]));
+        pass.dispatch_workgroups(x, y, 1);
+        pass.set_pipeline(split);
         pass.dispatch_workgroups(1, 1, 1);
     }
     {
@@ -1022,6 +1020,55 @@ fn sun_cascades(
     let splits = faces[4].light_view_proj[..4].try_into().unwrap();
     let cascades = std::array::from_fn(|i| glam::Mat4::from_cols_array(&faces[i].light_view_proj));
     (splits, cascades)
+}
+
+/// A wide, level view over flat ground: the horizon's texels share their
+/// pyramid cells with the sky, and the view's corners are farther from the eye
+/// than they are deep. Every surface the view shows lies inside the last split,
+/// by its distance from the eye, which is what picks a cascade.
+#[test]
+fn gpu_the_cascades_reach_the_horizon_and_the_corners_of_the_view() {
+    let gpu = Gpu::new(1, 1);
+    let eye = glam::Vec3::new(0.0, 1.8, 0.0);
+    let (fov_y, near) = (70f32.to_radians(), 0.1);
+    // Odd halves on the way down: the last cells hold what is left over.
+    let size = [350u32, 150];
+    let aspect = size[0] as f32 / size[1] as f32;
+    let view = glam::camera::rh::view::look_to_mat4(eye, glam::Vec3::NEG_Z, glam::Vec3::Y);
+    let proj = helio_core::depth::perspective(fov_y, aspect, near);
+    let camera = helio_core::GpuCameraUniforms::new(
+        view,
+        proj,
+        eye,
+        near,
+        10_000.0,
+        0,
+        [0.0; 2],
+        proj * view,
+    );
+    let tan_y = (fov_y * 0.5).tan();
+    let mut farthest = 0.0f32;
+    let depths: Vec<f32> = (0..size[0] * size[1])
+        .map(|i| {
+            let (x, y) = (i % size[0], i / size[0]);
+            let across = ((x as f32 + 0.5) / size[0] as f32 * 2.0 - 1.0) * tan_y * aspect;
+            let down = ((y as f32 + 0.5) / size[1] as f32 * 2.0 - 1.0) * tan_y;
+            if down <= 0.0 {
+                return 0.0;
+            }
+            let depth = eye.y / down;
+            farthest = farthest.max(depth * glam::Vec3::new(across, down, 1.0).length());
+            near / depth
+        })
+        .collect();
+    let sun = glam::Vec3::new(0.3, -0.8, 0.2).normalize();
+    let (splits, _) = sun_cascades(&gpu, camera, (size, &depths), sun, 0.0);
+    // Past the farthest surface by the reduction's margin (1.1) and its
+    // lattice (an eighth), no more: the maps' texels are for what is seen.
+    assert!(
+        (farthest..farthest * 1.1 * 1.125).contains(&splits[3]),
+        "the last split of {splits:?}, the farthest surface at {farthest} m"
+    );
 }
 
 /// Pulsar-Native#2380's camera, looking up at a canopy with sky behind it: a
@@ -1078,6 +1125,15 @@ fn gpu_media_reach_keeps_sky_rays_inside_the_sun_cascades() {
         count
     };
 
+    // Leaves from 6 to 40 m with sky between them.
+    let depths: Vec<f32> = (0..16 * 9)
+        .map(|i| match i % 4 {
+            0 => near / 6.0,
+            2 => near / 40.0,
+            _ => 0.0,
+        })
+        .collect();
+    let leaves = ([16, 9], depths.as_slice());
     let (elevation, mut bare_total) = (38f32.to_radians(), 0);
     for azimuth in [35f32, 215.0, 270.0] {
         let azimuth = azimuth.to_radians();
@@ -1086,8 +1142,8 @@ fn gpu_media_reach_keeps_sky_rays_inside_the_sun_cascades() {
             elevation.sin(),
             -azimuth.cos() * elevation.cos(),
         );
-        let (bare, bare_cascades) = sun_cascades(&gpu, camera, -toward_sun, 0.0);
-        let (covered, cascades) = sun_cascades(&gpu, camera, -toward_sun, REACH);
+        let (bare, bare_cascades) = sun_cascades(&gpu, camera, leaves, -toward_sun, 0.0);
+        let (covered, cascades) = sun_cascades(&gpu, camera, leaves, -toward_sun, REACH);
         assert!(
             bare[3] < REACH,
             "the surfaces end before the medium: {bare:?}"
@@ -1099,4 +1155,139 @@ fn gpu_media_reach_keeps_sky_rays_inside_the_sun_cascades() {
         assert_eq!(outside(covered, &cascades), 0, "sun azimuth {azimuth} rad");
     }
     assert!(bare_total > 0, "the camera no longer leaves the cascades");
+}
+
+/// A receiver behind glass is filtered by the surface tint of layer 0 and, when
+/// the atlas has the optical depth layer, by `exp(-|optical depth|)` of the
+/// volume (the sign only says which way the faces were wound). A receiver in
+/// front of the glass is not, and a one layer atlas reads exactly as it did.
+#[test]
+fn gpu_the_glass_tint_absorbs_by_the_optical_depth_layer() {
+    let Gpu { device, queue, .. } = Gpu::new(64, 8);
+    let source = helio_core::shader::resolve_with(
+        "//!use shadow_atlas
+@group(0) @binding(0) var<storage, read> shadow_matrices: array<LightMatrix>;
+@group(0) @binding(1) var one: texture_2d_array<f32>;
+@group(0) @binding(2) var two: texture_2d_array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<vec4f>;
+@compute @workgroup_size(1)
+fn main() {
+    out[0] = vec4f(budget_glass_tint(one, vec2f(0.5), 0, 0.2), 0.0);
+    out[1] = vec4f(budget_glass_tint(two, vec2f(0.5), 0, 0.2), 0.0);
+    out[2] = vec4f(budget_glass_tint(two, vec2f(0.5), 0, 0.9), 0.0);
+}
+",
+        &[helio_light_api::SHADOW_ATLAS_SNIPPET],
+    );
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("glass tint"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("glass tint"),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    // One unbudgeted face (all zero: layer 0, whole atlas, full strength).
+    let matrices = buffer(&device, "matrices", 96, wgpu::BufferUsages::STORAGE);
+    // Every texel: a surface that blocks half the red, its nearest pane at
+    // `1 - depth` 0.5; then the optical depth -1, 0, 2.
+    let half = |v: f32| -> u16 {
+        match v {
+            v if v == 0.0 => 0,
+            0.5 => 0x3800,
+            -1.0 => 0xbc00,
+            2.0 => 0x4000,
+            _ => unreachable!("half float of {v}"),
+        }
+    };
+    let atlas = |layers: u32| {
+        let texels: Vec<u16> = (0..layers)
+            .flat_map(|layer| {
+                let texel = if layer == 0 {
+                    [0.5, 0.0, 0.0, 0.5]
+                } else {
+                    [-1.0, 0.0, 2.0, 0.0]
+                };
+                std::iter::repeat_n(texel.map(half), 16).flatten()
+            })
+            .collect();
+        wgpu::util::DeviceExt::create_texture_with_data(
+            &device,
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: Some("transmittance"),
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: helio_light_api::SHADOW_TRANSMITTANCE_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&texels),
+        )
+        .create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        })
+    };
+    let (one, two) = (atlas(1), atlas(2));
+    let out = buffer(
+        &device,
+        "out",
+        48,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let staging = buffer(
+        &device,
+        "staging",
+        48,
+        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+    );
+    let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("glass tint"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            entry(0, matrices.as_entire_binding()),
+            entry(1, wgpu::BindingResource::TextureView(&one)),
+            entry(2, wgpu::BindingResource::TextureView(&two)),
+            entry(3, out.as_entire_binding()),
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&out, 0, &staging, 0, 48);
+    queue.submit([encoder.finish()]);
+    staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = staging.slice(..).get_mapped_range().unwrap();
+    let tint: &[f32] = bytemuck::cast_slice(&bytes);
+    let near = |at: usize, want: [f32; 3]| {
+        for c in 0..3 {
+            let got = tint[at * 4 + c];
+            assert!(
+                (got - want[c]).abs() < 1e-3,
+                "tint {at}: {got} for {}",
+                want[c]
+            );
+        }
+    };
+    near(0, [0.5, 1.0, 1.0]);
+    near(1, [0.5 * (-1.0f32).exp(), 1.0, (-2.0f32).exp()]);
+    near(2, [1.0, 1.0, 1.0]);
 }

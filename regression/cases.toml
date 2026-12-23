@@ -57,6 +57,7 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "lights_many_path_traced_1k"
+max = { mre = 0.2 }
 
 [[case.metric]]
 type = "temporal"
@@ -126,6 +127,7 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "lights_many_path_traced_10k"
+max = { mre = 0.15 }
 
 [[case.metric]]
 type = "temporal"
@@ -195,6 +197,7 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "lights_many_path_traced_50k"
+max = { mre = 0.15 }
 
 [[case.metric]]
 type = "temporal"
@@ -259,6 +262,7 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "sun_penumbra_path_traced"
+max = { mre = 0.04 }
 
 [[case.metric]]
 type = "temporal"
@@ -305,6 +309,7 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "lights_many_sun_path_traced"
+max = { mre = 0.06 }
 
 [[case.metric]]
 type = "temporal"
@@ -351,6 +356,7 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "lights_many_path_traced_1k"
+max = { mre = 0.15 }
 
 [[case.metric]]
 type = "temporal"
@@ -373,3 +379,21 @@ type = "log"
 id = "deferred_light_ms"
 prefix = "[timings] DeferredLight "
 report_only = true
+
+[[case]]
+name = "glass_shadow_thickness"
+guards = """
+Coloured glass shadows that absorb by thickness (the Glass Shadow Thickness
+setting, off by default): `sun_penumbra` with a 5 cm and a 1 m slab of the same
+green glass, the sun from its shadow maps. The thick slab's shadow is darker
+and greener. Not part of the gate until it has stored values."""
+exe = "sun_penumbra"
+package = "lights-examples"
+gate = false
+timeout_s = 300
+env = { HELIO_DEBUG_MODE = "250", HELIO_DIRECT_ENABLED = "0", HELIO_GLASS = "1", HELIO_GLASS_THICKNESS = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"

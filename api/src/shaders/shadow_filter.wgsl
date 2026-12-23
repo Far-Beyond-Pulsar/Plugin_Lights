@@ -22,37 +22,10 @@ struct ShadowLight {
     direction:    vec3<f32>, // Direction the light shines along (directional, spot).
     shadow_index: u32,       // First face in `shadow_matrices`, or LIGHT_NO_SHADOW.
     light_type:   u32,       // `LIGHT_*`: 0 directional, 1 point, 2 spot, 3 area.
-    // Physical light size for PCSS (`shadow_light_size`):
+    // Physical light size for PCSS (`light_shadow_size`):
     // - directional: tangent of disk angular radius (radians -> tan)
     // - local (point/spot/area): world-space emitter radius in metres (0 = delta)
     size:         f32,
-}
-
-// Unified physical light size for PCSS from `GpuLight`:
-// - Directional: `tan(shape.y)` (angular radius in radians), falling back to
-//   `max(inner_angle, 0.0)` when `shape.y <= 0`.
-// - Local: equivalent emitter radius in metres from `shape` (`LIGHT_SHAPE_*`:
-//   0 sphere, 1 rect, 2 disk, 3 tube). Zero for a delta point/spot light.
-fn shadow_light_size(light_type: u32, inner_angle: f32, shape: vec4<f32>) -> f32 {
-    if light_type == 0u {
-        if shape.y > 0.0 {
-            return tan(min(shape.y, 1.4));
-        }
-        return max(inner_angle, 0.0);
-    }
-    let kind = u32(shape.x + 0.5);
-    if kind == 1u {
-        // Rect: half-diagonal of width (z) x height (w).
-        if shape.z > 0.0 && shape.w > 0.0 {
-            return 0.5 * sqrt(shape.z * shape.z + shape.w * shape.w);
-        }
-        return 0.0;
-    }
-    if kind == 3u {
-        // Tube: radius (y) and length (z).
-        return max(max(shape.y, 0.0), 0.25 * max(shape.z, 0.0));
-    }
-    return max(shape.y, 0.0);
 }
 
 // Vogel disk sampling - blue-noise-like spiral pattern for PCF / PCSS.

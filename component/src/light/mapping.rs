@@ -1,10 +1,6 @@
 use std::f32::consts::PI;
 
 use helio_light_api::{GpuLight, LightShape, LightType as HelioLightType};
-use serde_json::Value;
-
-use super::LightComponent;
-
 impl super::LightComponentGpuMirror {
     /// Translate this `#[gpu]`-mirrored companion into Helio's GPU light
     /// representation -- single source of truth for the `LightComponent` ->
@@ -22,8 +18,9 @@ impl super::LightComponentGpuMirror {
     /// layout choice, unrelated to units or semantics) plus the one piece
     /// that structurally cannot happen any earlier:
     ///
-    /// The shape (`GpuLight::shape`, `tangent`): a directional light's disc
-    /// when its emitter disk is on; a point or spot light's sphere of
+    /// The shape (`GpuLight::shape`, `tangent`): none for a directional
+    /// light, whose disc [`super::sun_angular_radius`] writes in its source
+    /// row; a point or spot light's sphere of
     /// `source_radius`, a tube where `source_length` is set; an area light's
     /// `area_shape`. The tangent is the light's own X (the tube's axis, the
     /// rect's width); `LightSourceRow::of` turns it with the light's
@@ -98,12 +95,7 @@ impl super::LightComponentGpuMirror {
         let tube = [LightShape::Tube as u32 as f32, radius, length, 0.0];
         let sphere = [LightShape::Sphere as u32 as f32, radius, 0.0, 0.0];
         if kind == HelioLightType::Directional as u32 {
-            let disc = if self.emitter_disk.disk_enabled.0 != 0 {
-                nonnegative(self.emitter_disk.angular_radius_degrees.0)
-            } else {
-                0.0
-            };
-            return [LightShape::Sphere as u32 as f32, disc, 0.0, 0.0];
+            return [0.0; 4];
         }
         if kind != HelioLightType::Area as u32 {
             return if length > 0.0 { tube } else { sphere };
@@ -190,28 +182,9 @@ fn physical_intensity(
     (value / lumens_per_candela).min(f32::MAX)
 }
 
-impl LightComponent {
-    pub fn from_component_data(data: &Value) -> Self {
-        let mut light = Self::default();
-        if let Some(obj) = data.as_object() {
-            light.general.apply_from_component_data(obj);
-            light.intensity.apply_from_component_data(obj);
-            light.color.apply_from_component_data(obj);
-            light.attenuation.apply_from_component_data(obj);
-            light.shadows.apply_from_component_data(obj);
-            light.volumetrics.apply_from_component_data(obj);
-            light.light_function.apply_from_component_data(obj);
-            light.emitter_disk.apply_from_component_data(obj);
-            light.performance.apply_from_component_data(obj);
-            light.advanced.apply_from_component_data(obj);
-        }
-        light
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::{AreaShape, IntensityUnits, LightType};
+    use super::super::{AreaShape, IntensityUnits, LightComponent, LightType};
     use super::*;
     use pulsar_world_registry::GpuMirrored;
 
@@ -271,10 +244,20 @@ mod tests {
 
         light.shadows.cast_shadows = true;
         assert_eq!(light.to_gpu_mirror().to_helio_gpu_light().shadow_index, 0);
-        assert!(light.to_gpu_mirror().to_helio_gpu_light().ray_traced_shadows());
+        assert!(
+            light
+                .to_gpu_mirror()
+                .to_helio_gpu_light()
+                .ray_traced_shadows()
+        );
 
         light.shadows.cast_shadows = false;
-        assert!(!light.to_gpu_mirror().to_helio_gpu_light().ray_traced_shadows());
+        assert!(
+            !light
+                .to_gpu_mirror()
+                .to_helio_gpu_light()
+                .ray_traced_shadows()
+        );
         assert_eq!(
             light.to_gpu_mirror().to_helio_gpu_light().shadow_index,
             u32::MAX
@@ -363,13 +346,5 @@ mod tests {
         let gpu = light.to_gpu_mirror().to_helio_gpu_light();
         assert_eq!(gpu.light_type, HelioLightType::Point as u32);
         assert_eq!(gpu.shape, [LightShape::Tube as u32 as f32, 0.05, 1.0, 0.0]);
-
-        let mut sun = LightComponent::default();
-        sun.general.light_type = LightType::Directional;
-        assert_eq!(sun.to_gpu_mirror().to_helio_gpu_light().shape, [0.0; 4]);
-        sun.emitter_disk.disk_enabled = true;
-        sun.emitter_disk.angular_radius_degrees = 0.5;
-        let shape = sun.to_gpu_mirror().to_helio_gpu_light().shape;
-        assert!((shape[1] - 0.5f32.to_radians()).abs() < 1e-7);
     }
 }

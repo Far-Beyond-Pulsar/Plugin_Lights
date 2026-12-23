@@ -122,12 +122,18 @@ pub const MAX_SUN_ANGULAR_RADIUS_DEGREES: f32 = 10.0;
 /// directional light with no authored radius (0) shadows with.
 pub const SUN_ANGULAR_RADIUS_DEGREES: f32 = 0.2679;
 
-/// A directional light's disk as its shadow reads it (WGSL `ShadowLight::
-/// penumbra`): the tangent of its angular radius, `source_radius` in degrees
-/// (0, unauthored: the real sun's), scaled by `shadow_softness` (0: a point
-/// source, a hard edge). Carried in `GpuLight::inner_angle`, which only a spot
-/// light's cone reads.
-pub fn sun_penumbra(light: &LightComponent) -> f32 {
+/// A directional light's angular radius in radians, the one size its light and
+/// its shadow come from (`GpuLight::shape`'s y): its Emitter Disk's when that
+/// is shown, so that what is seen in the sky is what lights; otherwise
+/// `source_radius` (0, unauthored: the real sun's) with its tangent, the width
+/// of the penumbra, scaled by `shadow_softness` (0: a point source, a hard
+/// edge).
+pub fn sun_angular_radius(light: &LightComponent) -> f32 {
+    let radians = |degrees: f32| degrees.min(MAX_SUN_ANGULAR_RADIUS_DEGREES).to_radians();
+    let disk = &light.emitter_disk;
+    if disk.disk_enabled && disk.angular_radius_degrees > 0.0 {
+        return radians(disk.angular_radius_degrees);
+    }
     let authored = light.attenuation.source_radius;
     let softness = light.shadows.shadow_softness;
     if !(authored.is_finite() && softness.is_finite()) || authored < 0.0 || softness <= 0.0 {
@@ -138,18 +144,14 @@ pub fn sun_penumbra(light: &LightComponent) -> f32 {
     } else {
         authored
     };
-    degrees
-        .min(MAX_SUN_ANGULAR_RADIUS_DEGREES)
-        .to_radians()
-        .tan()
-        * softness.min(10.0)
+    (radians(degrees).tan() * softness.min(10.0)).atan()
 }
 
 impl LightSourceRow {
     pub fn of(light: &LightComponent) -> Self {
         let mut row: Self = bytemuck::cast(light.to_gpu_mirror().to_helio_gpu_light());
         if light.general.light_type == super::LightType::Directional {
-            row.inner_angle = sun_penumbra(light);
+            row.shape[1] = sun_angular_radius(light);
         }
         let rotation = light.advanced.rotation_offset.map(f32::to_radians);
         let turn =
@@ -217,14 +219,19 @@ mod tests {
         light
     }
 
+    fn radius(light: &LightComponent) -> f32 {
+        LightSourceRow::of(light).shape[1]
+    }
+
     #[test]
     fn a_suns_default_radius_is_the_real_suns_and_zero_softness_a_point_source() {
-        let real = SUN_ANGULAR_RADIUS_DEGREES.to_radians().tan();
-        assert!((LightSourceRow::of(&sun(0.0, 1.0)).inner_angle - real).abs() < 1e-7);
-        assert_eq!(LightSourceRow::of(&sun(0.0, 0.0)).inner_angle, 0.0);
-        // A spot's cone is untouched by the sun's disk.
+        let real = SUN_ANGULAR_RADIUS_DEGREES.to_radians();
+        assert!((radius(&sun(0.0, 1.0)) - real).abs() < 1e-7);
+        assert_eq!(radius(&sun(0.0, 0.0)), 0.0);
+        // A spot's shape and cone are its own.
         let mut spot = sun(5.0, 1.0);
         spot.general.light_type = crate::LightType::Spot;
+        assert_eq!(radius(&spot), 5.0);
         assert_eq!(
             LightSourceRow::of(&spot).inner_angle,
             spot.attenuation.inner_cone_angle.to_radians().cos()
@@ -232,18 +239,25 @@ mod tests {
     }
 
     #[test]
-    fn a_suns_radius_and_softness_set_the_penumbra_tangent() {
-        let real = LightSourceRow::of(&sun(0.2675, 1.0)).inner_angle;
-        assert!((real - 0.2675_f32.to_radians().tan()).abs() < 1e-7);
-        let doubled = LightSourceRow::of(&sun(0.2675, 2.0)).inner_angle;
-        assert!((doubled - 2.0 * real).abs() < 1e-7);
-        assert_eq!(LightSourceRow::of(&sun(0.2675, 0.0)).inner_angle, 0.0);
+    fn a_suns_radius_and_softness_set_the_width_of_its_penumbra() {
+        let real = radius(&sun(0.2675, 1.0));
+        assert!((real - 0.2675_f32.to_radians()).abs() < 1e-7);
+        assert!((radius(&sun(0.2675, 2.0)).tan() - 2.0 * real.tan()).abs() < 1e-7);
+        assert_eq!(radius(&sun(0.2675, 0.0)), 0.0);
         // The radius is bounded, and bad values are a hard edge.
-        let widest = LightSourceRow::of(&sun(90.0, 1.0)).inner_angle;
-        assert!((widest - MAX_SUN_ANGULAR_RADIUS_DEGREES.to_radians().tan()).abs() < 1e-7);
-        assert_eq!(LightSourceRow::of(&sun(f32::NAN, 1.0)).inner_angle, 0.0);
-        assert_eq!(LightSourceRow::of(&sun(-1.0, 1.0)).inner_angle, 0.0);
-        assert_eq!(LightSourceRow::of(&sun(1.0, f32::NAN)).inner_angle, 0.0);
+        let widest = MAX_SUN_ANGULAR_RADIUS_DEGREES.to_radians();
+        assert!((radius(&sun(90.0, 1.0)) - widest).abs() < 1e-6);
+        for bad in [sun(f32::NAN, 1.0), sun(-1.0, 1.0), sun(1.0, f32::NAN)] {
+            assert_eq!(radius(&bad), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_sun_whose_disk_is_shown_is_as_wide_as_it() {
+        let mut moon = sun(0.2675, 2.0);
+        moon.emitter_disk.disk_enabled = true;
+        moon.emitter_disk.angular_radius_degrees = 2.5;
+        assert!((radius(&moon) - 2.5_f32.to_radians()).abs() < 1e-7);
     }
 
     #[test]

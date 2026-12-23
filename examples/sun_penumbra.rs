@@ -1,12 +1,16 @@
 //! Direct directional-disc penumbra smoke & regression scene: side-by-side
 //! near-contact blocker (crisp contact shadow) vs elevated far blocker (wide
 //! soft penumbra) under one directional disc sun, with no GI or sky ambient.
+//!
+//! `HELIO_GLASS=1` adds a thin and a thick slab of the same coloured glass and
+//! shadows the sun from its maps; `HELIO_GLASS_THICKNESS=1` then turns on the
+//! glass shadow thickness setting, so the thick slab's shadow is darker.
 
 use std::sync::Arc;
 
 use helio::{Camera, Renderer, RendererBuilder, RendererConfig};
 use helio_capture::SurfaceCapture;
-use helio_light_api::{DirectSettings, GpuLight, LightType};
+use helio_light_api::{DirectSettings, GpuLight, LightType, ShadowSettings, SunMode};
 use helio_pass_reference::ReferenceSettings;
 use lights_examples::{
     box_mesh, flush_scene_db, make_material, new_scene_db_with_gpu_mirror, plane_mesh,
@@ -85,6 +89,16 @@ impl ApplicationHandler for App {
                 ReferenceSettings::default(),
             ))
             .with_feature(direct);
+        let glass = std::env::var("HELIO_GLASS").is_ok_and(|v| v == "1");
+        let config = if glass {
+            config.with_feature(ShadowSettings {
+                sun_mode: SunMode::Maps,
+                glass_thickness: std::env::var("HELIO_GLASS_THICKNESS").is_ok_and(|v| v == "1"),
+                ..Default::default()
+            })
+        } else {
+            config
+        };
         let mut scene_db = new_scene_db_with_gpu_mirror(&device, &queue);
         let mut renderer = RendererBuilder::new(config, scene_db_handle(&scene_db))
             .with_pass_build_context(Box::new(helio_mesh_host::presets::deferred))
@@ -151,6 +165,44 @@ impl ApplicationHandler for App {
             ),
             far_scale.length() * 0.5,
         );
+
+        if glass {
+            // Green glass: the same surface, 5 cm and 1 m of it.
+            let glass_mat = spawn_material(
+                world,
+                helio_mats::host_rows::MaterialComponent::from(
+                    helio_mats::MaterialRow::from_surface(
+                        [0.9, 0.95, 0.9],
+                        0.5,
+                        0.05,
+                        0.0,
+                        [0.0; 3],
+                        0.0,
+                    )
+                    .with_glass(helio_mats::MaterialGlass {
+                        weight: 1.0,
+                        ior: 1.5,
+                        thickness: 0.05,
+                        absorption: [2.0, 0.3, 2.0],
+                    }),
+                ),
+            );
+            for (x, height) in [(-0.3, 0.05), (1.0, 1.0)] {
+                let scale = glam::Vec3::new(0.9, height, 0.9);
+                let centre = glam::Vec3::new(x, 1.6, 1.0);
+                let _ = spawn_object(
+                    world,
+                    unit,
+                    glass_mat,
+                    glam::Mat4::from_scale_rotation_translation(
+                        scale,
+                        glam::Quat::IDENTITY,
+                        centre,
+                    ),
+                    scale.length() * 0.5,
+                );
+            }
+        }
 
         // One directional sun with a wide enough angular disc (0.045 rad) to
         // make near vs far penumbra width unmistakably distinct.

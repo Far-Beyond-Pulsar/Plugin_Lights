@@ -17,7 +17,10 @@ pub const SHADOW_ATLAS: &str = "shadow_atlas";
 /// Graph key of the static casters' cached atlas (same form).
 pub const STATIC_SHADOW_ATLAS: &str = "static_shadow_atlas";
 /// Graph key of the casters' coloured transmittance (`Rgba16Float`
-/// `D2Array`: rgb the absorption, a the depth of a translucent caster).
+/// `D2Array`). Layer 0: rgb the surfaces' absorption, a the depth of the
+/// nearest translucent caster. With [`ShadowSettings::glass_thickness`] a
+/// second layer holds rgb the signed optical depth of the casters' volumes
+/// (`|rgb|` is the absorption per metre times the metres crossed).
 pub const SHADOW_TRANSMITTANCE: &str = "shadow_transmittance";
 /// Graph key of the atlas's comparison sampler.
 pub const SHADOW_SAMPLER: &str = "shadow_sampler";
@@ -139,6 +142,23 @@ impl ShadowAtlasDemand {
     }
 }
 
+/// Whether the graph being built draws shadow maps: the shadow views' node has
+/// run, and built them ([`ShadowDirtyBuffers`] is their graph's). For a node
+/// after them.
+pub fn shadow_maps_built(env: &mut helio_feature_api::BuildEnv<'_>) -> bool {
+    env.shared_existing::<ShadowDirtyBuffers>().is_some()
+}
+
+/// Whether a pass that lights points no ray stream stands for (a glass
+/// layer's fragment, fog) traces their shadows inline in the graph being
+/// built: there are ray queries, and no shadow maps to read, since the ray
+/// tier draws none for its opaque surfaces. With maps it reads them, which a
+/// graph without ray queries always builds. For a node after the shadow
+/// views' ([`shadow_maps_built`]).
+pub fn shadows_traced(env: &mut helio_feature_api::BuildEnv<'_>) -> bool {
+    helio_feature_api::ray_queries_supported(env) && !shadow_maps_built(env)
+}
+
 /// The shadow views' dirty flags, one word a caster: the shadow views set bit
 /// `f` of it when the matrix of the caster's face `f` changes, and whatever draws into
 /// the shadow casters reads them to know which faces to redraw (the meshes'
@@ -250,6 +270,9 @@ pub struct ShadowAtlasFrameData<'a> {
     pub static_face_view: &'a wgpu::TextureView,
     pub static_array_view: &'a wgpu::TextureView,
     pub transmittance_face_view: &'a wgpu::TextureView,
+    /// The optical depth layer (same size as [`Self::transmittance_face_view`],
+    /// cleared with it); `None` while [`ShadowSettings::glass_thickness`] is off.
+    pub transmittance_thickness_view: Option<&'a wgpu::TextureView>,
     pub spread_back_view: Option<&'a wgpu::TextureView>,
     pub spread_matrices: Option<&'a wgpu::Buffer>,
     pub spread: Option<ShadowSpreadJob>,

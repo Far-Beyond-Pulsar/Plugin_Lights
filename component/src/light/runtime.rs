@@ -20,6 +20,26 @@ fn decode_light_component(data: &serde_json::Value) -> Result<LightComponent, St
     }
 }
 
+impl LightComponent {
+    /// A light from the flat property shape.
+    pub fn from_component_data(data: &serde_json::Value) -> Self {
+        let mut light = Self::default();
+        if let Some(obj) = data.as_object() {
+            light.general.apply_from_component_data(obj);
+            light.intensity.apply_from_component_data(obj);
+            light.color.apply_from_component_data(obj);
+            light.attenuation.apply_from_component_data(obj);
+            light.shadows.apply_from_component_data(obj);
+            light.volumetrics.apply_from_component_data(obj);
+            light.light_function.apply_from_component_data(obj);
+            light.emitter_disk.apply_from_component_data(obj);
+            light.performance.apply_from_component_data(obj);
+            light.advanced.apply_from_component_data(obj);
+        }
+        light
+    }
+}
+
 // Helio holds no light actor: the light's derived `LightSourceRow` follows
 // every write through SceneDB, removing the component clears it, and a
 // disabled light's row says so (`general.enabled` is part of it). The
@@ -49,6 +69,19 @@ mod tests {
         light.general.light_type = LightType::Directional;
         assert_eq!(LightComponent::streaming_reach(&light), None);
         assert_eq!(LightComponent::streaming_reach(&0_u32), None);
+    }
+
+    #[test]
+    fn players_see_the_servers_switch_brightness_and_color() {
+        use pulsar_reflection::EngineClass as _;
+        let mut replicated: Vec<_> = LightComponent::default()
+            .get_properties()
+            .into_iter()
+            .filter(|property| property.replicated)
+            .map(|property| property.name)
+            .collect();
+        replicated.sort_unstable();
+        assert_eq!(replicated, ["color", "enabled", "intensity"]);
     }
 
     #[test]

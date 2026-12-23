@@ -6,7 +6,7 @@ use serde_json::Value;
 // Fields added later load from levels saved before them.
 #[serde(default)]
 pub struct ColorLightProps {
-    #[property(category = "Color")]
+    #[property(category = "Color", replicated)]
     #[gpu]
     pub color: [f32; 4],
     #[property(category = "Color")]

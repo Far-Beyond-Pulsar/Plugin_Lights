@@ -116,7 +116,6 @@ impl Feature for ShadowViewsFeature {
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.occlusion_tracer(crate::atlas_tracer::tracer());
-        registrar.node(crate::sun_rays::node());
         // Hot reload swaps the matrix pass, atlas pass, and retire pass with
         // every pass sharing the dirty flags / buffers.
         registrar.swap_shares::<LightDirtyFlags, ShadowMatrixPass>();
@@ -165,7 +164,10 @@ impl Feature for ShadowViewsFeature {
                         usage: wgpu::BufferUsages::STORAGE,
                         mapped_at_creation: false,
                     });
-                    let traced = build.env.shared(crate::SunTraced::default).clone();
+                    let direct = build
+                        .env
+                        .shared(helio_light_api::DirectBuilt::default)
+                        .clone();
                     let demand = build.env.shared(ShadowAtlasDemand::default).clone();
                     build.graph.add_pass(Box::new(
                         ShadowMatrixPass::new(
@@ -178,7 +180,7 @@ impl Feature for ShadowViewsFeature {
                             atlas_size,
                         )
                         .with_budget(budget)
-                        .with_sun_traced(traced)
+                        .with_direct(direct)
                         .with_demand(demand),
                     ));
                     build.env.shared(|| dirty);
@@ -209,13 +211,15 @@ impl Feature for ShadowViewsFeature {
                         .env
                         .shared(ShadowAtlasControl::default)
                         .clone();
-                    let (_, atlas_size) = shadow_settings(build.env)
-                        .atlas(build.env.device.limits().max_texture_dimension_2d)?;
+                    let settings = shadow_settings(build.env);
+                    let (_, atlas_size) =
+                        settings.atlas(build.env.device.limits().max_texture_dimension_2d)?;
                     let (atlas_pass, retire_pass) = ShadowAtlasPass::new_pair(
                         build.env.device,
                         atlas_size,
                         dirty_buffers,
                         control,
+                        settings.glass_thickness,
                     );
                     build.graph.add_pass(Box::new(atlas_pass));
                     build.env.shared(|| PendingRetirePass(None)).0 = Some(retire_pass);
