@@ -209,13 +209,15 @@ impl Feature for ShadowViewsFeature {
                         .env
                         .shared(ShadowAtlasControl::default)
                         .clone();
-                    let (_, atlas_size) = shadow_settings(build.env)
-                        .atlas(build.env.device.limits().max_texture_dimension_2d)?;
+                    let settings = shadow_settings(build.env);
+                    let (_, atlas_size) =
+                        settings.atlas(build.env.device.limits().max_texture_dimension_2d)?;
                     let (atlas_pass, retire_pass) = ShadowAtlasPass::new_pair(
                         build.env.device,
                         atlas_size,
                         dirty_buffers,
                         control,
+                        settings.glass_thickness,
                     );
                     build.graph.add_pass(Box::new(atlas_pass));
                     build.env.shared(|| PendingRetirePass(None)).0 = Some(retire_pass);
