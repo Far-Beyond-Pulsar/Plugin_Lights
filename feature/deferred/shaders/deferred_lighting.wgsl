@@ -692,6 +692,20 @@ fn sun_visibility_at(light_idx: u32, sun_seen: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(saturate(sun_seen.rgb), 1.0);
 }
 
+// The indirect light that reaches the back of a thin two-sided surface, given
+// the sky's ambient `behind` it and on its front (`open`), and the front's
+// bounced light `gi`, known by `gi_weight`. How much there is is the sky behind,
+// cut by the share of its own sky the front receives. Its colour is that of the
+// light found around the surface, as far as that is known: under a canopy that
+// light is not sky-blue.
+fn ambient_through(behind: vec3<f32>, open: vec3<f32>, gi: vec3<f32>, gi_weight: f32) -> vec3<f32> {
+    let l = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let bounced = dot(gi, l);
+    let seen = mix(1.0, clamp(bounced / max(dot(open, l), 1e-6), 0.0, 1.0), gi_weight);
+    let around = gi * (dot(behind, l) / max(bounced, 1e-6));
+    return mix(behind, around, select(0.0, gi_weight, bounced > 1e-6)) * seen;
+}
+
 fn finish_deferred_lighting(
     clip_xy: vec2<f32>,
     g: DeferredGeometry,
@@ -745,10 +759,8 @@ fn finish_deferred_lighting(
     var through_ambient = vec3<f32>(0.0);
     if g.two_sided {
         let behind = surface_ambient(g.world_pos - g.eye, -g.N, sky_scale, g.content_space == 0u);
-        let l = vec3<f32>(0.2126, 0.7152, 0.0722);
-        let open = max(dot(surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u), l), 1e-6);
-        let seen = mix(1.0, clamp(dot(gi, l) / open, 0.0, 1.0), gi_weight);
-        through_ambient = behind * g.sss_color * seen;
+        let open = surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u);
+        through_ambient = ambient_through(behind, open, gi, gi_weight) * g.sss_color;
     }
 
     let ambient_final = hemi + through_ambient;
