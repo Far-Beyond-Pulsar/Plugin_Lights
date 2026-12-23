@@ -10,7 +10,10 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // ── Component classes ───────────────────────────────────────────────────
 
     p.components()
-        .class::<LightComponent>(ClassSpec::default())
+        .class::<LightComponent>(ClassSpec {
+            streams: Some(LightComponent::streaming_reach),
+            ..ClassSpec::default()
+        })
         .class::<ReflectionCaptureComponent>(ClassSpec::default());
 
     // ── Scene ───────────────────────────────────────────────────────────────
