@@ -144,6 +144,14 @@ impl Default for ResidencyTable {
 /// budget the shadow views are fitted into and the filtering quality.
 #[derive(Clone, Copy, Debug)]
 pub struct ShadowSettings {
+    /// The coloured shadow maps also measure how much glass the light crosses
+    /// and absorb by it (the volume's absorption per metre, Beer-Lambert).
+    /// Takes a second layer of the transmittance atlas (as much memory again)
+    /// and one more draw of the translucent casters. Meshes that are not closed
+    /// absorb wrongly. Off: the maps filter by each surface's tint alone, and
+    /// nothing is allocated or drawn for it. Shadow maps only: traced shadows
+    /// are unchanged.
+    pub glass_thickness: bool,
     pub budget: ShadowBudget,
     pub quality: crate::ShadowQuality,
     /// How far screen-space contact shadows march toward a light that casts
@@ -199,6 +207,7 @@ impl SunMode {
 impl Default for ShadowSettings {
     fn default() -> Self {
         Self {
+            glass_thickness: false,
             budget: ShadowBudget::default(),
             quality: crate::ShadowQuality::Medium,
             contact_distance: 0.5,

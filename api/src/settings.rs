@@ -149,6 +149,13 @@ pub const SHADOWS: Group = Group {
             true,
             "Redraw only the shadow pages a moving caster touches",
         ),
+        toggle(
+            "glass_thickness",
+            "Glass Shadow Thickness",
+            "Shadows",
+            false,
+            "Shadow maps measure how thick the glass a light crosses is and darken and colour its shadow by it, not by its surface tint alone. The coloured shadow map takes twice its memory (on top of Shadow Memory) and translucent casters are drawn once more. Meshes with holes (open, not closed) are wrong. Shadow maps only: traced shadows are unchanged",
+        ),
     ],
 };
 
@@ -165,6 +172,7 @@ impl ShadowSettings {
             },
             ..Self::default()
         };
+        shadows.glass_thickness = settings.bool("glass_thickness");
         let f = |key| settings.number(key) as f32;
         let budget = &mut shadows.budget;
         budget.memory_bytes = (settings.number("memory_mb") * 1024.0 * 1024.0) as u64;
@@ -245,6 +253,22 @@ mod tests {
         assert_eq!(ShadowSettings::default().sun_mode, SunMode::Rays);
         assert_eq!(sun("maps").sun_mode, SunMode::Maps);
         assert_eq!(sun("rays").sun_mode, SunMode::Rays);
+    }
+
+    #[test]
+    fn glass_shadow_thickness_is_off_unless_chosen() {
+        let thickness = |value: Option<bool>| {
+            let settings = SHADOWS.resolve(|key| {
+                (key == "glass_thickness")
+                    .then_some(value.map(helio_settings::Value::Bool))
+                    .flatten()
+            });
+            ShadowSettings::from_settings(&settings).glass_thickness
+        };
+        assert!(!ShadowSettings::default().glass_thickness);
+        assert!(!thickness(None));
+        assert!(!thickness(Some(false)));
+        assert!(thickness(Some(true)));
     }
 
     #[test]

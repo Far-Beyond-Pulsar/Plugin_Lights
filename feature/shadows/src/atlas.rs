@@ -138,6 +138,8 @@ pub struct ShadowAtlasPass {
     static_face_view: wgpu::TextureView,
     transmittance_array_view: wgpu::TextureView,
     transmittance_face_view: wgpu::TextureView,
+    /// The optical depth layer, with the glass thickness setting.
+    thickness_face_view: Option<wgpu::TextureView>,
     pub compare_sampler: wgpu::Sampler,
 
     depth_clear_pipeline: helio_core::shader::DeferredRender,
@@ -216,6 +218,7 @@ impl ShadowAtlasPass {
         atlas_size: u32,
         dirty_buffers: ShadowDirtyBuffers,
         control: ShadowAtlasControl,
+        glass_thickness: bool,
     ) -> (Self, ShadowAtlasRetirePass) {
         let atlas_size = atlas_size.max(256);
         let supports_multi_draw_count = device
@@ -261,12 +264,13 @@ impl ShadowAtlasPass {
         let (static_array_view, static_face_view) = make_depth_atlas("ShadowAtlas/Static");
 
         let trans_size = (atlas_size / 2).max(1);
+        let trans_layers = if glass_thickness { 2 } else { 1 };
         let trans_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ShadowAtlas/Transmittance"),
             size: wgpu::Extent3d {
                 width: trans_size,
                 height: trans_size,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: trans_layers,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -279,7 +283,7 @@ impl ShadowAtlasPass {
             label: Some("ShadowAtlas/Transmittance Array"),
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             base_array_layer: 0,
-            array_layer_count: Some(1),
+            array_layer_count: Some(trans_layers),
             ..Default::default()
         });
         let transmittance_face_view = trans_tex.create_view(&wgpu::TextureViewDescriptor {
@@ -288,6 +292,16 @@ impl ShadowAtlasPass {
             base_array_layer: 0,
             array_layer_count: Some(1),
             ..Default::default()
+        });
+
+        let thickness_face_view = glass_thickness.then(|| {
+            trans_tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("ShadowAtlas/Thickness Face"),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: 1,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
         });
 
         let compare_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -586,6 +600,7 @@ impl ShadowAtlasPass {
             static_face_view,
             transmittance_array_view,
             transmittance_face_view,
+            thickness_face_view,
             compare_sampler,
             depth_clear_pipeline,
             transmittance_clear_pipeline,
@@ -791,6 +806,7 @@ impl RenderPass for ShadowAtlasPass {
             static_face_view: &self.static_face_view,
             static_array_view: &self.static_array_view,
             transmittance_face_view: &self.transmittance_face_view,
+            transmittance_thickness_view: self.thickness_face_view.as_ref(),
             spread_back_view: self.spread_back.as_ref().map(|b| &b.view),
             spread_matrices: self.spread_enabled.then_some(&self.spread_matrices),
             spread: self.active_spread_job,
@@ -1236,34 +1252,40 @@ impl RenderPass for ShadowAtlasPass {
                 // If a face is `Swapped`, its clear job is in the dynamic half (with gate=0 because `static_dirty = true`).
                 // Clear all static InPlace jobs in one draw, plus any Swapped face at the tail of `clear_jobs`.
                 ctx.begin_gpu_scope(&mut cmds, "ShadowAtlas: clear transmittance");
-                let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("ShadowAtlas: clear transmittance"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.transmittance_face_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.transmittance_clear_pipeline);
-                pass.set_bind_group(0, &self.transmittance_clear_group, &[]);
-                if static_jobs > 0 {
-                    pass.draw(0..6, 0..static_jobs);
+                // The optical depth layer, when it exists, is cleared with the
+                // colour: both accumulate over the same faces.
+                for view in std::iter::once(&self.transmittance_face_view)
+                    .chain(self.thickness_face_view.as_ref())
+                {
+                    let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("ShadowAtlas: clear transmittance"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&self.transmittance_clear_pipeline);
+                    pass.set_bind_group(0, &self.transmittance_clear_group, &[]);
+                    if static_jobs > 0 {
+                        pass.draw(0..6, 0..static_jobs);
+                    }
+                    if swap.is_some() {
+                        // The swapped face is the last entry of `self.selected`, so its dynamic
+                        // job sits at index `static_jobs + serviced - 1`.
+                        let swap_job = static_jobs + serviced - 1;
+                        pass.draw(0..6, swap_job..swap_job + 1);
+                    }
+                    drop(pass);
                 }
-                if swap.is_some() {
-                    // The swapped face is the last entry of `self.selected`, so its dynamic
-                    // job sits at index `static_jobs + serviced - 1`.
-                    let swap_job = static_jobs + serviced - 1;
-                    pass.draw(0..6, swap_job..swap_job + 1);
-                }
-                drop(pass);
                 ctx.end_gpu_scope(&mut cmds, "ShadowAtlas: clear transmittance");
             }
             self.transmittance_clear_scratch = trans_jobs;
