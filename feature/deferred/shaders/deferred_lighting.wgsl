@@ -712,12 +712,6 @@ fn finish_deferred_lighting(
     diffuse_ref: vec3<f32>,
     Lo: vec3<f32>,
 ) -> vec4<f32> {
-    var sss_transmission = vec3<f32>(0.0);
-    if g.has_subsurface {
-        let rim = pow(1.0 - g.NdV, 3.0);
-        sss_transmission = g.sss_color * rim * 1.2;
-    }
-
     let sky_scale = globals.ambient_color.rgb * globals.ambient_intensity;
     var hemi = surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u) * diffuse_ref;
 
@@ -776,11 +770,10 @@ fn finish_deferred_lighting(
         return vec4<f32>(color, 1.0);
     }
     if globals.debug_mode == 25u {
-        return vec4<f32>(g.lit_surface.emissive + sss_transmission, 1.0);
+        return vec4<f32>(g.lit_surface.emissive, 1.0);
     }
     color += g.lit_surface.emissive;
     color += sheen_extra;
-    color += sss_transmission;
     return vec4<f32>(color, g.lit_surface.alpha);
 }
 

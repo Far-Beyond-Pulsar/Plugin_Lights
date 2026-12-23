@@ -1301,7 +1301,8 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
             let inner = outer.clone();
             let slot = k as u32;
             let gate: helio_core::MemberGate = Arc::new(move || {
-                gate_slots.load(Ordering::Relaxed) > slot && inner.as_ref().is_none_or(|open| open())
+                gate_slots.load(Ordering::Relaxed) > slot
+                    && inner.as_ref().is_none_or(|open| open())
             });
             build.graph.set_member_gate(Some(gate));
         }
