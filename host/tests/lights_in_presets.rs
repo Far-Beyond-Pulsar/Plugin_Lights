@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use helio::{Camera, RendererBuilder, RendererConfig};
+use helio_light_api::{ShadowSettings, SunMode};
 use helio_light_host::{BillboardComponent, LightComponent};
 
 fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
@@ -61,6 +62,15 @@ fn renderer(
     size: (u32, u32),
 ) -> helio::Renderer {
     let config = RendererConfig::new(size.0, size.1, wgpu::TextureFormat::Rgba8Unorm);
+    renderer_with(device, queue, scene, config)
+}
+
+fn renderer_with(
+    device: &Arc<wgpu::Device>,
+    queue: &Arc<wgpu::Queue>,
+    scene: &pulsar_scenedb::SceneDb,
+    config: RendererConfig,
+) -> helio::Renderer {
     RendererBuilder::new(config.clone(), scene.world.gpu_mirror().cloned().unwrap())
         .with_pass_build_context(Box::new(|ctx| {
             helio_presets::Preset::Deferred
@@ -130,7 +140,14 @@ fn budgeted_shadows_render_hundreds_of_requests_across_frames() {
             LightComponent::from(helio_light_api::LightRow::from(light)),
         );
     }
-    let mut renderer = renderer(&device, &queue, &scene, (32, 32));
+    // With ray queries the default settings trace every shadow and build no
+    // shadow views: ask for shadow maps, as this budget is theirs.
+    let shadows = ShadowSettings {
+        sun_mode: SunMode::Maps,
+        ..Default::default()
+    };
+    let config = RendererConfig::new(32, 32, wgpu::TextureFormat::Rgba8Unorm).with_feature(shadows);
+    let mut renderer = renderer_with(&device, &queue, &scene, config);
     let view = target(&device, (32, 32));
     let camera = camera();
     for _ in 0..17 {
