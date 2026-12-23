@@ -2,7 +2,7 @@
 //! its level editor entries.
 
 use engine_backend::subsystems::render::EditorLinesRegistration;
-use lights_editor::level_editor;
+use lights_editor::{labels, level_editor};
 use ui_level_editor::extend::{
     CreateEntry, EnvironmentListing, EnvironmentPreset, ObjectIconRegistration,
 };
@@ -51,7 +51,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         id: "environment_point_light",
         menu_label: None,
-        environment_label: Some("Point Light"),
+        environment_label: Some(labels::point_light),
         quick_add: None,
         offered: None,
         order: 400,
@@ -62,7 +62,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         id: "environment_spot_light",
         menu_label: None,
-        environment_label: Some("Spot Light"),
+        environment_label: Some(labels::spot_light),
         quick_add: None,
         offered: None,
         order: 401,
@@ -74,7 +74,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         id: "environment_directional_light",
         menu_label: None,
-        environment_label: Some("Directional Light"),
+        environment_label: Some(labels::directional_light),
         quick_add: None,
         offered: Some(level_editor::no_sun),
         order: 402,
@@ -85,7 +85,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         id: "environment_reflection_capture",
         menu_label: None,
-        environment_label: Some("Reflection Capture"),
+        environment_label: Some(labels::reflection_capture),
         quick_add: None,
         offered: None,
         order: 440,
@@ -96,7 +96,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(EnvironmentListing {
         origin: p.origin(),
         class_name: "LightComponent",
-        label: "Light",
+        label: labels::light,
         order: 0,
         create_entry: Some("environment_point_light"),
     });
@@ -104,7 +104,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(EnvironmentListing {
         origin: p.origin(),
         class_name: "ReflectionCaptureComponent",
-        label: "Reflection Capture",
+        label: labels::reflection_capture,
         order: 40,
         create_entry: Some("environment_reflection_capture"),
     });
@@ -116,7 +116,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(EnvironmentPreset {
         origin: p.origin(),
         id: "clear_day",
-        label: "Clear Day",
+        label: labels::clear_day,
         order: 0,
         apply: level_editor::apply_clear_day,
     });
@@ -124,7 +124,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(EnvironmentPreset {
         origin: p.origin(),
         id: "golden_hour",
-        label: "Golden Hour",
+        label: labels::golden_hour,
         order: 10,
         apply: level_editor::apply_golden_hour,
     });
@@ -132,7 +132,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(EnvironmentPreset {
         origin: p.origin(),
         id: "overcast",
-        label: "Overcast",
+        label: labels::overcast,
         order: 20,
         apply: level_editor::apply_overcast,
     });
