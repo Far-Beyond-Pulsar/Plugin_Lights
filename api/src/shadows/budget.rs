@@ -166,7 +166,7 @@ pub struct ShadowSettings {
     pub leaf_transmission_lobe: bool,
     /// The sun is dimmed by the canopy's cover where a surface lies under it, past [`Self::sun_far_cover_from`]
     /// (the meshes' canopy cover grid, `ray_tracing.canopy_cover_radius`): `1 - 0.8 x cover` at the ground, 1 at
-    /// the tops. The sun's rays never meet the meshes' coarse canopy boxes, which this stands in for.
+    /// the tops. The sun's rays never meet the plants' cards in the ray scene, which this stands in for.
     pub sun_far_cover: bool,
     /// Metres from the eye past which the canopy cover stand-in dims the sun (fading in over the fifth before
     /// it); 0: at every distance. Nearer, the traced impostor casters (crowns, stored plants) are the canopy's
