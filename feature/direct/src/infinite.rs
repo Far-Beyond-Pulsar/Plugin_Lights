@@ -6,7 +6,11 @@
 //! `SignalKind::Visibility`, and packs [`DIRECTIONAL_VISIBILITY`]
 //! (`texture_2d_array<f32>`) and [`DIRECTIONAL_VISIBILITY_LIGHTS`] before
 //! `CloudTracePass`. A term an earlier occluder published for the same
-//! direction multiplies into its layer.
+//! direction multiplies into its layer, and so does the canopy's cover grid
+//! past the reach of the traced crowns (`ShadowSettings::sun_far_cover`). With
+//! `SunMode::Maps` the stream is answered from the shadow maps for every kind
+//! that draws into them (`Stream::from_shadow_maps`). There is no other sun
+//! shadow on surfaces of the primary view.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,7 +30,8 @@ use helio_frame_api::rays::light_samples::{self, LightEvaluation, ShaderResource
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamHeader};
 use helio_frame_api::sampling::{self, HASH_SNIPPET};
 use helio_light_api::{
-    DirectionalLights, DIRECTIONAL_LIGHTS, LIGHT_LIST_SNIPPET, MAX_DIRECTIONAL_LIGHTS,
+    DirectionalLights, ShadowSettings, SunMode, DIRECTIONAL_LIGHTS, LIGHT_LIST, LIGHT_LIST_SNIPPET,
+    MAX_DIRECTIONAL_LIGHTS,
 };
 
 use crate::{entry, DirectConfig};
@@ -39,7 +44,7 @@ const DEFAULT_SUN_ANGULAR_RADIUS: f32 = 0.004_675;
 const SELECTION_BYTES: u64 = 16 + (MAX_DIRECTIONAL_LIGHTS as u64) * 32;
 
 /// Snippets `direct_infinite.wgsl` is built with.
-pub const INFINITE_SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
+pub const INFINITE_SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
     HASH_SNIPPET,
     sampling::SNIPPET,
     stream::SNIPPET,
@@ -48,6 +53,7 @@ pub const INFINITE_SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
     denoise::IRRADIANCE_SNIPPET,
     denoise::VISIBILITY_SNIPPET,
     LIGHT_LIST_SNIPPET,
+    crate::FACE_NORMAL_SNIPPET,
 ];
 
 #[repr(C)]
@@ -68,7 +74,18 @@ struct GpuPackParams {
     size: [u32; 2],
     slot: u32,
     src_scale: u32,
+    cover_from: f32,
+    _pad: [u32; 3],
 }
+
+const PACK_PARAMS_BYTES: u64 = std::mem::size_of::<GpuPackParams>() as u64;
+
+/// Snippets `direct_infinite_pack.wgsl` is built with.
+const PACK_SNIPPETS: [helio_core::shader::ShaderSnippet; 3] = [
+    denoise::VISIBILITY_SNIPPET,
+    LIGHT_LIST_SNIPPET,
+    helio_mesh_api::CANOPY_COVER_SNIPPET,
+];
 
 fn storage_buffer(device: &wgpu::Device, label: &str, bytes: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
@@ -193,6 +210,8 @@ struct InfiniteState {
     block: TraceBlock,
     /// `direct.sun_slots_follow_scene`.
     slots_follow_scene: bool,
+    /// `GpuPackParams::cover_from`.
+    cover_from: f32,
     lights_sampler_id: u32,
     signals: Vec<Signal>,
     filtered: Vec<Filtered>,
@@ -206,6 +225,8 @@ struct InfiniteState {
     selection: wgpu::Buffer,
     dir_vis_lights: wgpu::Buffer,
     no_dir_lights: wgpu::Buffer,
+    /// One zeroed light, and one zeroed cover row (no grid).
+    no_rows: wgpu::Buffer,
     vis_scales_layers: Vec<wgpu::TextureView>,
     vis_scales_array: wgpu::TextureView,
     stand_in_d2: wgpu::TextureView,
@@ -302,6 +323,16 @@ fn main_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 
 fn pack_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     let compute = wgpu::ShaderStages::COMPUTE;
+    let rows = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: compute,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
     vec![
         wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -329,7 +360,7 @@ fn pack_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
-                min_binding_size: Some(std::num::NonZeroU64::new(16).unwrap()),
+                min_binding_size: std::num::NonZeroU64::new(PACK_PARAMS_BYTES),
             },
             count: None,
         },
@@ -353,6 +384,19 @@ fn pack_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
             },
             count: None,
         },
+        wgpu::BindGroupLayoutEntry {
+            binding: 5,
+            visibility: compute,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        rows(6),
+        rows(7),
+        rows(8),
     ]
 }
 
@@ -366,6 +410,7 @@ impl InfiniteState {
         evaluation: LightEvaluation,
         active_slots_gate: Arc<AtomicU32>,
     ) -> Result<Self, String> {
+        let shadows = env.setting::<ShadowSettings>().copied().unwrap_or_default();
         let lights_sampler_id = light_samples::id_of(env, "lights").map_or(1, |s| s.0);
         let budget = config
             .infinite_budget
@@ -423,7 +468,7 @@ impl InfiniteState {
             device,
             "Direct infinite pack",
             helio_core::include_wgsl!("../shaders/direct_infinite_pack.wgsl"),
-            &[denoise::VISIBILITY_SNIPPET],
+            &PACK_SNIPPETS,
         );
         let pack_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Direct infinite pack"),
@@ -460,7 +505,7 @@ impl InfiniteState {
             .map(|_| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("Direct infinite pack params"),
-                    size: 16,
+                    size: PACK_PARAMS_BYTES,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 })
@@ -471,6 +516,11 @@ impl InfiniteState {
             budget,
             block: config.sun_block,
             slots_follow_scene: config.sun_slots_follow_scene,
+            cover_from: if shadows.sun_far_cover {
+                shadows.sun_far_cover_from
+            } else {
+                -1.0
+            },
             lights_sampler_id,
             signals,
             filtered: Vec::new(),
@@ -505,6 +555,11 @@ impl InfiniteState {
                 device,
                 "No directional lights",
                 std::mem::size_of::<DirectionalLights>() as u64,
+            ),
+            no_rows: storage_buffer(
+                device,
+                "Direct infinite no rows",
+                helio_light_api::GPU_LIGHT_BYTES as u64,
             ),
             vis_scales_layers,
             vis_scales_array,
@@ -770,6 +825,7 @@ impl RenderPass for DirectInfinitePass {
                 }
                 // An earlier occluder's term, which the packed layers multiply.
                 builder.read_optional(DIRECTIONAL_VISIBILITY);
+                builder.read_optional(helio_mesh_api::RAY_CANOPY_COVER);
             }
         }
     }
@@ -955,6 +1011,16 @@ impl RenderPass for DirectInfinitePass {
                         layer_views,
                     });
                 }
+                let cover = ctx
+                    .registry
+                    .get::<&wgpu::Buffer>(ResourceKey::new(helio_mesh_api::RAY_CANOPY_COVER))
+                    .unwrap_or(&state.no_rows)
+                    .clone();
+                let lights = ctx
+                    .scene_buffers
+                    .get(BufferKey::of(LIGHT_LIST))
+                    .map_or(&state.no_rows, |h| &h.buffer)
+                    .clone();
                 let groups = [size[0].div_ceil(8), size[1].div_ceil(8)];
                 let mut bind_groups: [Option<wgpu::BindGroup>; DIRECTIONAL_VISIBILITY_MAX_LIGHTS] =
                     [const { None }; DIRECTIONAL_VISIBILITY_MAX_LIGHTS];
@@ -964,6 +1030,8 @@ impl RenderPass for DirectInfinitePass {
                         size,
                         slot: k as u32,
                         src_scale: scale,
+                        cover_from: state.cover_from,
+                        _pad: [0; 3],
                     };
                     helio_core::upload::write_buffer(
                         ctx.queue,
@@ -1004,6 +1072,13 @@ impl RenderPass for DirectInfinitePass {
                                                 .unwrap_or(&state.stand_in_array),
                                         ),
                                     },
+                                    wgpu::BindGroupEntry {
+                                        binding: 5,
+                                        resource: wgpu::BindingResource::TextureView(ctx.depth),
+                                    },
+                                    entry(6, ctx.camera),
+                                    entry(7, &cover),
+                                    entry(8, &lights),
                                 ],
                             },
                         ),
@@ -1104,6 +1179,12 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
         "direct_infinite",
         RayClass::Occlusion,
         traced[0].max(1) * traced[1].max(1) * budget.max(1),
+    )
+    .from_shadow_maps(
+        build
+            .env
+            .setting::<ShadowSettings>()
+            .is_some_and(|shadows| shadows.sun_mode == SunMode::Maps),
     );
     let eval_reads = evaluation.reads();
     let eval_optional = evaluation.optional_reads();
@@ -1203,10 +1284,10 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     let pack = DirectInfinitePass {
         stage: InfiniteStage::Pack,
         state,
-        reads: &[],
+        reads: &[helio_frame_api::gbuffer::DEPTH],
         writes: &[DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS],
         optional_reads: helio_frame_api::static_names(&pack_reads),
-        scene_buffers: &[],
+        scene_buffers: &[LIGHT_LIST],
     };
     build.graph.add_pass(Box::new(pack));
     Ok(())
@@ -1248,13 +1329,17 @@ mod tests {
             "direct_infinite_prepare",
             "direct_infinite_resolve",
         ] {
-            helio_core::shader::reflection::reflect_entry(&text, entry_name)
-                .unwrap_or_else(|e| panic!("{entry_name}: {e}"));
+            helio_core::shader::verify_entry_layout(
+                &text,
+                entry_name,
+                &[(0, &main_layout_entries())],
+            )
+            .unwrap_or_else(|e| panic!("{entry_name}: {e}"));
         }
 
         let pack_text = helio_core::shader::resolve_with(
             include_str!("../shaders/direct_infinite_pack.wgsl"),
-            &[denoise::VISIBILITY_SNIPPET],
+            &PACK_SNIPPETS,
         );
         let pack_mod = wgpu::naga::front::wgsl::parse_str(&pack_text)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&pack_text)));
@@ -1264,11 +1349,17 @@ mod tests {
         )
         .validate(&pack_mod)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&pack_text)));
-        helio_core::shader::reflection::reflect_entry(&pack_text, "direct_infinite_pack").unwrap();
+        helio_core::shader::verify_entry_layout(
+            &pack_text,
+            "direct_infinite_pack",
+            &[(0, &pack_layout_entries())],
+        )
+        .unwrap();
     }
 
     /// The packed layer multiplies what an earlier occluder published for the
-    /// same direction (the impostors' traced shadows), and only for it.
+    /// same direction (the impostors' traced shadows), and only for it; and,
+    /// for a light that casts, the canopy's cover past its distance.
     #[test]
     fn packing_multiplies_an_earlier_occluder_s_term() {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
@@ -1285,7 +1376,7 @@ mod tests {
             &device,
             "pack test",
             helio_core::include_wgsl!("../shaders/direct_infinite_pack.wgsl"),
-            &[denoise::VISIBILITY_SNIPPET],
+            &PACK_SNIPPETS,
         );
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
@@ -1311,22 +1402,71 @@ mod tests {
         let selection = storage_buffer(&device, "selection", SELECTION_BYTES);
         queue.write_buffer(&selection, 0, bytemuck::bytes_of(&[1u32, 0, 0, 0]));
         queue.write_buffer(&selection, 16, bytemuck::bytes_of(&[0.0f32, 1.0, 0.0, 1.0]));
+        // Its light-list row, one-based, in `disk.y`.
+        queue.write_buffer(&selection, 32, bytemuck::bytes_of(&[0u32, 1, 0, 0]));
+        // The one pixel's surface is at (0, 0, 0.5) before an eye at the origin.
+        let mut camera_data: helio_core::GpuCameraUniforms = Zeroable::zeroed();
+        camera_data.inv_view_proj = glam::Mat4::IDENTITY.to_cols_array();
+        let camera = storage_buffer(
+            &device,
+            "camera",
+            std::mem::size_of::<helio_core::GpuCameraUniforms>() as u64,
+        );
+        queue.write_buffer(&camera, 0, bytemuck::bytes_of(&camera_data));
+        let depth = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.5),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        queue.submit([encoder.finish()]);
+        // Four fully covered cells round it, the surface at their ground.
+        let canopy = storage_buffer(&device, "canopy", 80);
+        let cell = [0.0f32, 10.0, 1.0, 1.0];
+        let grid = [[-10.0f32, -10.0, 10.0, 2.0], cell, cell, cell, cell];
+        queue.write_buffer(&canopy, 0, bytemuck::cast_slice(&grid));
+        let lights = storage_buffer(&device, "lights", helio_light_api::GPU_LIGHT_BYTES as u64);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: 16,
+            size: PACK_PARAMS_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(
-            &params,
-            0,
-            bytemuck::bytes_of(&GpuPackParams {
-                size: [1, 1],
-                slot: 0,
-                src_scale: 1,
-            }),
-        );
-        let packed = |toward: [f32; 3]| -> u16 {
+        let packed = |toward: [f32; 3], cover_from: f32, casts: bool| -> u16 {
+            queue.write_buffer(
+                &params,
+                0,
+                bytemuck::bytes_of(&GpuPackParams {
+                    size: [1, 1],
+                    slot: 0,
+                    src_scale: 1,
+                    cover_from,
+                    _pad: [0; 3],
+                }),
+            );
+            let mut light: helio_light_api::GpuLight = Zeroable::zeroed();
+            light.set_ray_traced_shadows(casts);
+            queue.write_buffer(&lights, 0, bytemuck::bytes_of(&light));
             let (prior, prior_view, _) = create_d2_array(&device, "prior", [1, 1], 1, usage);
             // Half visible towards `toward` (f16: 0.5 = 0x3800, 1 = 0x3c00).
             let half = |v: f32| match v {
@@ -1365,6 +1505,13 @@ mod tests {
                         binding: 4,
                         resource: view(&prior_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: view(&depth),
+                    },
+                    entry(6, &camera),
+                    entry(7, &canopy),
+                    entry(8, &lights),
                 ],
             });
             let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1400,11 +1547,12 @@ mod tests {
             let bytes = staging.slice(..).get_mapped_range().unwrap();
             u16::from_le_bytes([bytes[0], bytes[1]])
         };
-        assert_eq!(packed([0.0, 1.0, 0.0]), 0x3800, "the same sun: multiplied");
-        assert_eq!(
-            packed([1.0, 0.0, 0.0]),
-            0x3c00,
-            "another direction: ignored"
-        );
+        let (up, east) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        assert_eq!(packed(up, -1.0, true), 0x3800, "the same sun: multiplied");
+        assert_eq!(packed(east, -1.0, true), 0x3c00, "another: ignored");
+        // 1 - 0.8 = 0.2 under a full canopy (f16: 0x3266).
+        assert_eq!(packed(east, 0.0, true), 0x3266, "covered everywhere");
+        assert_eq!(packed(east, 100.0, true), 0x3c00, "nearer than the cover");
+        assert_eq!(packed(east, 0.0, false), 0x3c00, "a light that casts none");
     }
 }

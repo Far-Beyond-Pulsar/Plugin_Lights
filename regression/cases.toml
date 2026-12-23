@@ -57,6 +57,7 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "lights_many_path_traced_1k"
+max = { mre = 0.2 }
 
 [[case.metric]]
 type = "temporal"
@@ -126,6 +127,7 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "lights_many_path_traced_10k"
+max = { mre = 0.15 }
 
 [[case.metric]]
 type = "temporal"
@@ -195,6 +197,7 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "lights_many_path_traced_50k"
+max = { mre = 0.15 }
 
 [[case.metric]]
 type = "temporal"
@@ -259,6 +262,7 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "sun_penumbra_path_traced"
+max = { mre = 0.04 }
 
 [[case.metric]]
 type = "temporal"
@@ -305,6 +309,7 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "lights_many_sun_path_traced"
+max = { mre = 0.06 }
 
 [[case.metric]]
 type = "temporal"
@@ -351,6 +356,7 @@ type = "path_traced"
 id = "lit_pt"
 frames = "f_*.png"
 reference = "lights_many_path_traced_1k"
+max = { mre = 0.15 }
 
 [[case.metric]]
 type = "temporal"

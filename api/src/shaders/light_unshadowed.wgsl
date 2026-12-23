@@ -4,3 +4,8 @@
 fn light_visibility(light: GpuLight, world_pos: vec3<f32>, N: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(1.0);
 }
+
+// Every light is asked for: the answer is free.
+fn light_visibility_samples() -> u32 {
+    return 0u;
+}

@@ -6,7 +6,6 @@ pub mod atlas_tracer;
 pub mod feature;
 mod material_refresh;
 pub mod sun_page_requests;
-pub mod sun_rays;
 pub use atlas::{ShadowAtlasPass, ShadowAtlasRetirePass};
 pub use feature::{shadow_atlas_needed, ShadowViewsFeature};
 // The lights' contract (matrices, budget, settings, flags) is the api's.
@@ -34,21 +33,6 @@ struct CasterParams {
     camera: [f32; 4],
     tuning: [f32; 4],
 }
-/// Whether rays shadow the sun this frame, shared by the sun ray pass (which
-/// sets it before any pass prepares) and the allocator. False without a ray
-/// pass in the graph, so the maps are then drawn as ever.
-#[derive(Clone, Default)]
-pub struct SunTraced(std::sync::Arc<std::sync::atomic::AtomicBool>);
-
-impl SunTraced {
-    pub fn set(&self, traced: bool) {
-        self.0.store(traced, std::sync::atomic::Ordering::Relaxed);
-    }
-    pub fn get(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
 /// Minimum frames between residency solves. The solve is cheap now and a
 /// longer gap only delays new lights getting their maps (shadow pop-in); the
 /// readback in flight already bounds the rate.
@@ -72,7 +56,9 @@ pub struct ShadowMatrixPass {
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     depth_bounds_buf: wgpu::Buffer,
-    depth_bounds_pipeline: helio_core::shader::DeferredCompute,
+    /// `measure_view_range`, then `split_view_range`.
+    depth_bounds_pipelines: [helio_core::shader::DeferredCompute; 2],
+    view_range_buf: wgpu::Buffer,
     depth_bounds_layout: wgpu::BindGroupLayout,
     no_hiz_view: wgpu::TextureView,
     depth_bounds_group: Option<(
@@ -88,8 +74,8 @@ pub struct ShadowMatrixPass {
     bound_lights: wgpu::Buffer,
     /// `DIRECTIONAL_LIGHTS` as the allocator binds it (zeros until published).
     bound_sun: wgpu::Buffer,
-    /// Set by the sun ray pass each frame it traces the sun.
-    sun_traced: SunTraced,
+    /// Set where the direct pass was built: it traces the sun for itself.
+    direct: DirectBuilt,
     /// How far mid-air readers of the maps sample, asked for at build.
     demand: ShadowAtlasDemand,
     /// The primary sun was given no maps by the last solve asked for.
@@ -235,6 +221,14 @@ impl ShadowMatrixPass {
                 usage: U::STORAGE | U::COPY_DST,
             },
         );
+        let view_range_buf = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("Shadow view range"),
+                contents: bytemuck::bytes_of(&VIEW_RANGE_NONE),
+                usage: U::STORAGE,
+            },
+        );
         let depth_bounds_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Shadow view depth bounds BGL"),
@@ -289,6 +283,16 @@ impl ShadowMatrixPass {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: rw,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
         let depth_bounds_shader = helio_core::shader::module(
@@ -296,12 +300,8 @@ impl ShadowMatrixPass {
             "Shadow view depth bounds",
             helio_core::include_wgsl!("../shaders/view_depth_bounds.wgsl"),
         );
-        let depth_bounds_pipeline = pipeline(
-            device,
-            &depth_bounds_layout,
-            &depth_bounds_shader,
-            "reduce_view_depth",
-        );
+        let depth_bounds_pipelines = ["measure_view_range", "split_view_range"]
+            .map(|entry| pipeline(device, &depth_bounds_layout, &depth_bounds_shader, entry));
         let no_hiz_view = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("Shadow matrix no HiZ"),
@@ -397,7 +397,8 @@ impl ShadowMatrixPass {
             uniform_buf,
             bind_group: bindings,
             depth_bounds_buf,
-            depth_bounds_pipeline,
+            depth_bounds_pipelines,
+            view_range_buf,
             depth_bounds_layout,
             no_hiz_view,
             depth_bounds_group: None,
@@ -408,7 +409,7 @@ impl ShadowMatrixPass {
             shadow_hashes_buf: hashes.clone(),
             bound_lights: lights.clone(),
             bound_sun: no_sun,
-            sun_traced: SunTraced::default(),
+            direct: DirectBuilt::default(),
             demand: ShadowAtlasDemand::default(),
             sun_skipped: false,
             cascades_live: true,
@@ -445,9 +446,10 @@ impl ShadowMatrixPass {
             selected_height: 0,
         }
     }
-    /// Shares the flag the sun ray pass sets while it traces the sun.
-    pub fn with_sun_traced(mut self, traced: SunTraced) -> Self {
-        self.sun_traced = traced;
+    /// Shares what the direct pass built: where it did, the sun's shadow is its
+    /// visibility, not a lookup in the maps, and only a frame demand keeps them.
+    pub fn with_direct(mut self, direct: DirectBuilt) -> Self {
+        self.direct = direct;
         self
     }
     /// The graph's atlas demand: its media reach floors the last cascade split.
@@ -681,9 +683,9 @@ impl RenderPass for ShadowMatrixPass {
             self.caster_bind_group = self.allocation_bindings(ctx.device);
             self.rebuild = true;
         }
-        // Skipped only on positive evidence: rays trace the sun and the
+        // Skipped only on positive evidence: the direct pass has the sun and the
         // frame's demands, which this graph collected, do not name its maps.
-        let skip = self.sun_traced.get()
+        let skip = self.direct.get().is_some()
             && sun.is_some()
             && !helio_core::is_demanded(ctx.registry, helio_light_api::SUN_SHADOW_MAPS);
         if skip != self.sun_skipped {
@@ -883,8 +885,8 @@ impl RenderPass for ShadowMatrixPass {
             self.readback = Readback::Copied(self.nonce);
             self.rebuild = false;
         }
-        // Reduce previous frame's HiZ/HiZ_NEAREST coarse mip (<= 16x16) to live
-        // view-depth PSSM cascade splits before computing light matrices.
+        // The distances the view saw last frame (HiZ/HiZ_NEAREST) set the
+        // cascade splits before the light matrices are computed.
         let hiz_far = ctx
             .resource_pool
             .get_texture(helio_frame_api::depth::HIZ)
@@ -898,25 +900,14 @@ impl RenderPass for ShadowMatrixPass {
             None => true,
         };
         if needs_rebuild {
-            let coarse_view = |tex: Option<&wgpu::Texture>| -> wgpu::TextureView {
-                let Some(t) = tex else {
-                    return self.no_hiz_view.clone();
-                };
-                let size = t.size();
-                let mips = t.mip_level_count().max(1);
-                let mut mip = 0u32;
-                while (size.width >> mip).max(size.height >> mip) > 16 && mip + 1 < mips {
-                    mip += 1;
-                }
-                t.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("ShadowMatrix HiZ coarse mip"),
-                    base_mip_level: mip,
-                    mip_level_count: Some(1),
-                    ..Default::default()
-                })
+            let pyramid = |tex: Option<&wgpu::Texture>| {
+                tex.map_or_else(
+                    || self.no_hiz_view.clone(),
+                    |t| t.create_view(&wgpu::TextureViewDescriptor::default()),
+                )
             };
-            let far_view = coarse_view(hiz_far.as_ref());
-            let near_view = coarse_view(hiz_near.as_ref());
+            let far_view = pyramid(hiz_far.as_ref());
+            let near_view = pyramid(hiz_near.as_ref());
             let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ShadowMatrix depth bounds BG"),
                 layout: &self.depth_bounds_layout,
@@ -941,6 +932,10 @@ impl RenderPass for ShadowMatrixPass {
                         binding: 4,
                         resource: self.uniform_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: self.view_range_buf.as_entire_binding(),
+                    },
                 ],
             });
             self.depth_bounds_group = Some((hiz_far, hiz_near, bg));
@@ -952,8 +947,13 @@ impl RenderPass for ShadowMatrixPass {
                     label: Some("Shadow view depth bounds"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.depth_bounds_pipeline);
-                pass.set_bind_group(0, &self.depth_bounds_group.as_ref().unwrap().2, &[]);
+                let (far, _, group) = self.depth_bounds_group.as_ref().unwrap();
+                let [measure, split] = &self.depth_bounds_pipelines;
+                pass.set_bind_group(0, group, &[]);
+                pass.set_pipeline(measure);
+                let [x, y] = view_range_groups(far.as_ref());
+                pass.dispatch_workgroups(x, y, 1);
+                pass.set_pipeline(split);
                 pass.dispatch_workgroups(1, 1, 1);
             }
             ctx.end_gpu_scope(&mut cmds, "Shadow Matrix: view depth bounds");
@@ -972,6 +972,19 @@ impl RenderPass for ShadowMatrixPass {
         ctx.end_gpu_scope(&mut cmds, "Shadow Matrix: build matrices");
         Ok(())
     }
+}
+
+/// `view_depth_bounds.wgsl`'s `RANGE_NONE`.
+const VIEW_RANGE_NONE: [u32; 2] = [u32::MAX, 0];
+
+/// `measure_view_range`'s workgroups over `pyramid`: 8x8 cells of its
+/// `MEASURE_LEVEL` (2) or its last level.
+fn view_range_groups(pyramid: Option<&wgpu::Texture>) -> [u32; 2] {
+    let Some(pyramid) = pyramid else {
+        return [1; 2];
+    };
+    let level = (pyramid.mip_level_count() - 1).min(2);
+    [pyramid.width(), pyramid.height()].map(|size| (size >> level).max(1).div_ceil(8))
 }
 #[cfg(test)]
 mod tests;

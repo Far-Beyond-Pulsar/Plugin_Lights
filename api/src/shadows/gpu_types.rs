@@ -44,32 +44,8 @@ pub fn default_pssm_splits() -> [f32; 4] {
     )
 }
 
-/// Fraction of a split distance over which receivers cross-fade between
-/// adjacent cascades (`SHADOW_CSM_BLEND_ZONE` of the lookup).
-pub const CSM_BLEND_ZONE: f32 = 0.1;
-
-/// The nearest distance from the eye at which a receiver reads sun cascade
-/// `cascade` (`shadow_csm_select`) for the given cascade split distances:
-/// `0.0` for cascade 0.
-pub fn csm_nearest_receiver(cascade: usize, splits: [f32; 4]) -> f32 {
-    match cascade {
-        1..=3 => splits[cascade - 1] * (1.0 - 0.5 * CSM_BLEND_ZONE),
-        _ => 0.0,
-    }
-}
-
 #[cfg(test)]
 mod csm_tests {
-    #[test]
-    fn the_lookup_blends_over_the_same_zone() {
-        let lookup = include_str!("../shaders/shadow_lookup.wgsl");
-        let line = format!(
-            "const SHADOW_CSM_BLEND_ZONE: f32 = {:?};",
-            super::CSM_BLEND_ZONE
-        );
-        assert!(lookup.contains(&line));
-    }
-
     #[test]
     fn default_pssm_splits_are_strictly_ascending() {
         let s = super::default_pssm_splits();

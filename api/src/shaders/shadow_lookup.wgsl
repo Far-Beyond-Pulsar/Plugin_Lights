@@ -18,7 +18,7 @@ struct ShadowCsmSelection {
 /// Without it, a cascade boundary is a hard line across the floor.
 const SHADOW_CSM_BLEND_ZONE: f32 = 0.1;
 
-/// Returns the four live view-depth PSSM cascade split distances computed on
+/// Returns the four live PSSM cascade split distances (from the eye) computed on
 /// GPU by `ShadowMatrixPass` and stored in slot 4 (`shadow_index + 4`) of a
 /// directional light's six-slot matrix block (`mat[0]`). Falls back to a valid
 /// ascending PSSM distribution if slot 4 has not been populated yet.
@@ -67,6 +67,14 @@ fn shadow_csm_select(view_dist: f32, splits: vec4<f32>) -> ShadowCsmSelection {
     }
 
     return s;
+}
+
+/// The nearest distance from the eye at which a receiver reads the sun cascade
+/// `face` (its row in the shadow matrices) this frame (`shadow_csm_select`).
+fn shadow_csm_nearest_receiver(face: u32) -> f32 {
+    let cascade = face % 6u;
+    if cascade == 0u || cascade > 3u { return 0.0; }
+    return shadow_csm_splits(face - cascade)[cascade - 1u] * (1.0 - 0.5 * SHADOW_CSM_BLEND_ZONE);
 }
 
 /// A world position projected into a shadow map.

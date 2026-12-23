@@ -11,7 +11,7 @@ const FACE_VECS: u32 = 6u;
 /// - bits 0..15: face index
 /// - bits 16..23: mode (0 = InPlace, 1 = Held, 2 = Swapped)
 /// - bit 24: `SYNC_SPLITS` (directional caster's cascade 0: copy slot 4's
-///   `mat[0]` holding the four live view-depth cascade splits into `published`).
+///   `mat[0]` holding the four live cascade splits into `published`).
 /// - bit 25: `STATIC_UNDRAWN` (the static layer was not opened this frame). A
 ///   face whose static bit the GPU set after the CPU planned the frame then
 ///   keeps its old matrix (which matches its cached depth) and stays dirty.

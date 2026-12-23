@@ -71,6 +71,19 @@ fn light_has_extent(light: GpuLight) -> bool {
     return light.shape.y > 0.0;
 }
 
+// How wide `light` is to what it shadows: a directional light's disc as the
+// tangent of its angular radius (metres a metre from the caster), a local
+// light's as the radius (m) of a sphere like its shape; 0 for a point.
+fn light_shadow_size(light: GpuLight) -> f32 {
+    // Short of the half sphere, where the tangent has no end.
+    if light.light_type == LIGHT_DIRECTIONAL { return tan(clamp(light.shape.y, 0.0, 1.4)); }
+    let kind = light_shape(light);
+    // A rectangle's half diagonal.
+    if kind == LIGHT_SHAPE_RECT { return 0.5 * length(max(light.shape.zw, vec2<f32>(0.0))); }
+    if kind == LIGHT_SHAPE_TUBE { return max(max(light.shape.y, 0.0), 0.25 * max(light.shape.z, 0.0)); }
+    return max(light.shape.y, 0.0);
+}
+
 // The area of `light`'s shape projected along its axis (across the tube's
 // axis for a tube), m^2: what its axial intensity is spread over, so its
 // radiance is `intensity / light_projected_area`. Zero for a point.
