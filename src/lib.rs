@@ -49,6 +49,8 @@ pub use lights_component;
 #[cfg(feature = "editor")]
 pub use lights_editor;
 
+#[cfg(feature = "gpu")]
+mod rendering;
 pub mod runtime;
 
 #[cfg(feature = "editor")]

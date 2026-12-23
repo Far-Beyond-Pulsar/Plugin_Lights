@@ -1,12 +1,17 @@
 mod component;
+#[cfg(feature = "gpu")]
 mod mapping;
 mod runtime;
 mod scene_props;
+#[cfg(feature = "gpu")]
 mod source_row;
 mod sub_props;
 mod types;
 
-pub use component::{LightComponent, LightComponentGpuMirror};
+pub use component::LightComponent;
+#[cfg(feature = "gpu")]
+pub use component::LightComponentGpuMirror;
+#[cfg(feature = "gpu")]
 pub use source_row::{
     sun_angular_radius, LightSourceRow, LIGHT_SOURCES_BUFFER, LIGHT_SOURCE_ENABLED_BIT,
     MAX_SUN_ANGULAR_RADIUS_DEGREES,

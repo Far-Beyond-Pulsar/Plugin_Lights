@@ -7,6 +7,7 @@
 //! terrain, GI's tracers, the fog's shafts, the lens flare) reads the shape
 //! from here; in WGSL, [`crate::LIGHT_LIST_SNIPPET`].
 
+use crate::kind::LightType;
 use pulsar_scenedb::gpu::world_mirror::DEFAULT_AUTO_REGISTER_CAPACITY;
 
 /// The scene's lights: SceneDB rows ([`GpuLight`]), whatever kinds of light
@@ -82,16 +83,6 @@ impl Default for DirectionalLights {
 pub const DIRECTIONAL_LIGHTS_ROW: helio_core::BufferContract<DirectionalLights> =
     helio_core::BufferContract::new(DIRECTIONAL_LIGHTS);
 use bytemuck::{Pod, Zeroable};
-
-/// GPU light type discriminant.
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LightType {
-    Directional = 0,
-    Point = 1,
-    Spot = 2,
-    Area = 3,
-}
 
 /// The light list's row: one light, 160 bytes (WGSL `GpuLight`,
 /// `//!use light_list`, field for field; `tests/layouts.rs` checks every
@@ -173,22 +164,6 @@ pub struct GpuLight {
     /// `cross(axis, tangent)`); w: 1 for a rect or disk that emits from both
     /// faces, 0 for one that emits along its axis only.
     pub tangent: [f32; 4],
-}
-
-/// The kinds of [`GpuLight::shape`] (WGSL `LIGHT_SHAPE_*`). Which kinds a
-/// light may take: a point or spot light a sphere or a tube, an area light
-/// any; a directional light's shape is its disc (the radius only).
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LightShape {
-    /// A sphere of radius `shape.y` (0: a point).
-    Sphere = 0,
-    /// A rectangle `shape.z` wide along `tangent` and `shape.w` high.
-    Rect = 1,
-    /// A disk of radius `shape.y` facing the light's axis.
-    Disk = 2,
-    /// A capsule of radius `shape.y` and length `shape.z` along `tangent`.
-    Tube = 3,
 }
 
 /// The bytes of one [`GpuLight`]: the light list's row stride.

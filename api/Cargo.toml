@@ -7,20 +7,28 @@ license = "MPL-2.0"
 
 [features]
 default = ["gpu"]
-# `#[derive(SceneStore)]` checks the deriving crate's own `gpu` feature.
-gpu = []
+# The passes. Without it the crate is its rows' plain data: what a dedicated
+# server's components take their values from.
+gpu = [
+    "dep:bytemuck",
+    "dep:helio-core",
+    "dep:helio-feature-api",
+    "dep:helio-settings",
+    "dep:pulsar_scenedb",
+    "dep:wgpu",
+]
 # The light list's row as a SceneDB component for standalone hosts
 # (`host_rows`): examples and tests enable it; engines join the rows from
 # their own components.
-host-rows = ["dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pulsar_reflection", "dep:serde_json"]
+host-rows = ["gpu", "dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pulsar_reflection", "dep:serde_json"]
 
 [dependencies]
-bytemuck = { workspace = true, features = ["derive"] }
-helio-core = { workspace = true }
-helio-feature-api = { workspace = true }
-helio-settings = { workspace = true }
-pulsar_scenedb = { workspace = true }
-wgpu = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"], optional = true }
+helio-core = { workspace = true, optional = true }
+helio-feature-api = { workspace = true, optional = true }
+helio-settings = { workspace = true, optional = true }
+pulsar_scenedb = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
 helio-components = { workspace = true, optional = true }
 pulsar_scenedb_derive = { workspace = true, optional = true }
 # `#[derive(SceneStore)]` expands to `::serde_json`, `::wgpu` and reflection paths.
