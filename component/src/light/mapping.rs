@@ -248,10 +248,20 @@ mod tests {
 
         light.shadows.cast_shadows = true;
         assert_eq!(light.to_gpu_mirror().to_helio_gpu_light().shadow_index, 0);
-        assert!(light.to_gpu_mirror().to_helio_gpu_light().ray_traced_shadows());
+        assert!(
+            light
+                .to_gpu_mirror()
+                .to_helio_gpu_light()
+                .ray_traced_shadows()
+        );
 
         light.shadows.cast_shadows = false;
-        assert!(!light.to_gpu_mirror().to_helio_gpu_light().ray_traced_shadows());
+        assert!(
+            !light
+                .to_gpu_mirror()
+                .to_helio_gpu_light()
+                .ray_traced_shadows()
+        );
         assert_eq!(
             light.to_gpu_mirror().to_helio_gpu_light().shadow_index,
             u32::MAX

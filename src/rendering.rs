@@ -3,7 +3,9 @@
 
 use engine_backend::scene::ObjectJoinRegistration;
 use engine_backend::subsystems::render::RenderFeatureRegistration;
-use engine_backend::subsystems::render::helio_renderer::{ViewIconImageRegistration, ViewIconRegistration};
+use engine_backend::subsystems::render::helio_renderer::{
+    ViewIconImageRegistration, ViewIconRegistration,
+};
 use pulsar_settings::project::rendering::SettingsGroupRegistration;
 
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
