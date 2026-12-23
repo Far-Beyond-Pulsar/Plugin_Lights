@@ -208,8 +208,8 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     if !two_sided && dot(n, wi) <= 0.0 {
         inf_rays[row] = no_ray();
         inf_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
-        // Backface-culled samples emit U = 0 so the visibility denoiser excludes
-        // them from neighbour pooling instead of bleeding zero visibility.
+        // Resolved to no visibility, which the denoiser leaves out: a zero
+        // would bleed into the neighbours' pool.
         inf_meta[row] = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         return;
     }
@@ -242,26 +242,26 @@ fn direct_infinite_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let light_meta = inf_meta[row];
     let b = vec2<i32>(id.xy);
     if inf.budget.z == 0u || light_meta.w < 0.5 {
-        textureStore(vis_signals, b, i32(slot), vec4<f32>(0.0, 0.0, DENOISE_VISIBILITY_MISS, 1.0));
+        textureStore(vis_signals, b, i32(slot), DENOISE_VISIBILITY_NONE);
         return;
     }
     if light_meta.w < 1.5 {
-        textureStore(vis_signals, b, i32(slot), vec4<f32>(light_meta.x, light_meta.y, DENOISE_VISIBILITY_MISS, 1.0));
+        let unoccluded = vec4<f32>(vec3<f32>(1.0), DENOISE_VISIBILITY_MISS);
+        textureStore(vis_signals, b, i32(slot), select(DENOISE_VISIBILITY_NONE, unoccluded, light_meta.x > 0.0));
         return;
     }
     let ray = inf_rays[row];
     let hit = inf_hits[row];
     let tr = select(vec3<f32>(0.0), scene_occlusion_through(hit), ray.t_max > 0.0);
-    let vis = saturate(light_luminance(tr));
     let blocker_t = scene_occlusion_distance(hit);
     let dist = select(
         select(
             DENOISE_VISIBILITY_MISS,
             DENOISE_VISIBILITY_FAR,
-            scene_occlusion_far_answered(hit) && vis < 1.0,
+            scene_occlusion_far_answered(hit) && any(tr < vec3<f32>(1.0)),
         ),
         blocker_t,
         blocker_t > 0.0,
     );
-    textureStore(vis_signals, b, i32(slot), vec4<f32>(vis, 1.0, dist, 1.0));
+    textureStore(vis_signals, b, i32(slot), vec4<f32>(tr, dist));
 }
