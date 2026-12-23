@@ -2,7 +2,7 @@
 //! is the sky's behind the leaf, cut by the share the front receives, its colour that of the bounced
 //! light where that is known. Runs on a software adapter only: it never takes the machine's GPU.
 
-const COUNT: u64 = 4;
+const COUNT: u64 = 7;
 
 const KERNEL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
@@ -15,6 +15,9 @@ fn main() {
     out[1] = vec4<f32>(ambient_through(sky, sky, green, 0.0), 0.0);
     out[2] = vec4<f32>(ambient_through(sky, sky, vec3<f32>(0.0), 1.0), 0.0);
     out[3] = vec4<f32>(ambient_through(sky, sky, sky * 3.0, 1.0), 0.0);
+    out[4] = vec4<f32>(ambient_through(sky, sky * 0.01, green, 1.0), 0.0);
+    out[5] = vec4<f32>(ambient_through(sky, vec3<f32>(0.0), green, 1.0), 0.0);
+    out[6] = vec4<f32>(ambient_through(sky * 0.1, sky, sky, 1.0), 0.0);
 }
 "#;
 
@@ -121,4 +124,13 @@ fn light_through_a_leaf_has_the_bounced_light_s_colour() {
     close(v[1], sky, "with no bounced light known");
     close(v[2], [0.0; 3], "in the dark");
     close(v[3], sky, "never more than the sky behind");
+    // A leaf seen from below: its front faces a ground the sky is dark toward, its back the open sky.
+    close(v[4], green, "front to a dark ground, under a canopy");
+    close(v[5], green, "front to a black ground, under a canopy");
+    // The other way round: the bright side is the front, and all of its sky reaches it.
+    close(
+        v[6],
+        [0.02, 0.04, 0.09],
+        "back to a dark ground, in the open",
+    );
 }
