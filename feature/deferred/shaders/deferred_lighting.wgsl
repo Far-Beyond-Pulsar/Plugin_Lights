@@ -291,49 +291,6 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VSOut {
 // pixel to pixel and shade a lit face with its own relief. Across a depth edge
 // (a neighbour far off the footprint of a pixel, or sky) the shading normal
 // stands in.
-// ── Sheen (SURFACE_FLAG_SHEEN) ───────────────────────────────────────────────
-// A cloth's fibres scatter light toward grazing angles. Charlie distribution
-// (Estevez and Kulla) with the Neubelt visibility, times the sheen colour.
-fn sheen_lobe(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32) -> f32 {
-    let NdL = max(dot(N, L), 0.0);
-    let NdV = max(dot(N, V), 1e-3);
-    let H = normalize(L + V);
-    let NdH = clamp(dot(N, H), 0.0, 1.0);
-    let alpha = max(roughness * roughness, 0.07);
-    let inv = 1.0 / alpha;
-    let sin2 = max(1.0 - NdH * NdH, 0.0078125);
-    let d = (2.0 + inv) * pow(sin2, inv * 0.5) / (2.0 * 3.14159265);
-    let v = 1.0 / (4.0 * (NdL + NdV - NdL * NdV));
-    return d * v * NdL;
-}
-// ── Clear coat (SURFACE_FLAG_CLEARCOAT) ──────────────────────────────────────
-// A dielectric layer (F0 0.04) over the base: GGX with Schlick Fresnel and the
-// Smith visibility, times its strength.
-fn coat_fresnel(cos_theta: f32) -> f32 {
-    let o = clamp(1.0 - cos_theta, 0.0, 1.0);
-    let o2 = o * o;
-    return 0.04 + 0.96 * o2 * o2 * o;
-}
-fn coat_lobe(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32) -> f32 {
-    let NdL = max(dot(N, L), 0.0);
-    let NdV = max(dot(N, V), 1e-3);
-    let H = normalize(L + V);
-    let NdH = clamp(dot(N, H), 0.0, 1.0);
-    let a = max(roughness * roughness, 0.002);
-    let a2 = a * a;
-    let e = NdH * NdH * (a2 - 1.0) + 1.0;
-    let d = a2 / (3.14159265 * e * e);
-    let vis = 0.5 / (NdL * sqrt(NdV * NdV * (1.0 - a2) + a2) + NdV * sqrt(NdL * NdL * (1.0 - a2) + a2) + 1e-4);
-    return d * vis * coat_fresnel(clamp(dot(V, H), 0.0, 1.0)) * NdL;
-}
-// What the sheen layer reflects of light from every direction above (an
-// irradiance's factor): a fit to the Charlie lobe's directional albedo, low
-// head-on and rising toward the silhouette, lower for the sharper lobes.
-fn sheen_albedo(NdV: f32, roughness: f32) -> f32 {
-    let o = clamp(1.0 - NdV, 0.0, 1.0);
-    return mix(0.3, 0.9, o * o * o) * (0.5 + 0.5 * roughness);
-}
-
 fn surface_plane_normal(pix: vec2<i32>, world_pos: vec3<f32>, eye: vec3<f32>, fallback: vec3<f32>, screen_size: vec2<f32>) -> vec3<f32> {
     let limit = 0.02 * length(world_pos - eye);
     let max_pix = vec2<i32>(screen_size) - vec2<i32>(1);
@@ -518,7 +475,6 @@ struct DeferredGeometry {
     world_pos: vec3<f32>,
     N: vec3<f32>,
     N_plane: vec3<f32>,
-    coat_n: vec3<f32>,
     eye: vec3<f32>,
     V: vec3<f32>,
     NdV: f32,
@@ -529,7 +485,6 @@ struct DeferredGeometry {
     has_subsurface: bool,
     two_sided: bool,
     has_sheen: bool,
-    has_coat: bool,
     sss_color: vec3<f32>,
     ao_returned: f32,
     ao_combined: f32,
@@ -662,15 +617,12 @@ fn decode_deferred_geometry(
     let has_subsurface = (surface_flags & SURFACE_FLAG_SUBSURFACE) != 0u;
     let two_sided = (surface_flags & SURFACE_FLAG_TWO_SIDED) != 0u;
     let has_sheen = (surface_flags & SURFACE_FLAG_SHEEN) != 0u;
-    let has_coat = (surface_flags & SURFACE_FLAG_CLEARCOAT) != 0u;
-    let coat_n = select(N, N_plane, dot(N_plane, N) > 0.5);
 
     return DeferredGeometry(
         screen_size,
         world_pos,
         N,
         N_plane,
-        coat_n,
         eye,
         V,
         NdV,
@@ -681,7 +633,6 @@ fn decode_deferred_geometry(
         has_subsurface,
         two_sided,
         has_sheen,
-        has_coat,
         surface.subsurface_color,
         ao_returned,
         ao_combined,
@@ -742,8 +693,6 @@ fn finish_deferred_lighting(
     g: DeferredGeometry,
     diffuse_ref: vec3<f32>,
     Lo: vec3<f32>,
-    Lo_sheen: vec3<f32>,
-    Lo_coat: vec3<f32>,
 ) -> vec4<f32> {
     var sss_transmission = vec3<f32>(0.0);
     if g.has_subsurface {
@@ -786,7 +735,7 @@ fn finish_deferred_lighting(
             gi,
             gi_weight,
         );
-        sheen_extra = g.sss_color * sheen_albedo(g.NdV, g.lit_surface.subsurface_radius) * sheen_irradiance * g.ao_combined;
+        sheen_extra = bsdf_layers_albedo(g.lit_surface, g.NdV) * sheen_irradiance * g.ao_combined;
     }
 
     var through_ambient = vec3<f32>(0.0);
@@ -799,12 +748,10 @@ fn finish_deferred_lighting(
     }
 
     let ambient_final = hemi + through_ambient;
-    let keep = sheen_keep_of(g);
-    let lo_final = Lo * keep + Lo_sheen + Lo_coat;
-    let indirect = (ambient_final * g.ao_combined + g.far.returned * diffuse_ref * g.ao_returned) * keep;
-    var color = lo_final + indirect;
+    let indirect = ambient_final * g.ao_combined + g.far.returned * diffuse_ref * g.ao_returned;
+    var color = Lo + indirect;
     if globals.debug_mode == 22u {
-        return vec4<f32>(lo_final, 1.0);
+        return vec4<f32>(Lo, 1.0);
     }
     if globals.debug_mode == 23u {
         return vec4<f32>(indirect, 1.0);
@@ -819,23 +766,6 @@ fn finish_deferred_lighting(
     color += sheen_extra;
     color += sss_transmission;
     return vec4<f32>(color, g.lit_surface.alpha);
-}
-
-struct DeferredDirectAccum {
-    Lo:       vec3<f32>,
-    Lo_sheen: vec3<f32>,
-    Lo_coat:  vec3<f32>,
-}
-
-// The share of the base lobes a sheen or a clear coat leaves.
-fn sheen_keep_of(g: DeferredGeometry) -> f32 {
-    if g.has_coat {
-        return 1.0 - coat_fresnel(max(dot(g.coat_n, g.V), 0.0)) * g.sss_color.x;
-    }
-    if g.has_sheen {
-        return 1.0 - max(g.sss_color.r, max(g.sss_color.g, g.sss_color.b)) * sheen_albedo(g.NdV, g.lit_surface.subsurface_radius);
-    }
-    return 1.0;
 }
 
 // The light id of layer `layer` of `directional_visibility` (0: none).
@@ -865,20 +795,19 @@ fn is_listed_light(light_idx: u32) -> bool {
 // contact shadows as well, the only shadow of blades no ray tests.
 fn listed_infinite_lights(
     g: DeferredGeometry,
-    surface: SurfaceData,
     pix: vec2<i32>,
     sun_seen: vec4<f32>,
     march_contact: bool,
-) -> DeferredDirectAccum {
-    var acc = DeferredDirectAccum(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+) -> vec3<f32> {
+    var lo = vec3<f32>(0.0);
     let vis_count = min(
         directional_visibility_lights[0].x,
         min(textureNumLayers(directional_visibility), 32u),
     );
-    if vis_count == 0u { return acc; }
+    if vis_count == 0u { return lo; }
     let vis_size = vec2<i32>(textureDimensions(directional_visibility));
     let vis_pix = min(pix, vis_size - 1);
-    let lit = bsdf_prepare(g.lit_surface, g.V);
+    let lit = lit_of(g);
     for (var layer = 0u; layer < vis_count; layer++) {
         let light_id = listed_light_id(layer);
         if light_id == 0u { continue; }
@@ -905,15 +834,9 @@ fn listed_infinite_lights(
             }
         }
         let incidence = light_directional_incidence(light, g.world_pos, g.eye);
-        acc.Lo += bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * sf;
-        if g.has_sheen {
-            acc.Lo_sheen += g.sss_color * sheen_lobe(g.N, g.V, incidence.L, surface.subsurface_radius) * incidence.radiance * sf;
-        }
-        if g.has_coat {
-            acc.Lo_coat += g.sss_color.x * coat_lobe(g.coat_n, g.V, incidence.L, surface.subsurface_radius) * incidence.radiance * sf;
-        }
+        lo += bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * sf;
     }
-    return acc;
+    return lo;
 }
 
 fn count_affecting_light(
@@ -937,6 +860,11 @@ fn count_affecting_light(
     return vec2<f32>(1.0, select(0.0, 1.0, has_shadow));
 }
 
+// The surface prepared for its lights, its clear coat on the face it is drawn on.
+fn lit_of(g: DeferredGeometry) -> BsdfPrepared {
+    return bsdf_prepare_on(g.lit_surface, g.V, g.N_plane);
+}
+
 fn shade_deferred_light(
     light_idx: u32,
     g: DeferredGeometry,
@@ -944,15 +872,14 @@ fn shade_deferred_light(
     pix: vec2<i32>,
     clip_xy: vec2<f32>,
     sun_seen: vec4<f32>,
-    acc: DeferredDirectAccum,
-) -> DeferredDirectAccum {
+) -> vec3<f32> {
     let light = lights[light_idx];
-    if light.color_intensity.w <= 0.0 { return acc; }
+    if light.color_intensity.w <= 0.0 { return vec3<f32>(0.0); }
     if select(!helio_camera_sees_space(cameras[0], light_space(light)),
-              light_space(light) != g.content_space, g.remapped) { return acc; }
+              light_space(light) != g.content_space, g.remapped) { return vec3<f32>(0.0); }
     if light.light_type != 0u {
         let dist = length(light.position_range.xyz - g.world_pos);
-        if dist > light.position_range.w { return acc; }
+        if dist > light.position_range.w { return vec3<f32>(0.0); }
     }
     let shaped = light.light_type != 0u && light_has_extent(light);
     var to_light_dir: vec3<f32>;
@@ -961,11 +888,11 @@ fn shade_deferred_light(
     } else {
         let to_light = light.position_range.xyz - g.world_pos;
         let len = length(to_light);
-        if len <= 1e-6 { return acc; }
+        if len <= 1e-6 { return vec3<f32>(0.0); }
         to_light_dir = to_light / len;
     }
     let back = dot(g.N, to_light_dir) < -1e-4;
-    if back && !g.two_sided && !shaped { return acc; }
+    if back && !g.two_sided && !shaped { return vec3<f32>(0.0); }
     let N_lit = select(g.N, -g.N, back && g.two_sided);
     let N_receiver = select(g.N_plane, -g.N_plane, back && g.two_sided);
     var sf = 1.0;
@@ -988,20 +915,11 @@ fn shade_deferred_light(
     if !sun_is_traced && !g.remapped && light.light_type == 0u && sun_hit.x > 0.5 {
         sf *= sun_hit.y;
     }
-    var out = acc;
     if shaped {
-        out.Lo += transmit * light_ltc(light, g.world_pos, g.lit_surface, g.V) * sf;
-        return out;
+        return transmit * light_ltc(light, g.world_pos, g.lit_surface, g.V) * sf;
     }
     let incidence = light_incidence(light, g.world_pos, g.eye);
-    out.Lo += transmit * bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * sf;
-    if g.has_sheen {
-        out.Lo_sheen += transmit * g.sss_color * sheen_lobe(g.N, g.V, incidence.L, g.lit_surface.subsurface_radius) * incidence.radiance * sf;
-    }
-    if g.has_coat {
-        out.Lo_coat += transmit * g.sss_color.x * coat_lobe(g.coat_n, g.V, incidence.L, g.lit_surface.subsurface_radius) * incidence.radiance * sf;
-    }
-    return out;
+    return transmit * bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * sf;
 }
 
 // The Shadow Heatmap's bounds (`SHADOW_HEAT_MAX_LIGHTS` and
@@ -1151,17 +1069,17 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     if globals.debug_mode == 26u {
         return vec4<f32>(vec3<f32>(clamp(sun_seen.x, 0.0, 1.0)), 1.0);
     }
-    var acc = DeferredDirectAccum(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
-    let lit = bsdf_prepare(g.lit_surface, g.V);
+    var lo = vec3<f32>(0.0);
+    let lit = lit_of(g);
     if ENABLE_LIGHTING {
         for (var i = 0u; i < h.dir_count; i++) {
             let dir_idx = light_zbin_dir_index(i);
             if globals.infinite_separate != 0u && !remapped && is_listed_light(dir_idx) { continue; }
-            acc = shade_deferred_light(dir_idx, g, lit, pix, in.clip_pos.xy, sun_seen, acc);
+            lo += shade_deferred_light(dir_idx, g, lit, pix, in.clip_pos.xy, sun_seen);
         }
         if remapped {
             for (var i = 0u; i < h.remapped_count; i++) {
-                acc = shade_deferred_light(light_zbin_remapped_light(h, i), g, lit, pix, in.clip_pos.xy, sun_seen, acc);
+                lo += shade_deferred_light(light_zbin_remapped_light(h, i), g, lit, pix, in.clip_pos.xy, sun_seen);
             }
         } else if h.local_count > 0u && h.num_tiles_x > 0u && h.words_per_tile > 0u {
             let range = light_zbin_range(light_zbin_of(h, view_z));
@@ -1176,7 +1094,7 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
                         let bit = countTrailingZeros(mask);
                         mask &= mask - 1u;
                         let light_idx = light_zbin_sorted_light(h, w * 32u + bit);
-                        acc = shade_deferred_light(light_idx, g, lit, pix, in.clip_pos.xy, sun_seen, acc);
+                        lo += shade_deferred_light(light_idx, g, lit, pix, in.clip_pos.xy, sun_seen);
                     }
                 }
             }
@@ -1184,7 +1102,7 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     }
 
     let diffuse_ref = bsdf_diffuse_reflectance(g.lit_surface, g.NdV);
-    return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, acc.Lo, acc.Lo_sheen, acc.Lo_coat);
+    return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, lo);
 }
 
 @fragment
@@ -1235,14 +1153,11 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(clamp(sun_seen.x, 0.0, 1.0)), 1.0);
     }
 
-    let lit = bsdf_prepare(g.lit_surface, g.V);
-    let e_view = bsdf_albedo_dir(lit.lo, lit.alpha);
-    let spec_albedo = bsdf_reflected(e_view, g.F0);
-    let diffuse_ref = bsdf_diffuse_albedo(g.lit_surface) * (1.0 - spec_albedo);
+    let lit = lit_of(g);
+    let body = bsdf_body_reflectance(lit);
+    let diffuse_ref = body - bsdf_through_colour(g.lit_surface);
 
     var Lo = vec3<f32>(0.0);
-    var Lo_sheen = vec3<f32>(0.0);
-    var Lo_coat = vec3<f32>(0.0);
     if ENABLE_LIGHTING {
         let dd_pix = min(pix, vec2<i32>(textureDimensions(direct_diffuse_0)) - 1);
         let ds_pix = min(pix, vec2<i32>(textureDimensions(direct_specular_0)) - 1);
@@ -1250,30 +1165,11 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
         let dd1 = textureLoad(direct_diffuse_1, dd_pix, 0);
         let dd = denoise_irradiance(dd0, dd1, surface.normal);
         let ds = textureLoad(direct_specular_0, ds_pix, 0).rgb;
-        Lo = (dd / BSDF_PI) * bsdf_body_reflectance(lit) + ds * spec_albedo;
-        // Restore local-light sheen and clearcoat contributions from the
-        // irradiance signal's dominant incoming direction (`dd1.xyz`).
-        if (g.has_sheen || g.has_coat) && dot(dd1.xyz, dd1.xyz) > 1e-10 {
-            let l_local = normalize(dd1.xyz);
-            let ndl_local = dot(g.N, l_local);
-            if ndl_local > 1e-3 {
-                let rad_local = dd / max(ndl_local, 0.1);
-                if g.has_sheen {
-                    Lo_sheen += g.sss_color * sheen_lobe(g.N, g.V, l_local, surface.subsurface_radius) * rad_local;
-                }
-                if g.has_coat {
-                    Lo_coat += g.sss_color.x * coat_lobe(g.coat_n, g.V, l_local, surface.subsurface_radius) * rad_local;
-                }
-            }
-        }
-
-        let infinite = listed_infinite_lights(g, surface, pix, sun_seen, false);
-        Lo += infinite.Lo;
-        Lo_sheen += infinite.Lo_sheen;
-        Lo_coat += infinite.Lo_coat;
+        Lo = (dd / BSDF_PI) * body + ds * bsdf_specular_albedo_of(lit);
+        Lo += listed_infinite_lights(g, pix, sun_seen, false);
     }
 
-    return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, Lo, Lo_sheen, Lo_coat);
+    return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, Lo);
 }
 
 // Added over `fs_main` where the infinite lights' shadows are traced and it
@@ -1302,8 +1198,8 @@ fn fs_infinite(in: VSOut) -> @location(0) vec4<f32> {
     // `fs_main` keeps the remapped surfaces' lights.
     if try_surface_debug(g).hit || g.remapped || !ENABLE_LIGHTING { discard; }
 
-    let acc = listed_infinite_lights(g, surface, pix, textureLoad(sun_visibility, pix, 0), globals.infinite_separate == 2u);
-    return vec4<f32>(acc.Lo * sheen_keep_of(g) + acc.Lo_sheen + acc.Lo_coat, 0.0);
+    let lo = listed_infinite_lights(g, pix, textureLoad(sun_visibility, pix, 0), globals.infinite_separate == 2u);
+    return vec4<f32>(lo, 0.0);
 }
 
 // Reflection composition (and the added transmission) is deliberately
@@ -1415,21 +1311,31 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
     var occlusion = indirect_occlusion_load(indirect_occlusion, pix, N_host);
     occlusion.visibility *= indirect_occlusion_far_load(indirect_occlusion_far, pix).visibility;
     let R_host = reflect(-normalize(cameras[0].position_near.xyz - world_pos_host), N_host);
-    let contribution = spec_ind * ao_combined * indirect_specular_occlusion(occlusion, R_host, roughness);
+    var contribution = spec_ind * ao_combined * indirect_specular_occlusion(occlusion, R_host, roughness);
 
     // Clearcoat's sky reflection (moved here so `sky_radiance` stays owned by
     // `fs_reflection` and `fs_main` / `fs_composite` stay <= 16 textures).
     var coat_extra = vec3<f32>(0.0);
     let extra_r = textureLoad(gbuf_extra, pix, 0);
     let surface_flags = u32(round(max(extra_r.a, 0.0)));
-    if (surface_flags & SURFACE_FLAG_CLEARCOAT) != 0u {
+    var layered = surface_data(vec3<f32>(0.0), N, roughness, 0.0, vec3<f32>(0.0));
+    if (surface_flags & BSDF_LAYERS) != 0u {
         let sss_r = textureLoad(gbuf_sss, pix, 0);
+        layered.flags = surface_flags;
+        layered.subsurface_color = sss_r.rgb;
+        layered.subsurface_radius = sss_r.a;
+    }
+    if (surface_flags & SURFACE_FLAG_SHEEN) != 0u {
+        contribution *= bsdf_layers_keep(layered, NdV);
+    }
+    if (surface_flags & SURFACE_FLAG_CLEARCOAT) != 0u {
         var N_plane = N;
         if !remapped {
             N_plane = surface_plane_normal(pix, world_pos, eye, N, screen_size);
         }
         let coat_n = select(N, N_plane, dot(N_plane, N) > 0.5);
-        let fc = coat_fresnel(max(dot(coat_n, V), 0.0)) * sss_r.x;
+        let cos_coat = max(dot(coat_n, V), 0.0);
+        contribution *= bsdf_layers_keep(layered, cos_coat);
         let coat_r = reflect(-V, coat_n);
         let coat_sky = sky_radiance_eval((world_pos - eye) * 0.001, coat_r);
         let gi_word = u32(in.clip_pos.y) * u32(screen_size.x) + u32(in.clip_pos.x);
@@ -1447,7 +1353,7 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
             gi_weight,
         );
         let coat_light = select(coat_ambient, coat_sky, any(coat_sky > vec3<f32>(0.0)));
-        coat_extra = coat_light * fc * ao_combined * occlusion.visibility;
+        coat_extra = coat_light * bsdf_layers_albedo(layered, cos_coat) * ao_combined * occlusion.visibility;
     }
 
     var added = vec3<f32>(0.0);

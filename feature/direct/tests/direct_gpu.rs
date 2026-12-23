@@ -1634,3 +1634,240 @@ fn half(bits: u16) -> f32 {
         value
     }
 }
+
+/// A kind that lacquers what is drawn before it: a clear coat of full strength
+/// and [`LACQUER_ROUGHNESS`] in the G-buffer's surface extensions.
+struct Lacquer;
+
+const LACQUER_ROUGHNESS: f32 = 0.15;
+
+const LACQUER_WGSL: &str = "
+//!use frame_surface
+override ROUGHNESS: f32;
+struct Extensions {
+    @location(0) sss: vec4<f32>,
+    @location(1) extra: vec4<f32>,
+}
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+@fragment
+fn fs() -> Extensions {
+    return Extensions(vec4<f32>(1.0, 0.0, 0.0, ROUGHNESS), vec4<f32>(0.0, 0.0, 0.0, f32(SURFACE_FLAG_CLEARCOAT)));
+}
+";
+
+const LACQUERED: [&str; 2] = [
+    helio_frame_api::gbuffer::SSS,
+    helio_frame_api::gbuffer::EXTRA,
+];
+
+impl helio_feature_api::Feature for Lacquer {
+    fn id(&self) -> &'static str {
+        "test.lacquer"
+    }
+
+    fn register(&self, registrar: &mut helio_feature_api::FeatureRegistrar<'_>) {
+        use helio_frame_api::FrameNode;
+        registrar.node(
+            helio_feature_api::pass_node("lacquer", "Lacquer", "Test", "A clear coat.", |build| {
+                let pass = LacquerPass::new(build.env.device);
+                build.graph.add_pass(Box::new(pass));
+                Ok(())
+            })
+            .drawer(helio_frame_api::Phase::GBuffer, 1000),
+        );
+    }
+}
+
+struct LacquerPass {
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl LacquerPass {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = helio_core::shader::module_with(
+            device,
+            "Lacquer",
+            LACQUER_WGSL,
+            &[helio_frame_api::gbuffer::SURFACE_SNIPPET],
+        );
+        let targets = [
+            helio_frame_api::gbuffer::SSS_FORMAT,
+            helio_frame_api::gbuffer::EXTRA_FORMAT,
+        ]
+        .map(|format| Some(format.to_wgpu().into()));
+        #[allow(clippy::disallowed_methods)] // a test's one-off pipeline, not a pass's
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Lacquer"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("ROUGHNESS", f64::from(LACQUER_ROUGHNESS))],
+                    ..Default::default()
+                },
+                targets: &targets,
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { pipeline }
+    }
+}
+
+impl helio_core::RenderPass for LacquerPass {
+    fn name(&self) -> &'static str {
+        "Lacquer"
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        &LACQUERED
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        &LACQUERED
+    }
+
+    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
+        for name in LACQUERED {
+            builder.read(name);
+        }
+    }
+
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        _target: &'a wgpu::TextureView,
+        _depth: &'a wgpu::TextureView,
+        _resources: &'a helio_core::ResourceRegistry<'a>,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        None
+    }
+
+    fn execute(&mut self, ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
+        let views = LACQUERED.map(|name| {
+            ctx.registry
+                .texture_view(helio_core::ResourceKey::new(name))
+                .expect("the G-buffer's extensions")
+        });
+        let attachments = views.map(|view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        });
+        let mut cmds = ctx.graphics_cmds();
+        let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Lacquer"),
+            color_attachments: &attachments,
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.draw(0..3, 0..1);
+        Ok(())
+    }
+}
+
+/// A lacquered floor shows each lamp above it as a highlight of its own, where
+/// a mirror would show the lamp, as bright as the closed form's: the coat is
+/// lit by the light sample, not by the mean direction of all the lamps' light
+/// (which put one highlight between two of them).
+#[test]
+fn a_clear_coat_shows_each_lamp_where_it_is() {
+    // Either side of the view's plane, far enough apart to tell on the image.
+    let lamps = [Vec3::new(-1.3, 1.5, 0.0), Vec3::new(1.3, 1.5, 0.0)];
+    let image = |quality, coated: bool| -> Option<Vec<[u8; 4]>> {
+        let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
+            DirectSettings {
+                enabled: true,
+                quality,
+                block: 1,
+                ..Default::default()
+            },
+        );
+        let mut extra = helio_feature_api::FeatureSet::new();
+        if coated {
+            extra = extra.with(Lacquer);
+        }
+        let mut run = Run::with_features(config, &extra, |world| {
+            floor(world);
+            for lamp in lamps {
+                light(world, sphere_light(lamp, 0.15, 6.0, [1.0; 3]));
+            }
+        })?;
+        if quality == helio_light_api::DirectQuality::Resampled {
+            run.ready();
+        }
+        let start = Instant::now();
+        while mean_luma(read_rgba8(&run.device, &run.queue, &run.target_tex).iter()) == 0.0 {
+            assert!(start.elapsed() < GUARD, "the floor was never drawn");
+            run.frame();
+        }
+        for _ in 0..64 {
+            run.frame();
+        }
+        Some(read_rgba8(&run.device, &run.queue, &run.target_tex))
+    };
+    // The floor's top is y = 0: the eye's line to a lamp's mirror image.
+    let eye = Vec3::new(0.0, 5.0, 4.0);
+    let cam = camera();
+    let at = |world: Vec3| -> [i32; 2] {
+        let clip = cam.proj * cam.rotation * (world - eye).extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        [
+            ((ndc.x * 0.5 + 0.5) * SIZE as f32) as i32,
+            ((0.5 - ndc.y * 0.5) * SIZE as f32) as i32,
+        ]
+    };
+    let highlight = |lamp: Vec3| {
+        let image = Vec3::new(lamp.x, -lamp.y, lamp.z);
+        at(eye + (image - eye) * (eye.y / (eye.y - image.y)))
+    };
+    let [left, right] = lamps.map(highlight);
+    let between = [(left[0] + right[0]) / 2, (left[1] + right[1]) / 2];
+    // The mean of the 3x3 pixels about each.
+    let luma = |pixels: &[[u8; 4]], p: [i32; 2]| {
+        let mut block = Vec::new();
+        for y in p[1] - 1..=p[1] + 1 {
+            for x in p[0] - 1..=p[0] + 1 {
+                block.push(pixels[(y * SIZE as i32 + x) as usize]);
+            }
+        }
+        mean_luma(block.iter())
+    };
+    let Some(resampled) = image(helio_light_api::DirectQuality::Resampled, true) else {
+        return;
+    };
+    let plain = image(helio_light_api::DirectQuality::Resampled, false).unwrap();
+    let closed = image(helio_light_api::DirectQuality::Analytic, true).unwrap();
+    let at_points = |pixels: &[[u8; 4]]| [left, between, right].map(|p| luma(pixels, p));
+    let (r, p, c) = (at_points(&resampled), at_points(&plain), at_points(&closed));
+    eprintln!("left lamp, between, right lamp: {r:.1?}, uncoated {p:.1?}, closed form {c:.1?}");
+    for k in [0, 2] {
+        assert!(r[k] < 240.0, "the exposure tells nothing: {r:.1?}");
+        assert!(
+            r[k] - p[k] > 4.0 * (r[1] - p[1]).max(1.0),
+            "the coat's highlight is not at its lamp: {r:.1?}, uncoated {p:.1?}"
+        );
+        assert!(
+            (r[k] / c[k] - 1.0).abs() < 0.1,
+            "the coat's highlight is not the closed form's: {r:.1?} against {c:.1?}"
+        );
+    }
+}

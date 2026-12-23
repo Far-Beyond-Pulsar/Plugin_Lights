@@ -247,12 +247,14 @@ fn light_ltc(light: GpuLight, p: vec3<f32>, s: SurfaceData, wo: vec3<f32>) -> ve
     if (s.flags & SURFACE_FLAG_ANISOTROPIC) != 0u {
         roughness = sqrt(sqrt(s.roughness_aniso_x * s.roughness_aniso_y));
     }
-    let specular_albedo = bsdf_reflected(bsdf_albedo(cos_o, bsdf_alphas(s)), s.specular_f0);
+    let keep = bsdf_layers_keep(s, cos_o);
+    let layers = bsdf_layers_albedo(s, cos_o);
+    let specular_albedo = bsdf_reflected(bsdf_albedo(cos_o, bsdf_alphas(s)), s.specular_f0) * keep;
     let diffuse = bsdf_diffuse_reflectance(s, cos_o);
     let two_sided = (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u;
     let poly = light_ltc_polygon(light, p);
     if poly.inside {
-        return le * (diffuse + specular_albedo + select(vec3<f32>(0.0), s.subsurface_color, two_sided));
+        return le * (diffuse + specular_albedo + layers + select(vec3<f32>(0.0), s.subsurface_color, two_sided));
     }
     // The surface's frame with the view in its x-z plane, as the table was
     // fitted.
@@ -270,6 +272,12 @@ fn light_ltc(light: GpuLight, p: vec3<f32>, s: SurfaceData, wo: vec3<f32>) -> ve
     let centre = light.position_range.xyz - p;
     let share = bsdf_diffuse_light_share(s, max(dot(n, centre) / max(length(centre), 1e-9), 0.0));
     var out = diffuse * share * form + specular_albedo * lobe;
+    if (s.flags & SURFACE_FLAG_CLEARCOAT) != 0u {
+        out += layers * light_ltc_integrate(poly, light_ltc_matrix(light_ltc_fetch(s.subsurface_radius, cos_o)) * to_local);
+    } else {
+        // A sheen is as wide as the cosine and has no table of its own.
+        out += layers * form;
+    }
     if two_sided {
         out += s.subsurface_color * light_ltc_integrate(poly, transpose(mat3x3<f32>(t1, t2, -n)));
     }
