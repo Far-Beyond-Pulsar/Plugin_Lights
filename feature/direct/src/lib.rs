@@ -109,9 +109,10 @@ const STATE: &str = "direct_state";
 const PICKS: &str = "direct_picks";
 const RESERVOIRS: &str = "direct_reservoirs";
 
-/// The direct pass's diffuse signal (irradiance, with a confidence).
+/// The direct pass's diffuse signal (irradiance, with its light's change:
+/// `Signal::change`).
 pub fn diffuse_signal(block: TraceBlock) -> Signal {
-    Signal::irradiance("direct_diffuse", block).with_confidence()
+    Signal::irradiance("direct_diffuse", block).with_change()
 }
 
 /// The direct pass's specular signal: a lobe-estimate radiance signal
