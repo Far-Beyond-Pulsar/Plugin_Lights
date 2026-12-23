@@ -52,6 +52,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn players_see_the_servers_switch_brightness_and_color() {
+        use pulsar_reflection::EngineClass as _;
+        let mut replicated: Vec<_> = LightComponent::default()
+            .get_properties()
+            .into_iter()
+            .filter(|property| property.replicated)
+            .map(|property| property.name)
+            .collect();
+        replicated.sort_unstable();
+        assert_eq!(replicated, ["color", "enabled", "intensity"]);
+    }
+
+    #[test]
     fn decodes_the_nested_shape() {
         let mut light = LightComponent::default();
         light.general.enabled = false;
