@@ -12,10 +12,9 @@
 //!   face, both faces when two-sided; a directional light infinite, from its
 //!   disc), its coordinate space. Written on frames the light list or the
 //!   frame's origin changed, each row compared with the record it replaces
-//!   (shifted by the origin move), the changed rows listed for the tree's
-//!   refit and a light appearing, leaving or turning between local and
-//!   directional flagged as a change of the set. Frames nothing changed it
-//!   records nothing.
+//!   (shifted by the origin move), the changed rows listed for the tree
+//!   (which judges whether a change is a refit or a build). Frames nothing
+//!   changed it records nothing.
 //! - **Evaluation** (`LightsBinder` via `//!use frame_light_evaluate`, called
 //!   inline by consumer kernels and by `LightSamplePass`): for every
 //!   query whose chosen record is a light's, a point on that light drawn by
