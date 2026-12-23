@@ -11,11 +11,31 @@ description = "Lights (pulsar.lights): the light and reflection capture componen
 name = "lights_component"
 
 [features]
-# `#[derive(SceneStore)]` checks the deriving crate's own `gpu` feature.
 default = ["gpu"]
-gpu = []
+# The rendering half: the rows, the passes and their settings. A dedicated
+# server builds the components without it.
+gpu = [
+    "dep:view-icons-api",
+    "dep:image",
+    "dep:bytemuck",
+    "dep:wgpu",
+    "dep:helio",
+    "dep:helio-feature-api",
+    "dep:helio-scene-join",
+    "helio-light-api/gpu",
+    "dep:helio-pass-deferred-light",
+    "dep:helio-pass-light-cull",
+    "dep:helio-pass-light-sampler",
+    "dep:helio-pass-light-direct",
+    "dep:helio-pass-shadow-matrix",
+    "helio_component/gpu",
+    "pulsar_scenedb/gpu",
+    "pulsar_scene_model/gpu",
+    "engine_backend/render",
+]
+# `#[derive(SceneStore)]` checks the deriving crate's own `gpu` feature.
 # The asset pickers of this crate's path properties.
-editor = ["dep:gpui-ce", "dep:ui_common", "pulsar_reflection/prims-gpui"]
+editor = ["gpu", "dep:gpui-ce", "dep:ui_common", "pulsar_reflection/prims-gpui"]
 
 [dependencies]
 gpui-ce = { workspace = true, optional = true }
@@ -32,24 +52,24 @@ helio_component = { workspace = true }
 # The game's slim feature set (as pulsar_game): linking the plugin must not
 # pull the editor's features into a game build. A path dependency because
 # the workspace table cannot opt out of default features.
-engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false }
 # The engine-class derive logs through it.
 tracing = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-bytemuck = { workspace = true, features = ["derive"] }
-wgpu = { workspace = true }
-helio = { workspace = true }
-helio-feature-api = { workspace = true }
-helio-scene-join = { workspace = true }
-helio-light-api = { workspace = true }
-view-icons-api = { workspace = true }
-image = { workspace = true, features = ["png"] }
-helio-pass-deferred-light = { workspace = true }
-helio-pass-light-cull = { workspace = true }
-helio-pass-light-sampler = { workspace = true }
-helio-pass-light-direct = { workspace = true }
-helio-pass-shadow-matrix = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"], optional = true }
+wgpu = { workspace = true, optional = true }
+helio = { workspace = true, optional = true }
+helio-feature-api = { workspace = true, optional = true }
+helio-scene-join = { workspace = true, optional = true }
+helio-light-api = { path = "../api", default-features = false }
+view-icons-api = { workspace = true, optional = true }
+image = { workspace = true, features = ["png"], optional = true }
+helio-pass-deferred-light = { workspace = true, optional = true }
+helio-pass-light-cull = { workspace = true, optional = true }
+helio-pass-light-sampler = { workspace = true, optional = true }
+helio-pass-light-direct = { workspace = true, optional = true }
+helio-pass-shadow-matrix = { workspace = true, optional = true }
 
 [lints]
 workspace = true
