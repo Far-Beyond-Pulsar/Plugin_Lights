@@ -11,7 +11,7 @@ use helio_component::components::ObjectMovability;
 pub struct GeneralLightProps {
     /// Uploaded as 0/1: a disabled light keeps its GPU row, marked absent,
     /// so its presence is data rather than whether a row exists.
-    #[property(category = "General")]
+    #[property(category = "General", replicated)]
     #[gpu(as = u32, with = enabled_to_gpu_u32)]
     pub enabled: bool,
     #[property(category = "General")]

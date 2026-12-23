@@ -8,7 +8,7 @@ use super::super::IntensityUnits;
 // Fields added later load from levels saved before them.
 #[serde(default)]
 pub struct IntensityLightProps {
-    #[property(min = 0.0, max = 200000.0, step = 10.0, category = "Intensity")]
+    #[property(min = 0.0, max = 200000.0, step = 10.0, category = "Intensity", replicated)]
     #[gpu]
     pub intensity: f32,
     #[property(category = "Intensity")]
