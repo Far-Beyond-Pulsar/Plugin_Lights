@@ -706,6 +706,13 @@ fn ambient_through(behind: vec3<f32>, open: vec3<f32>, gi: vec3<f32>, gi_weight:
     return mix(behind, around, select(0.0, gi_weight, bounced > 1e-6)) * seen;
 }
 
+// Whether any of the sky's light on a surface's front is used: bounced light
+// of full weight takes its place, except that light through a leaf
+// (`ambient_through`) still asks how much of it the front sees.
+fn sky_light_shows(gi_weight: f32, two_sided: bool) -> bool {
+    return gi_weight < 1.0 || two_sided;
+}
+
 fn finish_deferred_lighting(
     clip_xy: vec2<f32>,
     g: DeferredGeometry,
@@ -713,16 +720,23 @@ fn finish_deferred_lighting(
     Lo: vec3<f32>,
 ) -> vec4<f32> {
     let sky_scale = globals.ambient_color.rgb * globals.ambient_intensity;
-    var hemi = surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u) * diffuse_ref;
-
     let gi_word = u32(clip_xy.y) * u32(g.screen_size.x) + u32(clip_xy.x);
     var gi_weight = 0.0;
     var gi = vec3<f32>(0.0);
-    if arrayLength(&gi_irradiance) > 1u && gi_word < arrayLength(&gi_irradiance) {
+    let bounced = arrayLength(&gi_irradiance) > 1u && gi_word < arrayLength(&gi_irradiance);
+    if bounced {
         let gi_val = gi_irradiance[gi_word];
         let ba = unpack2x16float(gi_val.y);
         gi = vec3<f32>(unpack2x16float(gi_val.x), ba.x);
         gi_weight = clamp(ba.y, 0.0, 1.0);
+    }
+    // The sky's light on the front, read once.
+    var open = vec3<f32>(0.0);
+    if sky_light_shows(gi_weight, g.two_sided) || globals.debug_mode == 29u {
+        open = surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u);
+    }
+    var hemi = open * diffuse_ref;
+    if bounced {
         if globals.debug_mode == 29u {
             let l = vec3<f32>(0.2126, 0.7152, 0.0722);
             let stops = log2(max(dot(gi * diffuse_ref, l), 1e-6) / max(dot(hemi, l), 1e-6)) * gi_weight;
@@ -742,18 +756,13 @@ fn finish_deferred_lighting(
 
     var sheen_extra = vec3<f32>(0.0);
     if g.has_sheen {
-        let sheen_irradiance = mix(
-            surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u),
-            gi,
-            gi_weight,
-        );
+        let sheen_irradiance = mix(open, gi, gi_weight);
         sheen_extra = bsdf_layers_albedo(g.lit_surface, g.NdV) * sheen_irradiance * g.ao_combined;
     }
 
     var through_ambient = vec3<f32>(0.0);
     if g.two_sided {
         let behind = surface_ambient(g.world_pos - g.eye, -g.N, sky_scale, g.content_space == 0u);
-        let open = surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u);
         through_ambient = ambient_through(behind, open, gi, gi_weight) * g.sss_color;
     }
 

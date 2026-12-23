@@ -2,8 +2,6 @@
 //! is the sky's behind the leaf, cut by the share the front receives, its colour that of the bounced
 //! light where that is known. Runs on a software adapter only: it never takes the machine's GPU.
 
-const COUNT: u64 = 4;
-
 const KERNEL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
 
@@ -44,19 +42,19 @@ fn function(source: &str, name: &str) -> String {
     source[from..to].to_string()
 }
 
-#[test]
-fn light_through_a_leaf_has_the_bounced_light_s_colour() {
+/// What `kernel` writes with the pass's functions `names`: `count` values. `None` without a device.
+fn run(kernel: &str, names: &[&str], count: u64) -> Option<Vec<[f32; 4]>> {
     let Some((device, queue)) = device() else {
         eprintln!("no software adapter: skipped");
-        return;
+        return None;
     };
-    let source = format!(
-        "{KERNEL}\n{}",
-        function(
+    let mut source = kernel.to_string();
+    for name in names {
+        source.push_str(&function(
             include_str!("../shaders/deferred_lighting.wgsl"),
-            "ambient_through"
-        )
-    );
+            name,
+        ));
+    }
     #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
@@ -70,7 +68,7 @@ fn light_through_a_leaf_has_the_bounced_light_s_colour() {
         compilation_options: Default::default(),
         cache: None,
     });
-    let size = COUNT * 16;
+    let size = count * 16;
     let out = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size,
@@ -104,7 +102,14 @@ fn light_through_a_leaf_has_the_bounced_light_s_colour() {
         .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let mapped = read.slice(..).get_mapped_range().expect("mapped");
-    let v: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+    Some(bytemuck::cast_slice(&mapped).to_vec())
+}
+
+#[test]
+fn light_through_a_leaf_has_the_bounced_light_s_colour() {
+    let Some(v) = run(KERNEL, &["ambient_through"], 4) else {
+        return;
+    };
     let (sky, green) = ([0.2f32, 0.4, 0.9], [0.05f32, 0.1, 0.02]);
     let close = |got: [f32; 4], want: [f32; 3], what: &str| {
         for c in 0..3 {
@@ -121,4 +126,41 @@ fn light_through_a_leaf_has_the_bounced_light_s_colour() {
     close(v[1], sky, "with no bounced light known");
     close(v[2], [0.0; 3], "in the dark");
     close(v[3], sky, "never more than the sky behind");
+}
+
+/// Each weight of the bounced light, on a leaf and not: the blend with the sky as the pass reads it (none
+/// where it says it does not show), beside the blend with the sky always read.
+const SKY_KERNEL: &str = r#"
+@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
+
+@compute @workgroup_size(1)
+fn main() {
+    let sky = vec3<f32>(0.2, 0.4, 0.9);
+    let gi = vec3<f32>(0.05, 0.1, 0.02);
+    for (var i = 0u; i < 10u; i++) {
+        let weight = f32(i / 2u) * 0.25;
+        let leaf = (i & 1u) == 1u;
+        let read = select(vec3<f32>(0.0), sky, sky_light_shows(weight, leaf));
+        out[2u * i] = vec4<f32>(mix(read, gi, weight), select(0.0, 1.0, all(read == sky)));
+        out[2u * i + 1u] = vec4<f32>(mix(sky, gi, weight), select(0.0, 1.0, leaf));
+    }
+}
+"#;
+
+#[test]
+fn the_sky_is_left_unread_only_where_none_of_it_shows() {
+    let Some(v) = run(SKY_KERNEL, &["sky_light_shows"], 20) else {
+        return;
+    };
+    for (i, pair) in v.chunks(2).enumerate() {
+        for c in 0..3 {
+            assert!((pair[0][c] - pair[1][c]).abs() < 1e-6, "case {i}: {pair:?}");
+        }
+        // Light through a leaf reads the sky at every weight.
+        assert!(pair[1][3] == 0.0 || pair[0][3] == 1.0, "case {i}: {pair:?}");
+    }
+    assert_eq!(
+        v[16][3], 0.0,
+        "under bounced light alone the sky is not read"
+    );
 }
