@@ -34,6 +34,7 @@ fn main() {
         out[i] = vec4<f32>(bsdf_eval(leaf(true, true), wo, dirs[i]), 0.0);
         out[4u + i] = vec4<f32>(bsdf_eval(leaf(false, true), wo, dirs[i]), 0.0);
         out[8u + i] = vec4<f32>(bsdf_eval(leaf(true, false), wo, dirs[i]), 0.0);
+        out[12u + i] = vec4<f32>(bsdf_eval(surface_with_directional_transmission(leaf(false, true), 1.0), wo, dirs[i]), 0.0);
     }
 }
 "#;
@@ -74,7 +75,7 @@ fn a_crowns_light_through_its_leaves_is_a_broad_lobe() {
         compilation_options: Default::default(),
         cache: None,
     });
-    let size = 12 * 16;
+    let size = 16 * 16;
     let out = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size,
@@ -127,4 +128,9 @@ fn a_crowns_light_through_its_leaves_is_a_broad_lobe() {
     for (i, got) in v[8..12].iter().enumerate() {
         close(*got, 0.0, &format!("one-sided {i}"));
     }
+    // One leaf whose light through follows its direction: brightest where the eye looks at the sun through it,
+    // far less 60 degrees off, nothing with the sun in front.
+    assert!(v[12][0] > 2.0 * v[15][0] && v[15][0] > 0.0, "{:?} {:?}", v[12], v[15]);
+    assert!((v[12][0] * tint[1] - v[12][1] * tint[0]).abs() < 1e-4, "in the leaf's own colour");
+    close(v[13], 0.0, "directional, in front");
 }
