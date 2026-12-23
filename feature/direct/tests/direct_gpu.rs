@@ -963,6 +963,7 @@ impl helio_feature_api::Feature for SoftwareTracedKind {
                 Ok(())
             }),
             surface: Arc::new(|_, _, _| Ok(())),
+            way: helio_frame_api::rays::stream::no_way(),
         });
     }
 }

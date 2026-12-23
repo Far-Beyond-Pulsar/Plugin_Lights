@@ -97,6 +97,7 @@ pub fn tracer() -> Tracer {
             }
             add(build, Mode::Surface(*stream), id)
         }),
+        way: stream::no_way(),
     }
 }
 
