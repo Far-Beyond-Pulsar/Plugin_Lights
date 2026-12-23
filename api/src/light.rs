@@ -7,8 +7,8 @@
 //! terrain, GI's tracers, the fog's shafts, the lens flare) reads the shape
 //! from here; in WGSL, [`crate::LIGHT_LIST_SNIPPET`].
 
-use pulsar_scenedb::gpu::world_mirror::DEFAULT_AUTO_REGISTER_CAPACITY;
 use crate::kind::LightType;
+use pulsar_scenedb::gpu::world_mirror::DEFAULT_AUTO_REGISTER_CAPACITY;
 
 /// The scene's lights: SceneDB rows ([`GpuLight`]), whatever kinds of light
 /// are published (the lights' join, or a standalone host's rows).

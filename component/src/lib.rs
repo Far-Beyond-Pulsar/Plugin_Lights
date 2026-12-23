@@ -56,4 +56,3 @@ pub fn directional_lights(world: &World) -> Vec<Entity> {
             .map(|(instance, _)| instance),
     )
 }
-
