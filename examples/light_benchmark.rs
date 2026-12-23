@@ -15,6 +15,12 @@
 //! `HELIO_REFERENCE_MAX_DEPTH=1`: direct light, as the lighting gives it here
 //! without GI).
 //!
+//! `HELIO_MOVE=1` flies the camera up a street and drives every fourth lamp
+//! along its own (`Motion`), a step of 1/60 s a frame; `HELIO_MOVE_AT=<frame>`
+//! holds the scene as it is at that frame, for the path tracer to sum what a
+//! moving frame should show. `HELIO_TSR` (`native`, `quality`, `balanced`,
+//! `performance`) resolves the frame over time, as a game does.
+//!
 //! Light kinds: point and spot. Rect lights join [`KINDS`] once the lights
 //! have shapes (`docs/architecture/rendering.md`, section 8, step 2).
 //!
@@ -23,7 +29,8 @@
 
 use lights_examples::{
     box_mesh, make_material, new_scene_db_with_gpu_mirror, plane_mesh, point_light,
-    scene_db_handle, spawn_light, spawn_material, spawn_mesh, spawn_object, SurfaceCapture,
+    scene_db_handle, spawn_light, spawn_material, spawn_mesh, spawn_object, update_light,
+    SurfaceCapture,
 };
 use pulsar_scenedb::SceneDb;
 
@@ -115,6 +122,89 @@ fn city_lights(count: usize) -> Vec<GpuLight> {
         .collect()
 }
 
+/// The scene in motion: a camera flying up the middle street and lamps driving
+/// along theirs. A pose is a frame's number and nothing else, so that a run
+/// holding a frame shows what a moving run shows at it.
+struct Motion {
+    /// The frame held (`HELIO_MOVE_AT`); `None` moves.
+    held: Option<u32>,
+    /// A capture counts the frames (it leaves out those shown while
+    /// pipelines compile); else each frame shown counts.
+    captured: bool,
+    shown: u32,
+    lamps: Vec<(pulsar_scenedb::Entity, GpuLight)>,
+}
+
+impl Motion {
+    const STEP_S: f32 = 1.0 / 60.0;
+    /// The camera's speed (m/s) and how it looks about: up to this many
+    /// radians to each side, once every so many seconds.
+    const FLY: f32 = 20.0;
+    const LOOK: f32 = 0.35;
+    const LOOK_S: f32 = 6.0;
+    /// A driving lamp's speed, m/s.
+    const DRIVE: f32 = 14.0;
+
+    fn from_env() -> Option<Self> {
+        let held = std::env::var("HELIO_MOVE_AT")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        (held.is_some() || std::env::var("HELIO_MOVE").as_deref() == Ok("1")).then(|| Self {
+            held,
+            captured: std::env::var_os("HELIO_CAPTURE").is_some(),
+            shown: 0,
+            lamps: Vec::new(),
+        })
+    }
+
+    /// The seconds since the start of the frame shown next, moving the lamps
+    /// there. A held scene's rows are written once.
+    fn advance(&mut self, world: &mut pulsar_scenedb::World, capture: &SurfaceCapture) -> f32 {
+        self.shown += 1;
+        let counted = if self.captured {
+            capture.upcoming()
+        } else {
+            self.shown
+        };
+        let frame = self.held.unwrap_or(counted);
+        let time = frame as f32 * Self::STEP_S;
+        if self.held.is_none() || self.shown == 1 {
+            for (index, (entity, lamp)) in self.lamps.iter().enumerate() {
+                let mut lamp = *lamp;
+                // Lamps on a street along z drive along z, the others along x
+                // (`city_lights` alternates them), half of each toward each end.
+                let axis = if index % 2 == 0 { 2 } else { 0 };
+                let way = if (index / 2) % 2 == 0 { 1.0 } else { -1.0 };
+                let half = CITY_M * 0.5;
+                let along = lamp.position_range[axis] + way * Self::DRIVE * time;
+                lamp.position_range[axis] = (along + half).rem_euclid(CITY_M) - half;
+                update_light(world, *entity, lamp);
+            }
+        }
+        time
+    }
+
+    /// The camera's position, yaw and pitch at `time`: 12 m above the street
+    /// that runs through the city's middle.
+    fn camera(time: f32) -> (glam::Vec3, f32, f32) {
+        let position = glam::Vec3::new(0.0, 12.0, CITY_M * 0.25 - Self::FLY * time);
+        let yaw = Self::LOOK * (std::f32::consts::TAU * time / Self::LOOK_S).sin();
+        (position, yaw, -0.12)
+    }
+}
+
+/// The temporal resolve asked for (`HELIO_TSR`).
+fn tsr() -> Option<helio::TsrQuality> {
+    let name = std::env::var("HELIO_TSR").ok()?;
+    Some(match name.as_str() {
+        "native" => helio::TsrQuality::Native,
+        "quality" => helio::TsrQuality::Quality,
+        "balanced" => helio::TsrQuality::Balanced,
+        "performance" => helio::TsrQuality::Performance,
+        _ => panic!("HELIO_TSR={name}: not native, quality, balanced or performance"),
+    })
+}
+
 fn light_count() -> usize {
     std::env::var("HELIO_LIGHT_COUNT")
         .ok()
@@ -148,6 +238,7 @@ struct AppState {
     /// geometry), on a device that has them.
     rays: Option<helio_mesh_host::ray_tracing::SceneDbRayTracing>,
     capture: SurfaceCapture,
+    motion: Option<Motion>,
     cam_pos: glam::Vec3,
     cam_yaw: f32,
     cam_pitch: f32,
@@ -205,6 +296,10 @@ impl ApplicationHandler for App {
                 helio_pass_reference::ReferenceSettings::default(),
             ))
             .with_feature(direct);
+        let config = match tsr() {
+            Some(quality) => config.with_tsr_quality(quality),
+            None => config,
+        };
         let mut scene_db = new_scene_db_with_gpu_mirror(&device, &queue);
         let mut renderer = RendererBuilder::new(config, scene_db_handle(&scene_db))
             .with_pass_build_context(Box::new(helio_mesh_host::presets::deferred))
@@ -267,8 +362,16 @@ impl ApplicationHandler for App {
                 }
             }
         }
-        for light in city_lights(count) {
-            spawn_light(world, light);
+        let mut motion = Motion::from_env();
+        for (i, light) in city_lights(count).into_iter().enumerate() {
+            let lamp = spawn_light(world, light);
+            // Two of every eight: a point light on a street along z and a
+            // spot light on one along x.
+            if let Some(motion) = &mut motion {
+                if matches!(i % 8, 0 | 3) {
+                    motion.lamps.push((lamp, light));
+                }
+            }
         }
         if std::env::var("HELIO_SUN").ok().as_deref() == Some("1") {
             let sun_dir = glam::Vec3::new(-0.55, -0.45, -0.70).normalize();
@@ -305,6 +408,7 @@ impl ApplicationHandler for App {
             scene_db,
             rays,
             capture,
+            motion,
             // Over the city's south edge, 120 m up, looking north across it.
             cam_pos: glam::Vec3::new(0.0, 120.0, CITY_M * 0.5 + 150.0),
             cam_yaw: 0.0,
@@ -421,6 +525,10 @@ impl AppState {
         self.cam_yaw += self.mouse_delta.0 * SENS;
         self.cam_pitch = (self.cam_pitch - self.mouse_delta.1 * SENS).clamp(-1.5, 1.5);
         self.mouse_delta = (0.0, 0.0);
+        if let Some(motion) = &mut self.motion {
+            let time = motion.advance(&mut self.scene_db.world, &self.capture);
+            (self.cam_pos, self.cam_yaw, self.cam_pitch) = Motion::camera(time);
+        }
         let (sy, cy) = self.cam_yaw.sin_cos();
         let (sp, cp) = self.cam_pitch.sin_cos();
         let forward = glam::Vec3::new(sy * cp, sp, -cy * cp);

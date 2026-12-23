@@ -55,6 +55,8 @@ const SHADER_SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
     helio_frame_api::denoise::IRRADIANCE_SNIPPET,
+    helio_frame_api::sampling::HASH_SNIPPET,
+    helio_frame_api::rays::light_samples::SNIPPET,
     helio_light_api::LIGHT_INCIDENCE_SNIPPET,
     helio_frame_api::rays::stream::SNIPPET,
     helio_light_api::LIGHT_SHAPES_SNIPPET,
@@ -107,8 +109,8 @@ struct DeferredGlobals {
     /// 1 while another pass paints the debug mode into the G-buffer albedo.
     unlit_albedo: u32,
     /// 1 when the primary sun's shadow is the traced visibility
-    /// (`ShadowSettings::sun_mode`): a pixel whose sun visibility holds the
-    /// sun's direction takes it as the sun's shadow and reads no cascade.
+    /// (`ShadowSettings::sun_mode`): a pixel that holds a term of the sun's
+    /// visibility takes it as the sun's shadow and reads no cascade.
     sun_traced: u32,
     /// 1: a crown's light through its leaves is the broad lobe
     /// (`ShadowSettings::leaf_transmission_lobe`).
