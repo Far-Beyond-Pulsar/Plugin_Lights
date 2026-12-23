@@ -461,6 +461,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
             entries.extend([
                 storage(11, false),
                 storage(12, false),
+                storage(13, false),
                 storage(14, false),
                 storage(15, false),
                 storage(19, false),
@@ -493,7 +494,7 @@ impl State {
             env.device,
             ShaderResourceCounts {
                 bind_groups: 2,
-                storage_buffers: 7,
+                storage_buffers: 8,
                 uniform_buffers: 1,
                 sampled_textures: 8,
                 storage_textures: 4,
@@ -806,6 +807,7 @@ impl State {
                     view(8, extra),
                     entry(11, &buffers.reservoirs[buffers.latest]),
                     entry(12, buffers.picks.as_ref()?),
+                    entry(13, buffers.texels.as_ref()?),
                     entry(14, buffers.neighbours.as_ref()?),
                     entry(15, buffers.exact_queries.as_ref()?),
                     entry(19, buffers.v2_rays.as_ref()?),

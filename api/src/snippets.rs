@@ -48,9 +48,11 @@ pub const LIGHT_SHAPES_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const LIGHT_LTC_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use light_ltc", "shaders/light_ltc.wgsl");
 
-/// The forward light function (`//!use light_forward`, with `light_list`
-/// and the frame's `frame_surface` and `frame_bsdf`): `light_forward(frag_xy, num_tiles_x, ...)` sums the
-/// direct light of the pixel's tile, for drawers that light what they draw.
+/// The forward light function (`//!use light_forward`, with `light_list`,
+/// `light_zbins`, a [`crate::ForwardLampModel`]'s snippets and the frame's
+/// `frame_surface` and `frame_bsdf`): `light_forward(frag_xy, world_pos, ...)`
+/// sums the direct light of the pixel's tile, the body's apart from the
+/// highlights', for drawers that light what they draw.
 pub const LIGHT_FORWARD_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use light_forward", "shaders/light_forward.wgsl");
 
