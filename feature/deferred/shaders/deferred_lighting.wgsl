@@ -695,13 +695,16 @@ fn sun_visibility_at(light_idx: u32, sun_seen: vec4<f32>) -> vec4<f32> {
 // The indirect light that reaches the back of a thin two-sided surface, given
 // the sky's ambient `behind` it and on its front (`open`), and the front's
 // bounced light `gi`, known by `gi_weight`. How much there is is the sky behind,
-// cut by the share of its own sky the front receives. Its colour is that of the
-// light found around the surface, as far as that is known: under a canopy that
-// light is not sky-blue.
+// cut by the share of the sky the front receives: of the brighter of the two
+// sides' skies. The front of a leaf seen from below faces the ground, where the
+// sky holds little; against that little any bounced light would count as a whole
+// open sky, and the leaf would glow with all of it under the thickest canopy.
+// Its colour is that of the light found around the surface, as far as that is
+// known: under a canopy that light is not sky-blue.
 fn ambient_through(behind: vec3<f32>, open: vec3<f32>, gi: vec3<f32>, gi_weight: f32) -> vec3<f32> {
     let l = vec3<f32>(0.2126, 0.7152, 0.0722);
     let bounced = dot(gi, l);
-    let seen = mix(1.0, clamp(bounced / max(dot(open, l), 1e-6), 0.0, 1.0), gi_weight);
+    let seen = mix(1.0, clamp(bounced / max(max(dot(open, l), dot(behind, l)), 1e-6), 0.0, 1.0), gi_weight);
     let around = gi * (dot(behind, l) / max(bounced, 1e-6));
     return mix(behind, around, select(0.0, gi_weight, bounced > 1e-6)) * seen;
 }

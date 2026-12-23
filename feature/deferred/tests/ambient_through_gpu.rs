@@ -13,6 +13,9 @@ fn main() {
     out[1] = vec4<f32>(ambient_through(sky, sky, green, 0.0), 0.0);
     out[2] = vec4<f32>(ambient_through(sky, sky, vec3<f32>(0.0), 1.0), 0.0);
     out[3] = vec4<f32>(ambient_through(sky, sky, sky * 3.0, 1.0), 0.0);
+    out[4] = vec4<f32>(ambient_through(sky, sky * 0.01, green, 1.0), 0.0);
+    out[5] = vec4<f32>(ambient_through(sky, vec3<f32>(0.0), green, 1.0), 0.0);
+    out[6] = vec4<f32>(ambient_through(sky * 0.1, sky, sky, 1.0), 0.0);
 }
 "#;
 
@@ -107,7 +110,7 @@ fn run(kernel: &str, names: &[&str], count: u64) -> Option<Vec<[f32; 4]>> {
 
 #[test]
 fn light_through_a_leaf_has_the_bounced_light_s_colour() {
-    let Some(v) = run(KERNEL, &["ambient_through"], 4) else {
+    let Some(v) = run(KERNEL, &["ambient_through"], 7) else {
         return;
     };
     let (sky, green) = ([0.2f32, 0.4, 0.9], [0.05f32, 0.1, 0.02]);
@@ -126,6 +129,15 @@ fn light_through_a_leaf_has_the_bounced_light_s_colour() {
     close(v[1], sky, "with no bounced light known");
     close(v[2], [0.0; 3], "in the dark");
     close(v[3], sky, "never more than the sky behind");
+    // A leaf seen from below: its front faces a ground the sky is dark toward, its back the open sky.
+    close(v[4], green, "front to a dark ground, under a canopy");
+    close(v[5], green, "front to a black ground, under a canopy");
+    // The other way round: the bright side is the front, and all of its sky reaches it.
+    close(
+        v[6],
+        [0.02, 0.04, 0.09],
+        "back to a dark ground, in the open",
+    );
 }
 
 /// Each weight of the bounced light, on a leaf and not: the blend with the sky as the pass reads it (none
