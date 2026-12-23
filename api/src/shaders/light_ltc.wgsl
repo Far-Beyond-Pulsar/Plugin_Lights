@@ -3,8 +3,8 @@
 // the frame's `frame_surface` and `frame_bsdf`): what a surface returns of a
 // rect, disk, sphere or tube light toward the eye, unshadowed, without
 // sampling. The lighting models' shading of a shaped light where nothing is
-// sampled (the deferred lighting today; the closed form of the tier without
-// rays and of `direct.quality = analytic`).
+// sampled (the deferred lighting's tier without rays and
+// `direct.quality = analytic`, and the forward function).
 //
 // Linearly transformed cosines (Heitz, Dupuy, Hill and Neubelt, SIGGRAPH
 // 2016): the light's outline seen from the point is a polygon of directions;
@@ -232,15 +232,27 @@ fn light_ltc_polygon(light: GpuLight, p: vec3<f32>) -> LightLtcPolygon {
 }
 
 // What surface `s` at frame point `p` sends toward unit `wo` of shaped
-// light `light`, unshadowed (diffuse, specular and, for a thin two-sided
-// surface, what passes through).
+// light `light`, unshadowed: its body's light (diffuse and, for a thin
+// two-sided surface, what passes through) and its highlights' (the specular
+// lobe and the layers).
+struct LightLtcLobes {
+    body:     vec3<f32>,
+    specular: vec3<f32>,
+}
+
 fn light_ltc(light: GpuLight, p: vec3<f32>, s: SurfaceData, wo: vec3<f32>) -> vec3<f32> {
+    let lobes = light_ltc_lobes(light, p, s, wo);
+    return lobes.body + lobes.specular;
+}
+
+fn light_ltc_lobes(light: GpuLight, p: vec3<f32>, s: SurfaceData, wo: vec3<f32>) -> LightLtcLobes {
+    let dark = LightLtcLobes(vec3<f32>(0.0), vec3<f32>(0.0));
     var le = light_shape_radiance(light, p);
     let kind = light_shape(light);
-    if (kind == LIGHT_SHAPE_RECT || kind == LIGHT_SHAPE_DISK) && !light_flat_faces(light, p) { return vec3<f32>(0.0); }
+    if (kind == LIGHT_SHAPE_RECT || kind == LIGHT_SHAPE_DISK) && !light_flat_faces(light, p) { return dark; }
     let from_light = p - light.position_range.xyz;
     le *= light_profile(light, from_light / max(length(from_light), 1e-9), p);
-    if all(le <= vec3<f32>(0.0)) { return vec3<f32>(0.0); }
+    if all(le <= vec3<f32>(0.0)) { return dark; }
     let n = s.normal;
     let cos_o = clamp(dot(n, wo), LIGHT_LTC_MIN_COS, 1.0);
     var roughness = s.roughness;
@@ -254,7 +266,7 @@ fn light_ltc(light: GpuLight, p: vec3<f32>, s: SurfaceData, wo: vec3<f32>) -> ve
     let two_sided = (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u;
     let poly = light_ltc_polygon(light, p);
     if poly.inside {
-        return le * (diffuse + specular_albedo + layers + select(vec3<f32>(0.0), s.subsurface_color, two_sided));
+        return LightLtcLobes(le * (diffuse + select(vec3<f32>(0.0), s.subsurface_color, two_sided)), le * (specular_albedo + layers));
     }
     // The surface's frame with the view in its x-z plane, as the table was
     // fitted.
@@ -271,15 +283,16 @@ fn light_ltc(light: GpuLight, p: vec3<f32>, s: SurfaceData, wo: vec3<f32>) -> ve
     // sphere every direction's: the mean share, 1).
     let centre = light.position_range.xyz - p;
     let share = bsdf_diffuse_light_share(s, max(dot(n, centre) / max(length(centre), 1e-9), 0.0));
-    var out = diffuse * share * form + specular_albedo * lobe;
+    var body = diffuse * share * form;
+    var specular = specular_albedo * lobe;
     if (s.flags & SURFACE_FLAG_CLEARCOAT) != 0u {
-        out += layers * light_ltc_integrate(poly, light_ltc_matrix(light_ltc_fetch(s.subsurface_radius, cos_o)) * to_local);
+        specular += layers * light_ltc_integrate(poly, light_ltc_matrix(light_ltc_fetch(s.subsurface_radius, cos_o)) * to_local);
     } else {
         // A sheen is as wide as the cosine and has no table of its own.
-        out += layers * form;
+        specular += layers * form;
     }
     if two_sided {
-        out += s.subsurface_color * light_ltc_integrate(poly, transpose(mat3x3<f32>(t1, t2, -n)));
+        body += s.subsurface_color * light_ltc_integrate(poly, transpose(mat3x3<f32>(t1, t2, -n)));
     }
-    return le * out;
+    return LightLtcLobes(le * body, le * specular);
 }
