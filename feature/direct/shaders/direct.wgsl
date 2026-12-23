@@ -375,17 +375,23 @@ fn receiver_of(b: vec2<u32>) -> Receiver {
 
 // The face traced pixel `i` lies on, which `direct_candidates` kept.
 fn leaves(i: u32, both_sides: bool) -> Leaves {
-    return Leaves(scene_unpack_unit(bitcast<u32>(texels[3u * i].z)), both_sides);
+    return Leaves(face_of(i), both_sides);
 }
 
-fn prepared_at(p: vec2<i32>, x: vec3<f32>, eye: vec3<f32>) -> BsdfPrepared {
-    return bsdf_prepare(surface_at(p), normalize(eye - x));
+fn face_of(i: u32) -> vec3<f32> {
+    return scene_unpack_unit(bitcast<u32>(texels[3u * i].z));
 }
 
-fn prepared_as(p: vec2<i32>, x: vec3<f32>, n: vec3<f32>, eye: vec3<f32>) -> BsdfPrepared {
+// Traced pixel `i`'s surface `s` at `x` seen from `eye`, its clear coat on its
+// face: every stage weighs a light by the lobes the last one shades with.
+fn prepared_of(i: u32, s: SurfaceData, x: vec3<f32>, eye: vec3<f32>) -> BsdfPrepared {
+    return bsdf_prepare_on(s, normalize(eye - x), face_of(i));
+}
+
+fn prepared_as(i: u32, p: vec2<i32>, x: vec3<f32>, n: vec3<f32>, eye: vec3<f32>) -> BsdfPrepared {
     var s = surface_at(p);
     s.normal = n;
-    return bsdf_prepare(s, normalize(eye - x));
+    return prepared_of(i, s, x, eye);
 }
 
 // ── 1a. Screen-tile conservative AABB & light-tree presampling ──────────────
@@ -521,7 +527,7 @@ fn direct_candidates(
         direct_face_normal(here.p, here.x, here.n, internal_size(), direct.eye.xyz, direct.forward.xyz, here.width),
         behind,
     );
-    let prepared = bsdf_prepare(surface, normalize(direct.eye.xyz - here.x));
+    let prepared = bsdf_prepare_on(surface, normalize(direct.eye.xyz - here.x), from_face.n);
     let here_z = max(dot(here.x - direct.eye.xyz, direct.forward.xyz), 0.0);
     let bucket_base = select(0u, 32u, tile_z_split > 0.0 && here_z > tile_z_split);
     let start = choice_bits(i, 200u) & 31u;
@@ -610,7 +616,7 @@ fn resample_temporal(b: vec2<u32>) -> f32 {
     }
     let surface = surface_at(here.p);
     let behind = lit_from_behind(surface);
-    let prepared = bsdf_prepare(surface, normalize(eye - here.x));
+    let prepared = prepared_of(i, surface, here.x, eye);
     let pick1 = picks[2u * i + 1u];
     let kept_light = bitcast<u32>(pick1.y);
     let kept_point = bitcast<u32>(pick1.z);
@@ -656,7 +662,7 @@ fn resample_temporal(b: vec2<u32>) -> f32 {
     var pp_f = 0.0;
     if j != DIRECT_NONE {
         prev = res_unpack(previous[j], direct.previous_eye.xyz);
-        let previous_view = prepared_as(here.p, prev.x, prev.n, direct.previous_eye.xyz);
+        let previous_view = prepared_as(i, here.p, prev.x, prev.n, direct.previous_eye.xyz);
         if prev.light != 0u {
             let a_pp = light_evaluate_at(at_query(prev.x, here.width, prev.n, behind, prev.light, prev.point), prev.light, prev.point);
             a_px = light_evaluate_at(at_query(here.x, here.width, here.n, behind, prev.light, prev.point), prev.light, prev.point);
@@ -834,7 +840,7 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
     let here = receiver_of(id.xy);
     let surface = surface_at(here.p);
     let behind = lit_from_behind(surface);
-    let prepared = bsdf_prepare(surface, normalize(eye - own.x));
+    let prepared = prepared_of(i, surface, own.x, eye);
     let base = i * stride_c();
 
     var count = 0u;
@@ -861,7 +867,7 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
             if q == DIRECT_NONE { continue; }
             let r = res_unpack(current[q], eye);
             let qp = vec2<i32>(traced_pixel(vec2<u32>(q % traced.x, q / traced.x)));
-            let theirs = prepared_at(qp, r.x, eye);
+            let theirs = prepared_of(q, surface_at(qp), r.x, eye);
             let row = base + 2u * k + 1u;
             var pj = 0.0;
             if own.light != 0u {
@@ -930,7 +936,7 @@ fn direct_shade(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let here = receiver_of(id.xy);
-    let prepared = prepared_at(here.p, own.x, eye);
+    let prepared = prepared_of(i, surface_at(here.p), own.x, eye);
     let win = picks[2u * i];
     let win_vis = win.xyz;
     let weight = win.w;
@@ -955,17 +961,18 @@ fn direct_shade(@builtin(global_invocation_id) id: vec3<u32>) {
             d0 = vec4<f32>(input.signal0.xyz, min(distance, here.width));
             d1 = vec4<f32>(input.signal1.xyz, confidence);
         }
-        let albedo = bsdf_reflected(bsdf_albedo_dir(prepared.lo, prepared.alpha), s.specular_f0);
-        var spec = bsdf_eval_specular(prepared, wi) * light * weight;
+        let albedo = bsdf_specular_albedo_of(prepared);
+        var base_share = 1.0;
         if direct.eye.w > 0.0 && light_sample_met(exact, DIRECT_SURFACE_MET) {
-            let traced_share = 1.0
-                - smoothstep(
-                    direct.eye.w * DIRECT_TRACED_SPECULAR_BLEND_FROM,
-                    direct.eye.w,
-                    s.roughness,
-                );
-            spec *= max(1.0 - traced_share, 0.0);
+            // The traced reflections show the light in the base's lobe; its
+            // layers have none.
+            base_share = smoothstep(
+                direct.eye.w * DIRECT_TRACED_SPECULAR_BLEND_FROM,
+                direct.eye.w,
+                s.roughness,
+            );
         }
+        let spec = (bsdf_specular_base(prepared, wi) * base_share + bsdf_layers(prepared, wi)) * light * weight;
         let demodulated = select(vec3<f32>(0.0), spec / max(albedo, vec3<f32>(1e-4)), any(albedo > vec3<f32>(0.0)));
         s0 = vec4<f32>(demodulated, min(distance, DIRECT_NO_HIT));
         s1 = vec4<f32>(wi, confidence);

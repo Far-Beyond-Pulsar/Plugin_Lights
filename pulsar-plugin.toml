@@ -11,11 +11,10 @@ provides = [
     { id = "pulsar.lights.api", kind = "api", members = ["helio-light-api", "helio-light-host", "helio-pass-deferred-light"], version = 1 },
 ]
 # How a surface reflects light is the frame's BSDF. The traced sun rays read the
-# meshes' ray rows and the materials' cut-outs, and do without either.
+# meshes' ray rows, and do without them.
 requires = [
   { id = "pulsar.view_icons.api", optional = true },
   { id = "pulsar.meshes.api", optional = true },
-  { id = "pulsar.materials.api", optional = true },
 ]
 
 # The plugin's root crate (the package in this directory): the one place it

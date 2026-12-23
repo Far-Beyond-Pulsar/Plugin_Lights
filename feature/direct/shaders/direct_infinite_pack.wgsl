@@ -1,5 +1,8 @@
 //!use helio_prelude
 //!use frame_denoise_visibility
+//!use frame_hash
+//!use frame_ray_stream
+//!use frame_light_samples
 //!use light_list
 //!use mesh_canopy_cover
 
@@ -40,18 +43,21 @@ struct InfiniteSelection {
 // `helio_mesh_api::RAY_CANOPY_COVER`; one zeroed row where the frame has none.
 @group(0) @binding(7) var<storage, read> canopy_cover: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read> lights: array<GpuLight>;
+// The lights `prior`'s layers are for (`directional_visibility_lights`).
+@group(0) @binding(9) var<storage, read> prior_lights: array<u32>;
 
-// The earlier occluders' share of the light towards `toward`, 1 where none
+// The earlier occluders' share of light `light_row` (one-based), 1 where none
 // holds a term for it.
-fn prior_visibility(p: vec2<i32>, toward: vec3<f32>) -> f32 {
+fn prior_visibility(p: vec2<i32>, light_row: u32) -> vec3<f32> {
     let at = min(p, vec2<i32>(textureDimensions(prior)) - 1);
-    for (var layer = 0u; layer < textureNumLayers(prior); layer++) {
+    let count = min(prior_lights[0], min(textureNumLayers(prior), arrayLength(&prior_lights) - 4u));
+    for (var layer = 0u; layer < count; layer++) {
+        let id = prior_lights[4u + layer];
+        if id == 0u || light_id_local(id) + 1u != light_row { continue; }
         let before = textureLoad(prior, at, i32(layer), 0);
-        if dot(before.yzw, before.yzw) > 0.5 && dot(normalize(before.yzw), toward) > 0.99999 {
-            return clamp(before.x, 0.0, 1.0);
-        }
+        if before.a > 0.5 { return saturate(before.rgb); }
     }
-    return 1.0;
+    return vec3<f32>(1.0);
 }
 
 // The far canopy's share of light `light_row` (one-based) at pixel `p`: past
@@ -77,15 +83,13 @@ fn direct_infinite_pack(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let p = vec2<i32>(id.xy);
     if pack.slot >= selection.count {
-        textureStore(out_layer, p, vec4<f32>(1.0, 0.0, 1.0, 0.0));
+        textureStore(out_layer, p, vec4<f32>(1.0, 1.0, 1.0, 0.0));
         return;
     }
     let dims = vec2<i32>(textureDimensions(denoised_vis, 0));
     let src = min(p / i32(max(pack.src_scale, 1u)), dims - 1);
-    let out0 = textureLoad(denoised_vis, src, 0);
-    let vis = denoise_visibility_ratio(out0);
-    let light = selection.lights[pack.slot];
-    let toward = light.toward.xyz;
-    let stand_ins = prior_visibility(p, toward) * far_canopy(p, bitcast<u32>(light.disk.y));
-    textureStore(out_layer, p, vec4<f32>(vis * stand_ins, toward));
+    let vis = denoise_visibility(textureLoad(denoised_vis, src, 0));
+    let light_row = bitcast<u32>(selection.lights[pack.slot].disk.y);
+    let stand_ins = prior_visibility(p, light_row) * far_canopy(p, light_row);
+    textureStore(out_layer, p, vec4<f32>(vis * stand_ins, 1.0));
 }
