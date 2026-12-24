@@ -34,6 +34,7 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_light_api::SHADOW_FILTER_SNIPPET,
     helio_light_api::CONTACT_SHADOW_SNIPPET,
     helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
+    helio_frame_api::lighting::sky::SURFACE_ENVIRONMENT_SNIPPET,
     helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
     helio_frame_api::lighting::indirect_occlusion::SNIPPET,
     helio_frame_api::rays::RAY_TRANSMISSION_SNIPPET,
