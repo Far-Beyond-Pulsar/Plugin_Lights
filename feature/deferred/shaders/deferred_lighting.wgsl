@@ -413,7 +413,7 @@ fn bounced_at(pix: vec2<i32>, width: u32) -> vec4<f32> {
 }
 
 // Blend every capture covering P, then let the skylight fill whatever coverage
-// is left over, as far as it reaches the surface (`surface_environment`; N its
+// is left over, as far as it reaches the surface (`surface_sky_share`; N its
 // normal, `bounced` its indirect light).
 //
 // Captures arrive sorted smallest-influence-first, so accumulating front-to-back
@@ -463,13 +463,16 @@ fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f
         // no capture reaches.
         let ambient = globals.ambient_color.rgb * globals.ambient_intensity;
         let bands = specular_lobe_bands(roughness);
-        var sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
-        if !any(sky > vec3<f32>(0.0)) && sky_frame.planet.w > 0.5 {
-            // No skylight cube: the atmosphere's own sky about R.
-            sky = surface_sky(from_camera, R, bands, ambient, under_sky);
+        let share = surface_sky_share(from_camera, N, bands, ambient, under_sky, bounced);
+        var sky = vec3<f32>(0.0);
+        if share > 0.0 {
+            sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
+            if !any(sky > vec3<f32>(0.0)) && sky_frame.planet.w > 0.5 {
+                // No skylight cube: the atmosphere's own sky about R.
+                sky = surface_sky(from_camera, R, bands, ambient, under_sky);
+            }
         }
-        sky = surface_environment(sky, from_camera, N, bands, ambient, under_sky, bounced);
-        accum = accum + sky * (1.0 - accum_a);
+        accum = accum + mix(bounced.rgb, sky, share) * (1.0 - accum_a);
     }
     return accum;
 }
@@ -1298,21 +1301,22 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
     // probes' and every layer's radiance alike.
     let lobe = bsdf_specular_reflectance(NdV, roughness * roughness, F0);
 
-    let bounced = bounced_at(pix, u32(screen_size.x));
-    var spec_ind = vec3<f32>(0.0);
-    if globals.enable_env_reflections != 0u {
-        let env_sample = sample_reflection_environment(world_pos, world_pos - eye, R, N, roughness, content_space == 0u, bounced);
-        spec_ind = env_sample * lobe;
-    }
-
+    // What the reflection layers hold there, the later over the earlier.
     // Screen-space hits are of the host's view; a remapped pixel has none of its own.
-    if !remapped && globals.enable_reflections != 0u && ssr_hit.a > 0.0 {
-        spec_ind = spec_ind * (1.0 - ssr_hit.a) + ssr_hit.rgb * lobe;
+    var traced = vec4<f32>(0.0);
+    let planar_hit = indirect_specular_at(specular_layer_1, uv);
+    if !remapped && globals.enable_reflections != 0u {
+        if ssr_hit.a > 0.0 { traced = ssr_hit; }
+        if planar_hit.a > 0.0 {
+            traced = vec4<f32>(traced.rgb * (1.0 - planar_hit.a) + planar_hit.rgb, mix(traced.a, 1.0, planar_hit.a));
+        }
     }
 
-    let planar_hit = indirect_specular_at(specular_layer_1, uv);
-    if !remapped && globals.enable_reflections != 0u && planar_hit.a > 0.0 {
-        spec_ind = spec_ind * (1.0 - planar_hit.a) + planar_hit.rgb * lobe;
+    let bounced = bounced_at(pix, u32(screen_size.x));
+    var spec_ind = traced.rgb * lobe;
+    if globals.enable_env_reflections != 0u && traced.a < 1.0 {
+        let env_sample = sample_reflection_environment(world_pos, world_pos - eye, R, N, roughness, content_space == 0u, bounced);
+        spec_ind += env_sample * lobe * (1.0 - traced.a);
     }
 
     // The far occluders hide the sky the probes reflect, too.
@@ -1348,8 +1352,11 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         let from_camera = world_pos - eye;
         let ambient = globals.ambient_color.rgb * globals.ambient_intensity;
         let bands = specular_lobe_bands(sqrt(bsdf_coat_alpha(layered).x));
-        let coat_sky = surface_sky(from_camera, coat_r, bands, ambient, content_space == 0u);
-        let coat_light = surface_environment(coat_sky, from_camera, coat_n, bands, ambient, content_space == 0u, bounced);
+        let sky_share = surface_sky_share(from_camera, coat_n, bands, ambient, content_space == 0u, bounced);
+        var coat_light = bounced.rgb;
+        if sky_share > 0.0 {
+            coat_light = mix(bounced.rgb, surface_sky(from_camera, coat_r, bands, ambient, content_space == 0u), sky_share);
+        }
         coat_extra = coat_light * bsdf_layers_albedo(layered, cos_coat) * ao_combined * occlusion.visibility;
     }
 
