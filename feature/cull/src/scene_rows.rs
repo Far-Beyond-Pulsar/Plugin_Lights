@@ -76,10 +76,7 @@ impl LightJoin {
     /// `billboards`: also publish a billboard per placed light (editor
     /// light icons).
     pub fn new(device: &wgpu::Device, keys: LightJoinKeys, billboards: bool) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Light Join"),
-            source: wgpu::ShaderSource::Wgsl(light_join_source().into()),
-        });
+        let module = helio_core::shader::module(device, "Light Join", &light_join_source());
         let pipeline = helio_core::shader::create_compute_pipeline_deferred(
             device,
             wgpu::ComputePipelineDescriptor {
