@@ -94,6 +94,12 @@ const DIRECT_SURFACE: u32 = 0x10000u;
 // and the blend band start matching `helio_frame_api::lighting::traced_specular`.
 override DIRECT_SURFACE_MET: u32 = 0u;
 override DIRECT_TRACED_SPECULAR_BLEND_FROM: f32 = 0.75;
+// The reuse stages are built twice: with a surface's layers (sheen, clear
+// coat) and without. The one without runs everywhere but where a surface has
+// some, the other only there, and not at all in a frame without any
+// (`layers_dispatch`): their code costs time by being in a shader, whether or
+// not a surface enters it.
+override DIRECT_LAYERS: bool = false;
 
 @group(0) @binding(0) var<uniform> direct: DirectFrame;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera>;
@@ -117,7 +123,9 @@ override DIRECT_TRACED_SPECULAR_BLEND_FROM: f32 = 0.75;
 //          tile's first texel is the change of the light over the tile
 //          (`light_change`).
 // [3*i+1]: `(canonical_radiance * vis, dir_bits)`.
-// [3*i+2]: `(distance, 0, 0, 0)`.
+// [3*i+2]: `(distance, 1 where the surface has layers, 1 where its tile holds
+//          one that has, 1 where it or a neighbour it combines with has)`
+//          (`DIRECT_LAYERS`).
 @group(0) @binding(13) var<storage, read_write> texels: array<vec4<f32>>;
 @group(0) @binding(14) var<storage, read_write> neighbours: array<u32>;
 @group(0) @binding(15) var<storage, read_write> queries_exact: array<LightQuery>;
@@ -134,6 +142,9 @@ override DIRECT_TRACED_SPECULAR_BLEND_FROM: f32 = 0.75;
 // traced tile): `[base]` holds `(bitcast<u32>(z_split), has_surface)`,
 // `[base + 1 + m]` holds `(light_id, bitcast<u32>(p_tile))` for `m in 0..64`.
 @group(0) @binding(25) var<storage, read_write> tile_samples: array<vec2<u32>>;
+// The dispatch of the stages built with layers: every group, once a tile of
+// the frame holds a surface that has some; else none.
+@group(0) @binding(26) var<storage, read_write> layers_dispatch: array<atomic<u32>, 3>;
 
 var<workgroup> wg_z: array<vec2<f32>, 64>;
 var<workgroup> wg_lo0: array<vec3<f32>, 64>;
@@ -144,6 +155,9 @@ var<workgroup> wg_tile_light: array<u32, 64>;
 var<workgroup> wg_tile_prob: array<f32, 64>;
 // What each texel of a group reflects, and 1 where that is anything.
 var<workgroup> wg_reflects: array<vec2<f32>, 64>;
+// Whether a surface of the group's has layers.
+var<workgroup> wg_layers: atomic<u32>;
+var<workgroup> wg_layers_run: u32;
 // Each texel's `texel_change`.
 var<workgroup> wg_changes: array<vec2<f32>, 64>;
 
@@ -310,7 +324,7 @@ struct Layers {
 
 // Traced pixel `i`'s, for its surface `s` seen toward `wo`.
 fn layers_of(i: u32, s: SurfaceData, wo: vec3<f32>) -> Layers {
-    var l = Layers(bsdf_has_layers(s), s.normal, 1.0);
+    var l = Layers(DIRECT_LAYERS && bsdf_has_layers(s), s.normal, 1.0);
     if l.on {
         l.coat_n = bsdf_coat_normal(s, face_of(i));
         l.keep = bsdf_layers_keep(s, dot(l.coat_n, wo));
@@ -568,12 +582,21 @@ fn direct_candidates(
         wg_tile_light[tid] = entry.x;
         wg_tile_prob[tid] = bitcast<f32>(entry.y);
     }
+    let here = receiver_of(min(id.xy, traced - 1u));
+    let layered = here.found && bsdf_has_layers(surface_at(here.p));
+    if layered { atomicStore(&wg_layers, 1u); }
     workgroupBarrier();
 
     if any(id.xy >= traced) { return; }
     let i = id.y * traced.x + id.x;
     let c = candidates();
-    let here = receiver_of(id.xy);
+    let tile_layered = atomicLoad(&wg_layers) != 0u;
+    if layered {
+        atomicStore(&layers_dispatch[0], (traced.x + 7u) / 8u);
+        atomicStore(&layers_dispatch[1], (traced.y + 7u) / 8u);
+        atomicStore(&layers_dispatch[2], 1u);
+    }
+    texels[3u * i + 2u] = vec4<f32>(0.0, select(0.0, 1.0, layered), select(0.0, 1.0, tile_layered), 0.0);
     texels[3u * i] = vec4<f32>(bitcast<f32>(DIRECT_NONE), 1.0, 0.0, 0.0);
     picks[2u * i] = vec4<f32>(0.0);
     picks[2u * i + 1u] = vec4<f32>(0.0);
@@ -686,7 +709,7 @@ fn resample_temporal(b: vec2<u32>) -> f32 {
     let here = receiver_of(b);
     let eye = direct.eye.xyz;
     texels[3u * i + 1u] = vec4<f32>(0.0);
-    texels[3u * i + 2u] = vec4<f32>(DIRECT_NO_HIT, 0.0, 0.0, 0.0);
+    texels[3u * i + 2u].x = DIRECT_NO_HIT;
     if !here.found {
         picks[2u * i] = vec4<f32>(0.0);
         current[i] = res_pack(no_res(), eye);
@@ -754,7 +777,7 @@ fn resample_temporal(b: vec2<u32>) -> f32 {
         out.target_here = pc_f;
         out.lum = arriving(draws[0], stored_n);
         texels[3u * i + 1u] = vec4<f32>(draws[0].radiance * lit[0], bitcast<f32>(scene_pack_unit(draws[0].dir)));
-        texels[3u * i + 2u] = vec4<f32>(draws[0].distance, 0.0, 0.0, 0.0);
+        texels[3u * i + 2u].x = draws[0].distance;
         picks[2u * i] = vec4<f32>(lit[0], 0.0);
         current[i] = res_pack(out, eye);
         return out.weight * out.target_here;
@@ -790,7 +813,7 @@ fn resample_temporal(b: vec2<u32>) -> f32 {
         out.point = lights[won].y;
         out.lum = arriving(a, stored_n);
         texels[3u * i + 1u] = vec4<f32>(a.radiance * lit[won], bitcast<f32>(scene_pack_unit(a.dir)));
-        texels[3u * i + 2u] = vec4<f32>(a.distance, 0.0, 0.0, 0.0);
+        texels[3u * i + 2u].x = a.distance;
         picks[2u * i] = vec4<f32>(lit[won], 0.0);
     } else {
         picks[2u * i] = vec4<f32>(0.0);
@@ -815,6 +838,8 @@ fn direct_temporal(
 ) {
     let traced = traced_size();
     let tid = lid.y * 8u + lid.x;
+    if tid == 0u { wg_layers_run = u32(texels[3u * (id.y * traced.x + id.x) + 2u].z); }
+    if (workgroupUniformLoad(&wg_layers_run) != 0u) != DIRECT_LAYERS { return; }
     var reflects = 0.0;
     if all(id.xy < traced) {
         reflects = resample_temporal(id.xy);
@@ -869,6 +894,7 @@ fn direct_spatial_rows(@builtin(global_invocation_id) id: vec3<u32>) {
     let behind = here.found && lit_from_behind(surface_at(here.p));
     let footprint = footprint_at(own.x);
     let reach = (direct.reuse.w * f32(side()) * 1.41421356 + 1.0) * footprint;
+    var layered = texels[3u * i + 2u].y;
     for (var k = 0u; k < DIRECT_MAX_NEIGHBOURS; k++) {
         var found = DIRECT_NONE;
         if own.surface && reusing() && k < neighbour_count() {
@@ -885,6 +911,7 @@ fn direct_spatial_rows(@builtin(global_invocation_id) id: vec3<u32>) {
         neighbours[DIRECT_MAX_NEIGHBOURS * i + k] = found;
         if k < neighbour_count() {
             if found != DIRECT_NONE {
+                layered = max(layered, texels[3u * found + 2u].y);
                 let r = res_unpack(current[found], eye);
                 let width = block_width(r.x);
                 if r.light != 0u {
@@ -909,6 +936,7 @@ fn direct_spatial_rows(@builtin(global_invocation_id) id: vec3<u32>) {
         write_ray_2(base, no_row());
         write_ray_2(base + 1u, no_row());
     }
+    texels[3u * i + 2u].w = layered;
 }
 
 // ── 3. Spatial combine + 1 exact-emission "at" query per traced pixel ───────
@@ -918,6 +946,7 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
     let traced = traced_size();
     if any(id.xy >= traced) { return; }
     let i = id.y * traced.x + id.x;
+    if (texels[3u * i + 2u].w != 0.0) != DIRECT_LAYERS { return; }
     let eye = direct.eye.xyz;
     let own = res_unpack(current[i], eye);
     if !own.surface {
