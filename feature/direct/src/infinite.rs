@@ -76,7 +76,10 @@ struct GpuPackParams {
     slot: u32,
     src_scale: u32,
     cover_from: f32,
-    _pad: [u32; 3],
+    /// 1 once the frame's rays are answered: a pixel without a sample then
+    /// takes its surroundings' light, before that the light in full.
+    answered: u32,
+    _pad: [u32; 2],
 }
 
 const PACK_PARAMS_BYTES: u64 = std::mem::size_of::<GpuPackParams>() as u64;
@@ -1060,7 +1063,8 @@ impl RenderPass for DirectInfinitePass {
                         slot: k as u32,
                         src_scale: scale,
                         cover_from: state.cover_from,
-                        _pad: [0; 3],
+                        answered: u32::from(state.answers.complete()),
+                        _pad: [0; 2],
                     };
                     helio_core::upload::write_buffer(
                         ctx.queue,
@@ -1397,7 +1401,9 @@ mod tests {
 
     /// The packed layer multiplies what an earlier occluder published for the
     /// same light (the impostors' traced shadows), and only for it; and,
-    /// for a light that casts, the canopy's cover past its distance.
+    /// for a light that casts, the canopy's cover past its distance. A pixel
+    /// without a sample takes the light round it, and none where nothing round
+    /// it has any, once the frame's rays are answered.
     #[test]
     fn packing_multiplies_an_earlier_occluder_s_term() {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
@@ -1434,8 +1440,7 @@ mod tests {
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC;
-        let (filtered, _, denoised) = create_d2_array(&device, "denoised", [1, 1], 1, usage);
-        write_texel(&queue, &filtered, NO_VISIBILITY);
+        let (filtered, _, denoised) = create_d2_array(&device, "denoised", [2, 1], 1, usage);
         // One selected light, straight up.
         let selection = storage_buffer(&device, "selection", SELECTION_BYTES);
         queue.write_buffer(&selection, 0, bytemuck::bytes_of(&[1u32, 0, 0, 0]));
@@ -1445,6 +1450,8 @@ mod tests {
         // The one pixel's surface is at (0, 0, 0.5) before an eye at the origin.
         let mut camera_data: helio_core::GpuCameraUniforms = Zeroable::zeroed();
         camera_data.inv_view_proj = glam::Mat4::IDENTITY.to_cols_array();
+        camera_data.proj =
+            glam::Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 0.1).to_cols_array();
         let camera = storage_buffer(
             &device,
             "camera",
@@ -1454,7 +1461,10 @@ mod tests {
         let depth = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: None,
-                size: wgpu::Extent3d::default(),
+                size: wgpu::Extent3d {
+                    width: 2,
+                    ..Default::default()
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -1491,17 +1501,34 @@ mod tests {
         });
         let prior_lights = storage_buffer(&device, "prior lights", 32);
         // The packed red and green where an earlier occluder let half the red
-        // and all the green of light-list row `prior_row` through.
-        let packed = |prior_row: u32, cover_from: f32, casts: bool| -> [u16; 2] {
+        // and all the green of light-list row `prior_row` through. The pixel has
+        // no sample of its own; the one beside it holds `beside`.
+        let packed = |prior_row: u32,
+                      cover_from: f32,
+                      casts: bool,
+                      answered: bool,
+                      beside: [u16; 4]|
+         -> [u16; 2] {
+            queue.write_texture(
+                filtered.as_image_copy(),
+                bytemuck::cast_slice(&[NO_VISIBILITY, beside]),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(16),
+                    rows_per_image: Some(1),
+                },
+                filtered.size(),
+            );
             queue.write_buffer(
                 &params,
                 0,
                 bytemuck::bytes_of(&GpuPackParams {
-                    size: [1, 1],
+                    size: [2, 1],
                     slot: 0,
                     src_scale: 1,
                     cover_from,
-                    _pad: [0; 3],
+                    answered: u32::from(answered),
+                    _pad: [0; 2],
                 }),
             );
             let mut light: helio_light_api::GpuLight = Zeroable::zeroed();
@@ -1512,7 +1539,7 @@ mod tests {
             write_texel(&queue, &prior, [0x3800, 0x3c00, 0x3c00, 0x3c00]);
             let ids = [1u32, 0, 0, 0, prior_row | 0x8000_0000];
             queue.write_buffer(&prior_lights, 0, bytemuck::bytes_of(&ids));
-            let (out, _, out_layers) = create_d2_array(&device, "out", [1, 1], 1, usage);
+            let (out, _, out_layers) = create_d2_array(&device, "out", [2, 1], 1, usage);
             let view = wgpu::BindingResource::TextureView;
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
@@ -1577,11 +1604,43 @@ mod tests {
         };
         const LIT: [u16; 2] = [0x3c00; 2];
         // The selected light is row 0.
-        assert_eq!(packed(0, -1.0, true), [0x3800, 0x3c00], "its own colour");
-        assert_eq!(packed(1, -1.0, true), LIT, "another light's: ignored");
+        assert_eq!(
+            packed(0, -1.0, true, false, NO_VISIBILITY),
+            [0x3800, 0x3c00],
+            "its own colour"
+        );
+        assert_eq!(
+            packed(1, -1.0, true, false, NO_VISIBILITY),
+            LIT,
+            "another light's: ignored"
+        );
         // 1 - 0.8 = 0.2 under a full canopy (f16: 0x3266).
-        assert_eq!(packed(1, 0.0, true), [0x3266; 2], "covered everywhere");
-        assert_eq!(packed(1, 100.0, true), LIT, "nearer than the cover");
-        assert_eq!(packed(1, 0.0, false), LIT, "a light that casts none");
+        assert_eq!(
+            packed(1, 0.0, true, false, NO_VISIBILITY),
+            [0x3266; 2],
+            "covered everywhere"
+        );
+        assert_eq!(
+            packed(1, 100.0, true, false, NO_VISIBILITY),
+            LIT,
+            "nearer than the cover"
+        );
+        assert_eq!(
+            packed(1, 0.0, false, false, NO_VISIBILITY),
+            LIT,
+            "a light that casts none"
+        );
+        // Lit half in red, not in green, by a blocker 1 m away.
+        const HALF_RED: [u16; 4] = [0x3800, 0, 0, 0x3c00];
+        assert_eq!(
+            packed(1, -1.0, true, true, NO_VISIBILITY),
+            [0; 2],
+            "no ray round it: everything there faces away, so it is dark"
+        );
+        assert_eq!(
+            packed(1, -1.0, true, true, HALF_RED),
+            [0x3800, 0],
+            "the light of the pixel beside it"
+        );
     }
 }

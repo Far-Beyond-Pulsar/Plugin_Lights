@@ -13,7 +13,9 @@ struct PackParams {
     // Metres from the eye past which the canopy's cover grid dims the light
     // (`shadows.sun_far_cover_from`; 0: everywhere); below 0: it never does.
     cover_from: f32,
-    _pad0: u32,
+    // 1: the frame's rays are answered, so a pixel without a sample is one no ray
+    // was cast for. 0: nothing is known yet and the light counts as arriving.
+    answered: u32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -76,6 +78,34 @@ fn far_canopy(p: vec2<i32>, light_row: u32) -> f32 {
     return mix(1.0, canopy_cover_sun(at), share);
 }
 
+// The share of depth within which two blocks count as one place.
+const PACK_SAME_PLACE: f32 = 0.02;
+
+// The light at pixel `p`, whose block `src` holds no sample: its traced pixel
+// faces away from the light and the filter found no other on that surface (a
+// thin leaf, a rock's rim). The mean of the blocks round it at the same depth;
+// where they hold none either, everything there faces away and is dark, and so
+// is this. Never the light in full: the pixel would shine out of the shade.
+fn visibility_round(p: vec2<i32>, src: vec2<i32>, dims: vec2<i32>) -> vec3<f32> {
+    if pack.answered == 0u { return vec3<f32>(1.0); }
+    let proj = cameras[0].proj;
+    let here = helio_view_depth(proj, textureLoad(gbuf_depth, p, 0));
+    let side = i32(max(pack.src_scale, 1u));
+    var sum = vec3<f32>(0.0);
+    var count = 0.0;
+    for (var k = 0; k < 9; k++) {
+        let q = src + vec2<i32>(k % 3 - 1, k / 3 - 1);
+        if any(q < vec2<i32>(0)) || any(q >= dims) { continue; }
+        let signal = textureLoad(denoised_vis, q, 0);
+        if signal.w < 0.0 { continue; }
+        let there = textureLoad(gbuf_depth, min(q * side + side / 2, vec2<i32>(pack.size) - 1), 0);
+        if helio_is_sky(there) || abs(helio_view_depth(proj, there) - here) > PACK_SAME_PLACE * here { continue; }
+        sum += denoise_visibility(signal);
+        count += 1.0;
+    }
+    return sum / max(count, 1.0);
+}
+
 @compute @workgroup_size(8, 8)
 fn direct_infinite_pack(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= pack.size) {
@@ -88,7 +118,9 @@ fn direct_infinite_pack(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let dims = vec2<i32>(textureDimensions(denoised_vis, 0));
     let src = min(p / i32(max(pack.src_scale, 1u)), dims - 1);
-    let vis = denoise_visibility(textureLoad(denoised_vis, src, 0));
+    let signal = textureLoad(denoised_vis, src, 0);
+    var vis = vec3<f32>(0.0);
+    if signal.w < 0.0 { vis = visibility_round(p, src, dims); } else { vis = denoise_visibility(signal); }
     let light_row = bitcast<u32>(selection.lights[pack.slot].disk.y);
     let stand_ins = prior_visibility(p, light_row) * far_canopy(p, light_row);
     textureStore(out_layer, p, vec4<f32>(vis * stand_ins, 1.0));
