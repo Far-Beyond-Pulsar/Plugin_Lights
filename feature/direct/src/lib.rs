@@ -301,6 +301,7 @@ impl Buffers {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         });
         let views = [0, 1, 2, 3].map(|i| signals[i].create_view(&Default::default()));
@@ -583,6 +584,7 @@ impl State {
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         Ok(Self {

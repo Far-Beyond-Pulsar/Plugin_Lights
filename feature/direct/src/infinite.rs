@@ -144,6 +144,7 @@ fn create_d2_array(
         format: wgpu::TextureFormat::Rgba16Float,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let array_view = tex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -1472,6 +1473,7 @@ mod tests {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
