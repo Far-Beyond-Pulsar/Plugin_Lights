@@ -1737,12 +1737,12 @@ impl RenderPass for DeferredLightPass {
             DebugViewDescriptor {
                 name: "Lighting Only",
                 debug_mode: 24,
-                description: "Direct plus indirect diffuse lighting without emissive or subsurface glow",
+                description: "Direct plus indirect diffuse lighting without emissive",
             },
             DebugViewDescriptor {
-                name: "Emissive and SSS",
+                name: "Emissive",
                 debug_mode: 25,
-                description: "Emissive material output plus subsurface rim transmission",
+                description: "Emissive material output",
             },
             DebugViewDescriptor {
                 name: "Voxel Sun Visibility",
@@ -2380,6 +2380,155 @@ mod layout_tests {
         );
         let copies = helio_core::shader::value_array_copies(&source).unwrap();
         assert!(copies.is_empty(), "{copies:#?}");
+    }
+
+    /// What the composite adds beside direct light comes from light: with none
+    /// (no ambient, no sky, no indirect light) and no emission, every kind of
+    /// surface is black from every angle.
+    #[test]
+    fn gpu_a_surface_with_no_light_on_it_is_black() {
+        let Some((device, queue)) = pollster::block_on(async {
+            let adapter = wgpu::Instance::default()
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    force_fallback_adapter: true,
+                    ..Default::default()
+                })
+                .await
+                .ok()?;
+            let limits = adapter.limits();
+            adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    required_limits: limits,
+                    ..Default::default()
+                })
+                .await
+                .ok()
+        }) else {
+            eprintln!("no software adapter: skipped");
+            return;
+        };
+        const FLAGS: [&str; 5] = [
+            "0u",
+            "SURFACE_FLAG_SUBSURFACE",
+            "SURFACE_FLAG_TWO_SIDED",
+            "SURFACE_FLAG_SHEEN",
+            "SURFACE_FLAG_CLEARCOAT",
+        ];
+        const ANGLES: usize = 4;
+        let kernel = format!(
+            "{}
+@group(0) @binding(40) var<storage, read_write> unlit: array<vec4<f32>>;
+@compute @workgroup_size(1)
+fn unlit_surfaces() {{
+    let flags = array<u32, {kinds}>({flags});
+    for (var i = 0u; i < {count}u; i++) {{
+        // Head on to grazing.
+        let cosine = 1.0 - f32(i % {ANGLES}u) / f32({ANGLES}u);
+        let v = vec3<f32>(sqrt(1.0 - cosine * cosine), 0.0, cosine);
+        let n = vec3<f32>(0.0, 0.0, 1.0);
+        var s = surface_data(vec3<f32>(0.5), n, 0.5, 0.0, vec3<f32>(0.0));
+        s.flags |= flags[i / {ANGLES}u];
+        s.subsurface_color = vec3<f32>(0.6, 0.4, 0.2);
+        s.subsurface_radius = 0.5;
+        var g: DeferredGeometry;
+        g.screen_size = vec2<f32>(1.0);
+        g.N = n;
+        g.N_plane = n;
+        g.V = v;
+        g.NdV = cosine;
+        g.F0 = s.specular_f0;
+        g.lit_surface = s;
+        g.has_subsurface = (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u;
+        g.two_sided = (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u;
+        g.has_sheen = (s.flags & SURFACE_FLAG_SHEEN) != 0u;
+        g.sss_color = s.subsurface_color;
+        g.ao_returned = 1.0;
+        g.ao_combined = 1.0;
+        unlit[i] = vec4<f32>(finish_deferred_lighting(vec2<f32>(0.0), g, s.albedo.rgb, vec3<f32>(0.0)).rgb, 1.0);
+    }}
+}}
+",
+            include_str!("../shaders/deferred_lighting.wgsl"),
+            kinds = FLAGS.len(),
+            flags = FLAGS.join(", "),
+            count = FLAGS.len() * ANGLES,
+        );
+        #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("unlit surfaces"),
+            source: wgpu::ShaderSource::Wgsl(helio_core::shader::resolve_with(
+                &kernel,
+                SHADER_SNIPPETS,
+            )),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("unlit surfaces"),
+            layout: None,
+            module: &module,
+            entry_point: Some("unlit_surfaces"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let buffer = |size, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("unlit surfaces"),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        // The globals, the sky (none) and the indirect light, all zero.
+        let zero = buffer(65536, wgpu::BufferUsages::UNIFORM);
+        let no_gi = buffer(256, wgpu::BufferUsages::STORAGE);
+        let size = (FLAGS.len() * ANGLES * 16) as u64;
+        let out = buffer(
+            size,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let read = buffer(
+            size,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+        let group = |index: u32, buffers: &[(u32, &wgpu::Buffer)]| {
+            let entries: Vec<_> = buffers
+                .iter()
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect();
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("unlit surfaces"),
+                layout: &pipeline.get_bind_group_layout(index),
+                entries: &entries,
+            })
+        };
+        let groups = [
+            group(0, &[(1, &zero), (9, &zero), (10, &zero), (40, &out)]),
+            group(1, &[]),
+            group(2, &[]),
+            group(3, &[(3, &no_gi)]),
+        ];
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            for (index, group) in groups.iter().enumerate() {
+                pass.set_bind_group(index as u32, group, &[]);
+            }
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+        queue.submit([encoder.finish()]);
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let mapped = read.slice(..).get_mapped_range().expect("mapped");
+        let unlit: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+        for (i, light) in unlit.iter().enumerate() {
+            let (kind, angle) = (FLAGS[i / ANGLES], i % ANGLES);
+            assert_eq!(*light, [0.0, 0.0, 0.0, 1.0], "{kind} at angle {angle}");
+        }
     }
 
     #[test]

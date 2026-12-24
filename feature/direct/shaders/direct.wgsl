@@ -41,7 +41,8 @@
 //     answers inline (`light_evaluate_at`), combines candidate + temporal by
 //     pairwise MIS into `current[i]`; selects `k` spatial neighbours and
 //     writes visibility stream V2 (`direct_spatial`, 2k rays/texel). The
-//     temporal stage limits a reservoir that outshines its 8x8 group.
+//     temporal stage limits a reservoir that outshines its 8x8 group, and
+//     means over the group by how much the kept lights changed.
 // 3.  `direct_combine`: evaluates spatial "at" answers inline, combines `own`
 //     with its neighbours by pairwise MIS, keeps winning `(light, point, vis,
 //     weight)`, and writes 1 "at" row per traced pixel into `direct_exact`
@@ -93,6 +94,12 @@ const DIRECT_SURFACE: u32 = 0x10000u;
 // and the blend band start matching `helio_frame_api::lighting::traced_specular`.
 override DIRECT_SURFACE_MET: u32 = 0u;
 override DIRECT_TRACED_SPECULAR_BLEND_FROM: f32 = 0.75;
+// The reuse stages are built twice: with a surface's layers (sheen, clear
+// coat) and without. The one without runs everywhere but where a surface has
+// some, the other only there, and not at all in a frame without any
+// (`layers_dispatch`): their code costs time by being in a shader, whether or
+// not a surface enters it.
+override DIRECT_LAYERS: bool = false;
 
 @group(0) @binding(0) var<uniform> direct: DirectFrame;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera>;
@@ -112,9 +119,13 @@ override DIRECT_TRACED_SPECULAR_BLEND_FROM: f32 = 0.75;
 // [2*i+1]: written by `direct_candidates` as `(distance, light_bits, point_bits, mean)`.
 @group(0) @binding(12) var<storage, read_write> picks: array<vec4<f32>>;
 // Three vec4 a texel:
-// [3*i]:   `(prev_index, confidence, the face's packed normal, 0)`.
+// [3*i]:   `(prev_index, confidence, the face's packed normal, 0)`; the w of a
+//          tile's first texel is the change of the light over the tile
+//          (`light_change`).
 // [3*i+1]: `(canonical_radiance * vis, dir_bits)`.
-// [3*i+2]: `(distance, 0, 0, 0)`.
+// [3*i+2]: `(distance, 1 where the surface has layers, 1 where its tile holds
+//          one that has, 1 where it or a neighbour it combines with has)`
+//          (`DIRECT_LAYERS`).
 @group(0) @binding(13) var<storage, read_write> texels: array<vec4<f32>>;
 @group(0) @binding(14) var<storage, read_write> neighbours: array<u32>;
 @group(0) @binding(15) var<storage, read_write> queries_exact: array<LightQuery>;
@@ -131,6 +142,9 @@ override DIRECT_TRACED_SPECULAR_BLEND_FROM: f32 = 0.75;
 // traced tile): `[base]` holds `(bitcast<u32>(z_split), has_surface)`,
 // `[base + 1 + m]` holds `(light_id, bitcast<u32>(p_tile))` for `m in 0..64`.
 @group(0) @binding(25) var<storage, read_write> tile_samples: array<vec2<u32>>;
+// The dispatch of the stages built with layers: every group, once a tile of
+// the frame holds a surface that has some; else none.
+@group(0) @binding(26) var<storage, read_write> layers_dispatch: array<atomic<u32>, 3>;
 
 var<workgroup> wg_z: array<vec2<f32>, 64>;
 var<workgroup> wg_lo0: array<vec3<f32>, 64>;
@@ -141,6 +155,11 @@ var<workgroup> wg_tile_light: array<u32, 64>;
 var<workgroup> wg_tile_prob: array<f32, 64>;
 // What each texel of a group reflects, and 1 where that is anything.
 var<workgroup> wg_reflects: array<vec2<f32>, 64>;
+// Whether a surface of the group's has layers.
+var<workgroup> wg_layers: atomic<u32>;
+var<workgroup> wg_layers_run: u32;
+// Each texel's `texel_change`.
+var<workgroup> wg_changes: array<vec2<f32>, 64>;
 
 // ── The frame ───────────────────────────────────────────────────────────────
 
@@ -289,9 +308,72 @@ fn reflected(p: BsdfPrepared, s: LightSample) -> vec3<f32> {
     return bsdf_eval_prepared(p, light_sample_dir(s)) * light_sample_radiance(s);
 }
 
-fn reflected_draw(p: BsdfPrepared, d: LightDraw) -> vec3<f32> {
+// What light `light` (its id and point) sends a place.
+fn drawn(x: vec3<f32>, width: f32, n: vec3<f32>, any_side: bool, light: vec2<u32>) -> LightDraw {
+    if light.x == 0u { return light_draw_none(); }
+    return light_evaluate_at(at_query(x, width, n, any_side, light.x, light.y), light.x, light.y);
+}
+
+// A surface's layers as the reuse stages evaluate them: apart from its base
+// (`bsdf_prepare_base`), and only where it has any.
+struct Layers {
+    on: bool,
+    coat_n: vec3<f32>,
+    keep: f32,
+}
+
+// Traced pixel `i`'s, for its surface `s` seen toward `wo`.
+fn layers_of(i: u32, s: SurfaceData, wo: vec3<f32>) -> Layers {
+    var l = Layers(DIRECT_LAYERS && bsdf_has_layers(s), s.normal, 1.0);
+    if l.on {
+        l.coat_n = bsdf_coat_normal(s, face_of(i));
+        l.keep = bsdf_layers_keep(s, dot(l.coat_n, wo));
+    }
+    return l;
+}
+
+fn base_draw(p: BsdfPrepared, d: LightDraw) -> vec3<f32> {
     if !any(d.radiance > vec3<f32>(0.0)) { return vec3<f32>(0.0); }
-    return bsdf_eval_prepared(p, d.dir) * d.radiance;
+    return bsdf_eval_base(p, d.dir);
+}
+
+// What traced pixel `i`'s surface `s` reflects of light `d` toward `wo`.
+fn reflected_draw(i: u32, s: SurfaceData, wo: vec3<f32>, d: LightDraw) -> vec3<f32> {
+    let base = base_draw(bsdf_prepare_base(s, wo), d);
+    return with_layers(layers_of(i, s, wo), s, wo, base, d.dir) * d.radiance;
+}
+
+// The base's reflection `base` of light from `wi`, under the layers, and theirs.
+fn with_layers(l: Layers, s: SurfaceData, wo: vec3<f32>, base: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
+    if !l.on { return base; }
+    return base * l.keep + bsdf_layers_lobe(s, l.coat_n, wo, wi);
+}
+
+// What traced pixel `i`'s surface `s` reflects of two lights toward `wo`, and
+// the irradiance the second gives it (`bsdf_body_light`).
+struct Reflected {
+    shown: array<vec3<f32>, 2>,
+    irradiance: vec3<f32>,
+}
+
+fn reflected_two(i: u32, s: SurfaceData, wo: vec3<f32>, a: LightDraw, b: LightDraw) -> Reflected {
+    var r: Reflected;
+    {
+        let p = bsdf_prepare_base(s, wo);
+        r.shown[0] = base_draw(p, a);
+        r.shown[1] = base_draw(p, b);
+        r.irradiance = bsdf_body_light(p, b.dir) * b.radiance;
+    }
+    let l = layers_of(i, s, wo);
+    if l.on {
+        var dirs = array<vec3<f32>, 2>(a.dir, b.dir);
+        for (var k = 0u; k < 2u; k++) {
+            r.shown[k] = r.shown[k] * l.keep + bsdf_layers_lobe(s, l.coat_n, wo, dirs[k]);
+        }
+    }
+    r.shown[0] *= a.radiance;
+    r.shown[1] *= b.radiance;
+    return r;
 }
 
 fn no_ray() -> SceneRay {
@@ -386,12 +468,6 @@ fn face_of(i: u32) -> vec3<f32> {
 // face: every stage weighs a light by the lobes the last one shades with.
 fn prepared_of(i: u32, s: SurfaceData, x: vec3<f32>, eye: vec3<f32>) -> BsdfPrepared {
     return bsdf_prepare_on(s, normalize(eye - x), face_of(i));
-}
-
-fn prepared_as(i: u32, p: vec2<i32>, x: vec3<f32>, n: vec3<f32>, eye: vec3<f32>) -> BsdfPrepared {
-    var s = surface_at(p);
-    s.normal = n;
-    return prepared_of(i, s, x, eye);
 }
 
 // ── 1a. Screen-tile conservative AABB & light-tree presampling ──────────────
@@ -506,12 +582,21 @@ fn direct_candidates(
         wg_tile_light[tid] = entry.x;
         wg_tile_prob[tid] = bitcast<f32>(entry.y);
     }
+    let here = receiver_of(min(id.xy, traced - 1u));
+    let layered = here.found && bsdf_has_layers(surface_at(here.p));
+    if layered { atomicStore(&wg_layers, 1u); }
     workgroupBarrier();
 
     if any(id.xy >= traced) { return; }
     let i = id.y * traced.x + id.x;
     let c = candidates();
-    let here = receiver_of(id.xy);
+    let tile_layered = atomicLoad(&wg_layers) != 0u;
+    if layered {
+        atomicStore(&layers_dispatch[0], (traced.x + 7u) / 8u);
+        atomicStore(&layers_dispatch[1], (traced.y + 7u) / 8u);
+        atomicStore(&layers_dispatch[2], 1u);
+    }
+    texels[3u * i + 2u] = vec4<f32>(0.0, select(0.0, 1.0, layered), select(0.0, 1.0, tile_layered), 0.0);
     texels[3u * i] = vec4<f32>(bitcast<f32>(DIRECT_NONE), 1.0, 0.0, 0.0);
     picks[2u * i] = vec4<f32>(0.0);
     picks[2u * i + 1u] = vec4<f32>(0.0);
@@ -601,6 +686,22 @@ fn direct_candidates(
 
 // ── 2. Temporal reuse, and the spatial rows ─────────────────────────────────
 
+// By how much the luminance arriving at `resample_temporal`'s texel changed
+// since the last frame, as its kept light tells it: the estimate that light
+// gives of all of them (`prev.weight`), now less then; and 1 where the texel
+// has a surface.
+var<private> texel_change: vec2<f32> = vec2<f32>(0.0);
+
+// The luminance a light sends a place of normal `n`, by its incidence: what a
+// reservoir keeps of its sample (`Res::lum`), to tell next frame's change by.
+// `n` as a reservoir holds it, or its rounding would be a change.
+fn arriving(d: LightDraw, n: vec3<f32>) -> f32 {
+    return bsdf_luminance(d.radiance) * abs(dot(n, d.dir));
+}
+
+// The step between two half floats, a share of their value.
+const DIRECT_HALF_STEP: f32 = 1.0 / 1024.0;
+
 // Resamples traced pixel `b`'s candidate with its previous reservoir into
 // `current`; returns the luminance the kept sample reflects.
 fn resample_temporal(b: vec2<u32>) -> f32 {
@@ -608,107 +709,112 @@ fn resample_temporal(b: vec2<u32>) -> f32 {
     let here = receiver_of(b);
     let eye = direct.eye.xyz;
     texels[3u * i + 1u] = vec4<f32>(0.0);
-    texels[3u * i + 2u] = vec4<f32>(DIRECT_NO_HIT, 0.0, 0.0, 0.0);
+    texels[3u * i + 2u].x = DIRECT_NO_HIT;
     if !here.found {
         picks[2u * i] = vec4<f32>(0.0);
         current[i] = res_pack(no_res(), eye);
         return 0.0;
     }
+    texel_change.y = 1.0;
     let surface = surface_at(here.p);
     let behind = lit_from_behind(surface);
-    let prepared = prepared_of(i, surface, here.x, eye);
     let pick1 = picks[2u * i + 1u];
-    let kept_light = bitcast<u32>(pick1.y);
-    let kept_point = bitcast<u32>(pick1.z);
     var out = no_res();
     out.surface = true;
     out.x = here.x;
     out.n = here.n;
+    let stored_n = reservoir_normal(reservoir_normal_word(here.n));
 
-    var a_fx = light_draw_none();
-    if kept_light != 0u {
-        a_fx = light_evaluate_at(at_query(here.x, here.width, here.n, behind, kept_light, kept_point), kept_light, kept_point);
+    let j = bitcast<u32>(texels[3u * i].x);
+    let has_history = reusing() && j != DIRECT_NONE;
+    var prev = no_res();
+    if has_history { prev = res_unpack(previous[j], direct.previous_eye.xyz); }
+
+    // Two lights, this frame's candidate and the kept one, from two places:
+    // where the kept one was found, then here. The lights are evaluated before
+    // the surface is prepared, so neither holds registers while the other works.
+    let lights = array<vec2<u32>, 2>(bitcast<vec2<u32>>(pick1.yz), vec2<u32>(prev.light, prev.point));
+    var draws = array<LightDraw, 2>(light_draw_none(), light_draw_none());
+    var there: Reflected;
+    var confidence = 1.0;
+    // The share of the kept light's irradiance there that is new since the last
+    // frame; the light gone, that is all it gave, less.
+    var newer = 0.0;
+    if has_history {
+        draws[0] = drawn(prev.x, here.width, prev.n, behind, lights[0]);
+        draws[1] = drawn(prev.x, here.width, prev.n, behind, lights[1]);
+        if prev.light != 0u {
+            let now = arriving(draws[1], prev.n);
+            let most = max(now, prev.lum);
+            // A light that stays changes by nothing: the reservoir's half float
+            // is a step from it at most.
+            if abs(now - prev.lum) > most * DIRECT_HALF_STEP {
+                confidence = min(now, prev.lum) / most;
+                newer = select(0.0, 1.0 - prev.lum / now, now > 0.0);
+            }
+        }
+        var then = surface;
+        then.normal = prev.n;
+        there = reflected_two(i, then, normalize(direct.previous_eye.xyz - prev.x), draws[0], draws[1]);
+        draws[1] = drawn(here.x, here.width, here.n, behind, lights[1]);
     }
-    let fx_live = kept_light != 0u && any(a_fx.radiance > vec3<f32>(0.0));
-    let vis_f = seen(a_fx, rays_1[2u * i], hits_1[2u * i]);
-    let unshadowed_f = bsdf_luminance(reflected_draw(prepared, a_fx));
+    draws[0] = drawn(here.x, here.width, here.n, behind, lights[0]);
+    let reflects = reflected_two(i, surface, normalize(eye - here.x), draws[0], draws[1]);
+    // The luminances that reach the eye: through what lies between each light
+    // and here.
+    var lit = array<vec3<f32>, 2>(seen(draws[0], rays_1[2u * i], hits_1[2u * i]), vec3<f32>(0.0));
+    if prev.light != 0u { lit[1] = seen(draws[1], rays_1[2u * i + 1u], hits_1[2u * i + 1u]); }
+    let unshadowed_f = bsdf_luminance(reflects.shown[0]);
+    let fx_live = any(draws[0].radiance > vec3<f32>(0.0));
     let w_f = select(0.0, pick1.w / unshadowed_f, unshadowed_f > 0.0 && fx_live);
+    let pc_f = bsdf_luminance(reflects.shown[0] * lit[0]);
 
     if !reusing() {
-        out.light = select(0u, kept_light, fx_live && w_f > 0.0);
-        out.point = kept_point;
+        out.light = select(0u, lights[0].x, fx_live && w_f > 0.0);
+        out.point = lights[0].y;
         out.m = 1.0;
         out.weight = w_f;
-        out.target_here = bsdf_luminance(reflected_draw(prepared, a_fx) * vis_f);
-        out.lum = bsdf_luminance(a_fx.radiance);
-        let dir_bits = scene_pack_unit(a_fx.dir);
-        texels[3u * i + 1u] = vec4<f32>(a_fx.radiance * vis_f, bitcast<f32>(dir_bits));
-        texels[3u * i + 2u] = vec4<f32>(a_fx.distance, 0.0, 0.0, 0.0);
-        picks[2u * i] = vec4<f32>(vis_f, 0.0);
+        out.target_here = pc_f;
+        out.lum = arriving(draws[0], stored_n);
+        texels[3u * i + 1u] = vec4<f32>(draws[0].radiance * lit[0], bitcast<f32>(scene_pack_unit(draws[0].dir)));
+        texels[3u * i + 2u].x = draws[0].distance;
+        picks[2u * i] = vec4<f32>(lit[0], 0.0);
         current[i] = res_pack(out, eye);
         return out.weight * out.target_here;
     }
 
-    let pc_f = bsdf_luminance(reflected_draw(prepared, a_fx) * vis_f);
     let mf = 1.0;
-    let j = bitcast<u32>(texels[3u * i].x);
-    var mp = 0.0;
-    var confidence = 1.0;
-    var prev = no_res();
-    var a_px = light_draw_none();
-    var vis_p = vec3<f32>(0.0);
-    var pc_p = 0.0;
-    var pp_p = 0.0;
-    var pp_f = 0.0;
-    if j != DIRECT_NONE {
-        prev = res_unpack(previous[j], direct.previous_eye.xyz);
-        let previous_view = prepared_as(i, here.p, prev.x, prev.n, direct.previous_eye.xyz);
-        if prev.light != 0u {
-            let a_pp = light_evaluate_at(at_query(prev.x, here.width, prev.n, behind, prev.light, prev.point), prev.light, prev.point);
-            a_px = light_evaluate_at(at_query(here.x, here.width, here.n, behind, prev.light, prev.point), prev.light, prev.point);
-            vis_p = seen(a_px, rays_1[2u * i + 1u], hits_1[2u * i + 1u]);
-            let now = bsdf_luminance(a_pp.radiance);
-            let most = max(now, prev.lum);
-            confidence = select(min(now, prev.lum) / most, 1.0, most <= 0.0);
-            pc_p = bsdf_luminance(reflected_draw(prepared, a_px) * vis_p);
-            pp_p = bsdf_luminance(reflected_draw(previous_view, a_pp) * vis_p);
-        }
-        mp = min(prev.m, direct.reuse.z) * confidence;
-        if fx_live {
-            let a_fp = light_evaluate_at(at_query(prev.x, here.width, prev.n, behind, kept_light, kept_point), kept_light, kept_point);
-            pp_f = bsdf_luminance(reflected_draw(previous_view, a_fp) * vis_f);
-        }
-    }
+    let mp = select(0.0, min(prev.m, direct.reuse.z) * confidence, has_history);
     texels[3u * i].y = confidence;
+    texel_change.x = prev.weight * bsdf_luminance(there.irradiance * lit[1]) * newer;
+    if confidence == 0.0 && newer == 0.0 {
+        // A light gone has no direction either: what it gave is told from what
+        // was reflected of it, by what the surface reflects of all light.
+        let albedo = bsdf_luminance(bsdf_directional_albedo(surface, max(dot(here.n, normalize(eye - here.x)), 0.0)));
+        texel_change.x = -prev.weight * prev.target_here * BSDF_PI / max(albedo, 1e-20);
+    }
     let has_prev = mp > 0.0;
     let share = select(1.0, reservoir_pair_share(mf, mp, 1.0, mf + mp), has_prev);
     var comb = reservoir_combine();
-    let m_f = select(1.0, reservoir_pairwise(mf, pc_f, mp, pp_f, share), has_prev);
+    let m_f = select(1.0, reservoir_pairwise(mf, pc_f, mp, bsdf_luminance(there.shown[0] * lit[0]), share), has_prev);
     comb = reservoir_add(comb, 0u, m_f * pc_f * w_f, pc_f, mf, 0.0);
     if has_prev {
-        let m_p = reservoir_pairwise(mp, pp_p, mf, pc_p, share);
+        let pc_p = bsdf_luminance(reflects.shown[1] * lit[1]);
+        let m_p = reservoir_pairwise(mp, bsdf_luminance(there.shown[1] * lit[1]), mf, pc_p, share);
         comb = reservoir_add(comb, 1u, m_p * pc_p * prev.weight, pc_p, mp, choice(i, 90u));
     }
     out.m = reservoir_m(comb, direct.reuse.z);
     out.weight = reservoir_weight(comb);
     out.target_here = comb.target_here;
-    var a = a_fx;
-    var win_light = kept_light;
-    var win_point = kept_point;
-    var vis = vis_f;
-    if comb.chosen == 1u {
-        a = a_px;
-        win_light = prev.light;
-        win_point = prev.point;
-        vis = vis_p;
-    }
-    if out.weight > 0.0 && win_light != 0u && any(a.radiance > vec3<f32>(0.0)) {
-        out.light = win_light;
-        out.point = win_point;
-        out.lum = bsdf_luminance(a.radiance);
-        texels[3u * i + 1u] = vec4<f32>(a.radiance * vis, bitcast<f32>(scene_pack_unit(a.dir)));
-        texels[3u * i + 2u] = vec4<f32>(a.distance, 0.0, 0.0, 0.0);
-        picks[2u * i] = vec4<f32>(vis, 0.0);
+    let won = min(comb.chosen, 1u);
+    let a = draws[won];
+    if out.weight > 0.0 && lights[won].x != 0u && any(a.radiance > vec3<f32>(0.0)) {
+        out.light = lights[won].x;
+        out.point = lights[won].y;
+        out.lum = arriving(a, stored_n);
+        texels[3u * i + 1u] = vec4<f32>(a.radiance * lit[won], bitcast<f32>(scene_pack_unit(a.dir)));
+        texels[3u * i + 2u].x = a.distance;
+        picks[2u * i] = vec4<f32>(lit[won], 0.0);
     } else {
         picks[2u * i] = vec4<f32>(0.0);
     }
@@ -732,17 +838,24 @@ fn direct_temporal(
 ) {
     let traced = traced_size();
     let tid = lid.y * 8u + lid.x;
+    if tid == 0u { wg_layers_run = u32(texels[3u * (id.y * traced.x + id.x) + 2u].z); }
+    if (workgroupUniformLoad(&wg_layers_run) != 0u) != DIRECT_LAYERS { return; }
     var reflects = 0.0;
     if all(id.xy < traced) {
         reflects = resample_temporal(id.xy);
     }
     wg_reflects[tid] = vec2<f32>(reflects, select(0.0, 1.0, reflects > 0.0));
+    wg_changes[tid] = texel_change;
     workgroupBarrier();
     for (var s = 32u; s > 0u; s >>= 1u) {
         if tid < s {
             wg_reflects[tid] += wg_reflects[tid + s];
+            wg_changes[tid] += wg_changes[tid + s];
         }
         workgroupBarrier();
+    }
+    if tid == 0u {
+        texels[3u * (id.y * traced.x + id.x)].w = wg_changes[0].x / max(wg_changes[0].y, 1.0);
     }
     // Nothing boils without reuse: each frame's sample is its own.
     let lit = wg_reflects[0].y;
@@ -781,6 +894,7 @@ fn direct_spatial_rows(@builtin(global_invocation_id) id: vec3<u32>) {
     let behind = here.found && lit_from_behind(surface_at(here.p));
     let footprint = footprint_at(own.x);
     let reach = (direct.reuse.w * f32(side()) * 1.41421356 + 1.0) * footprint;
+    var layered = texels[3u * i + 2u].y;
     for (var k = 0u; k < DIRECT_MAX_NEIGHBOURS; k++) {
         var found = DIRECT_NONE;
         if own.surface && reusing() && k < neighbour_count() {
@@ -797,6 +911,7 @@ fn direct_spatial_rows(@builtin(global_invocation_id) id: vec3<u32>) {
         neighbours[DIRECT_MAX_NEIGHBOURS * i + k] = found;
         if k < neighbour_count() {
             if found != DIRECT_NONE {
+                layered = max(layered, texels[3u * found + 2u].y);
                 let r = res_unpack(current[found], eye);
                 let width = block_width(r.x);
                 if r.light != 0u {
@@ -821,6 +936,7 @@ fn direct_spatial_rows(@builtin(global_invocation_id) id: vec3<u32>) {
         write_ray_2(base, no_row());
         write_ray_2(base + 1u, no_row());
     }
+    texels[3u * i + 2u].w = layered;
 }
 
 // ── 3. Spatial combine + 1 exact-emission "at" query per traced pixel ───────
@@ -830,6 +946,7 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
     let traced = traced_size();
     if any(id.xy >= traced) { return; }
     let i = id.y * traced.x + id.x;
+    if (texels[3u * i + 2u].w != 0.0) != DIRECT_LAYERS { return; }
     let eye = direct.eye.xyz;
     let own = res_unpack(current[i], eye);
     if !own.surface {
@@ -840,7 +957,9 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
     let here = receiver_of(id.xy);
     let surface = surface_at(here.p);
     let behind = lit_from_behind(surface);
-    let prepared = prepared_of(i, surface, own.x, eye);
+    let wo = normalize(eye - own.x);
+    let prepared = bsdf_prepare_base(surface, wo);
+    let layers = layers_of(i, surface, wo);
     let base = i * stride_c();
 
     var count = 0u;
@@ -867,12 +986,11 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
             if q == DIRECT_NONE { continue; }
             let r = res_unpack(current[q], eye);
             let qp = vec2<i32>(traced_pixel(vec2<u32>(q % traced.x, q / traced.x)));
-            let theirs = prepared_of(q, surface_at(qp), r.x, eye);
             let row = base + 2u * k + 1u;
             var pj = 0.0;
             if own.light != 0u {
                 let a_n = light_evaluate_at(at_query(r.x, block_width(r.x), r.n, behind, own.light, own.point), own.light, own.point);
-                pj = bsdf_luminance(reflected_draw(theirs, a_n) * seen(a_n, rays_2[row], hits_2[row]));
+                pj = bsdf_luminance(reflected_draw(q, surface_at(qp), normalize(eye - r.x), a_n) * seen(a_n, rays_2[row], hits_2[row]));
             }
             let share = reservoir_pair_share(own.m, r.m, others, total);
             own_m += reservoir_pairwise(own.m / others, own.target_here, r.m, pj, share);
@@ -889,7 +1007,8 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
                 a = light_evaluate_at(at_query(own.x, here.width, own.n, behind, r.light, r.point), r.light, r.point);
             }
             let vis = seen(a, rays_2[row], hits_2[row]);
-            let pc = bsdf_luminance(reflected_draw(prepared, a) * vis);
+            let reflects = with_layers(layers, surface, wo, base_draw(prepared, a), a.dir) * a.radiance;
+            let pc = bsdf_luminance(reflects * vis);
             let share = reservoir_pair_share(own.m, r.m, others, total);
             let m = reservoir_pairwise(r.m, r.target_here, own.m / others, pc, share);
             let before = comb.chosen;
@@ -913,6 +1032,27 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // ── 4. Final shading from the exact-emission sample ─────────────────────────
 
+// By how much the light arriving around traced pixel `b` changed since the
+// last frame (`denoise::Signal::change`): the means of the four nearest tiles,
+// each over its reservoirs, joined bilinearly. One reservoir names one lamp of
+// many, so one alone would move its pixel's history by that lamp's change
+// times all the lamps' light.
+fn light_change(b: vec2<u32>) -> f32 {
+    let traced = traced_size();
+    let last = (traced - 1u) / DIRECT_TILE_SIDE;
+    let at = max((vec2<f32>(b) + 0.5) / f32(DIRECT_TILE_SIDE) - 0.5, vec2<f32>(0.0));
+    let first = vec2<u32>(at);
+    let f = at - vec2<f32>(first);
+    var change = 0.0;
+    for (var k = 0u; k < 4u; k++) {
+        let o = vec2<u32>(k & 1u, k >> 1u);
+        let t = min(first + o, last) * DIRECT_TILE_SIDE;
+        let w = select(1.0 - f, f, o == vec2<u32>(1u));
+        change += w.x * w.y * texels[3u * (t.y * traced.x + t.x)].w;
+    }
+    return change;
+}
+
 @compute @workgroup_size(8, 8)
 fn direct_shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let traced = traced_size();
@@ -922,8 +1062,9 @@ fn direct_shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let eye = direct.eye.xyz;
     let own = res_unpack(current[i], eye);
     let confidence = texels[3u * i].y;
+    let change = light_change(id.xy);
     var d0 = vec4<f32>(0.0, 0.0, 0.0, DIRECT_NO_HIT);
-    var d1 = vec4<f32>(0.0, 0.0, 0.0, confidence);
+    var d1 = vec4<f32>(0.0, 0.0, 0.0, change);
     // Unlit/shadowed surfaces write hit distance 0.0 so `radiance.wgsl` falls
     // back to surface motion instead of sky-distance virtual-point reprojection.
     var s0 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -959,7 +1100,7 @@ fn direct_shade(@builtin(global_invocation_id) id: vec3<u32>) {
             // sharp 1/r^2 light pools and spot cones while the denoiser's
             // `1.5 * side` floor keeps `block = 4` neighbors active.
             d0 = vec4<f32>(input.signal0.xyz, min(distance, here.width));
-            d1 = vec4<f32>(input.signal1.xyz, confidence);
+            d1 = vec4<f32>(input.signal1.xyz, change);
         }
         let albedo = bsdf_specular_albedo_of(prepared);
         var base_share = 1.0;
