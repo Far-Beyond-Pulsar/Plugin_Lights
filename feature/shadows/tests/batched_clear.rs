@@ -162,6 +162,7 @@ fn run_clear(
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = atlas.create_view(&Default::default());
     let out = device.create_buffer(&wgpu::BufferDescriptor {
