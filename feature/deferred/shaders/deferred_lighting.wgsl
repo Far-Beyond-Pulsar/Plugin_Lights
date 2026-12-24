@@ -692,28 +692,13 @@ fn sun_visibility_at(light_idx: u32, sun_seen: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(saturate(sun_seen.rgb), 1.0);
 }
 
-// The indirect light that reaches the back of a thin two-sided surface, given
-// the sky's ambient `behind` it and on its front (`open`), and the front's
-// bounced light `gi`, known by `gi_weight`. How much there is is the sky behind,
-// cut by the share of the sky the front receives: of the brighter of the two
-// sides' skies. The front of a leaf seen from below faces the ground, where the
-// sky holds little; against that little any bounced light would count as a whole
-// open sky, and the leaf would glow with all of it under the thickest canopy.
-// Its colour is that of the light found around the surface, as far as that is
-// known: under a canopy that light is not sky-blue.
-fn ambient_through(behind: vec3<f32>, open: vec3<f32>, gi: vec3<f32>, gi_weight: f32) -> vec3<f32> {
-    let l = vec3<f32>(0.2126, 0.7152, 0.0722);
-    let bounced = dot(gi, l);
-    let seen = mix(1.0, clamp(bounced / max(max(dot(open, l), dot(behind, l)), 1e-6), 0.0, 1.0), gi_weight);
-    let around = gi * (dot(behind, l) / max(bounced, 1e-6));
-    return mix(behind, around, select(0.0, gi_weight, bounced > 1e-6)) * seen;
-}
-
-// Whether any of the sky's light on a surface's front is used: bounced light
-// of full weight takes its place, except that light through a leaf
-// (`ambient_through`) still asks how much of it the front sees.
-fn sky_light_shows(gi_weight: f32, two_sided: bool) -> bool {
-    return gi_weight < 1.0 || two_sided;
+// The indirect light that reaches the back of a thin two-sided surface: the
+// bounced light found behind it (`back`, GI's irradiance / pi about the
+// opposite normal) as far as `weight` says it is known, else the sky's ambient
+// on that side. Light on the front says nothing about it: the leaf hides the
+// one side from the other.
+fn ambient_through(behind: vec3<f32>, back: vec3<f32>, weight: f32) -> vec3<f32> {
+    return mix(behind, back, weight);
 }
 
 fn finish_deferred_lighting(
@@ -735,7 +720,7 @@ fn finish_deferred_lighting(
     }
     // The sky's light on the front, read once.
     var open = vec3<f32>(0.0);
-    if sky_light_shows(gi_weight, g.two_sided) || globals.debug_mode == 29u {
+    if gi_weight < 1.0 || globals.debug_mode == 29u {
         open = surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u);
     }
     var hemi = open * diffuse_ref;
@@ -766,7 +751,15 @@ fn finish_deferred_lighting(
     var through_ambient = vec3<f32>(0.0);
     if g.two_sided {
         let behind = surface_ambient(g.world_pos - g.eye, -g.N, sky_scale, g.content_space == 0u);
-        through_ambient = ambient_through(behind, open, gi, gi_weight) * bsdf_through_reflectance(g.lit_surface, g.NdV);
+        // GI's rows behind the frame's (`gi_resolve.wgsl`).
+        var back = vec4<f32>(0.0);
+        let behind_word = gi_word + u32(g.screen_size.x) * u32(g.screen_size.y);
+        if bounced && behind_word < arrayLength(&gi_irradiance) {
+            let word = gi_irradiance[behind_word];
+            let ba = unpack2x16float(word.y);
+            back = vec4<f32>(unpack2x16float(word.x), ba.x, clamp(ba.y, 0.0, 1.0));
+        }
+        through_ambient = ambient_through(behind, back.rgb, back.a) * bsdf_through_reflectance(g.lit_surface, g.NdV);
     }
 
     let ambient_final = hemi + through_ambient;
