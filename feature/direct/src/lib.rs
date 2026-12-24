@@ -72,7 +72,7 @@ use helio_frame_api::{FrameNode, Slot};
 use helio_light_api::DirectSettings;
 
 /// The snippets `direct.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 11] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
     HASH_SNIPPET,
     stream::SNIPPET,
     light_samples::SNIPPET,
@@ -83,15 +83,7 @@ pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 11] = [
     history::SURFACE_SEEN_SNIPPET,
     denoise::IRRADIANCE_SNIPPET,
     helio_frame_api::reservoir::SNIPPET,
-    FACE_NORMAL_SNIPPET,
 ];
-
-/// `//!use direct_face_normal`: the normal of the face a G-buffer pixel lies
-/// on, which the lights' shadow rays leave their surface along.
-pub(crate) const FACE_NORMAL_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
-    "//!use direct_face_normal",
-    "../shaders/direct_face_normal.wgsl"
-);
 
 /// A reservoir's bytes (`DirectReservoir`).
 pub const RESERVOIR_BYTES: u64 = 36;
@@ -440,6 +432,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
         1 => {
             // direct_candidates
             entries.extend((3..10).map(|b| texture(b, float)));
+            entries.push(texture(27, wgpu::TextureSampleType::Uint));
             entries.extend([
                 storage(10, false),
                 storage(12, false),
@@ -710,6 +703,7 @@ impl State {
         let pixels = ctx
             .registry
             .texture_view(ResourceKey::new(history::PIXELS))?;
+        let face = ctx.registry.texture_view(ResourceKey::new(history::FACE))?;
         let optional = |name: &'static str| {
             ctx.registry
                 .texture_view(ResourceKey::new(name))
@@ -750,6 +744,7 @@ impl State {
                     view(7, sss),
                     view(8, extra),
                     view(9, pixels),
+                    view(27, face),
                     entry(10, &buffers.reservoirs[buffers.latest ^ 1]),
                     entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),
@@ -1295,6 +1290,7 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
         helio_frame_api::gbuffer::GROUP,
         helio_frame_api::gbuffer::DEPTH,
         history::PIXELS,
+        history::FACE,
     ];
     let stage = |stage: Stage, reads: &[&'static str], writes: &[&'static str]| {
         let mut all = gbuffer.to_vec();

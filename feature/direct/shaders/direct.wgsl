@@ -19,7 +19,6 @@
 //!use frame_surface_seen
 //!use frame_denoise_irradiance
 //!use frame_reservoir
-//!use direct_face_normal
 //
 // A frame, a traced texel `i` (receiver `x`, normal `n`, its G-buffer
 // surface), in six dispatches across four stages with traces/exact resolve
@@ -111,6 +110,7 @@ override DIRECT_LAYERS: bool = false;
 @group(0) @binding(7) var gbuf_sss: texture_2d<f32>;
 @group(0) @binding(8) var gbuf_extra: texture_2d<f32>;
 @group(0) @binding(9) var history_pixels: texture_2d<f32>;
+@group(0) @binding(27) var guide_face: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read_write> previous: array<DirectReservoir>;
 @group(0) @binding(11) var<storage, read_write> current: array<DirectReservoir>;
 // Two vec4 a texel:
@@ -230,8 +230,8 @@ fn screen_pixel(x: vec3<f32>) -> vec2<i32> {
     return clamp(vec2<i32>(floor(uv * vec2<f32>(internal_size()))), vec2<i32>(0), vec2<i32>(internal_size()) - 1);
 }
 
-fn same_surface(x: vec3<f32>, n: vec3<f32>, q: vec3<f32>, nq: vec3<f32>, footprint: f32, reach: f32) -> bool {
-    return distance(x, q) <= reach && surface_stops_weight(x, n, q, nq, footprint) > 0.0;
+fn same_surface(x: vec3<f32>, n: vec3<f32>, face: vec3<f32>, q: vec3<f32>, nq: vec3<f32>, footprint: f32, reach: f32) -> bool {
+    return distance(x, q) <= reach && surface_stops_weight(x, n, face, q, nq, footprint) > 0.0;
 }
 
 fn block_reach(footprint: f32) -> f32 {
@@ -385,8 +385,9 @@ struct VisibilityRow {
     ask: SceneHit,
 }
 
-// The face a ray leaves its surface by: its normal (`direct_face_normal`, not the
-// normal its pixel is shaded with), and whether light arrives through it from behind.
+// The face a ray leaves its surface by: its normal (the frame's `history_face`,
+// not the normal its pixel is shaded with: an origin moved along that one
+// starts inside the neighbouring faces it leans over), and whether light arrives through it from behind.
 struct Leaves {
     n: vec3<f32>,
     both_sides: bool,
@@ -609,7 +610,7 @@ fn direct_candidates(
     let surface = surface_at(here.p);
     let behind = lit_from_behind(surface);
     let from_face = Leaves(
-        direct_face_normal(here.p, here.x, here.n, internal_size(), direct.eye.xyz, direct.forward.xyz, here.width),
+        history_face(textureLoad(guide_face, here.p, 0).r),
         behind,
     );
     let prepared = bsdf_prepare_on(surface, normalize(direct.eye.xyz - here.x), from_face.n);
@@ -659,7 +660,7 @@ fn direct_candidates(
                 let j = b.y * traced.x + b.x;
                 let r = res_unpack(previous[j], direct.previous_eye.xyz);
                 let footprint = footprint_at(here.x);
-                if r.surface && r.m > 0.0 && same_surface(here.x, here.n, r.x, r.n, footprint, block_reach(footprint))
+                if r.surface && r.m > 0.0 && same_surface(here.x, here.n, from_face.n, r.x, r.n, footprint, block_reach(footprint))
                     && surface_stops_seen(here.p, screen_pixel(r.x), here.x, here.n, r.x, r.n) {
                     prev_index = j;
                     prev = r;
@@ -891,7 +892,7 @@ fn direct_spatial_rows(@builtin(global_invocation_id) id: vec3<u32>) {
             if all(q >= vec2<i32>(0)) && all(q < vec2<i32>(traced)) && any(q != vec2<i32>(id.xy)) {
                 let qi = u32(q.y) * traced.x + u32(q.x);
                 let r = res_unpack(current[qi], eye);
-                if r.surface && r.m > 0.0 && same_surface(own.x, own.n, r.x, r.n, footprint, reach)
+                if r.surface && r.m > 0.0 && same_surface(own.x, own.n, face_of(i), r.x, r.n, footprint, reach)
                     && surface_stops_seen(here.p, vec2<i32>(traced_pixel(vec2<u32>(q))), own.x, own.n, r.x, r.n) {
                     found = qi;
                 }

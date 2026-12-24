@@ -22,6 +22,7 @@ use helio_core::BufferKey;
 use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
 use helio_feature_api::{BuildEnv, NodeBuild};
 use helio_frame_api::denoise::{self, Filtered, Signal, TraceBlock};
+use helio_frame_api::history;
 use helio_frame_api::lighting::{
     DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS, DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
     DIRECTIONAL_VISIBILITY_MAX_LIGHTS,
@@ -53,7 +54,7 @@ pub const INFINITE_SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
     denoise::IRRADIANCE_SNIPPET,
     denoise::VISIBILITY_SNIPPET,
     LIGHT_LIST_SNIPPET,
-    crate::FACE_NORMAL_SNIPPET,
+    history::SNIPPET,
 ];
 
 #[repr(C)]
@@ -338,6 +339,7 @@ fn main_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     };
     entries.push(uint_array(17));
     entries.push(uint_array(18));
+    entries.push(tex_2d(19, wgpu::TextureSampleType::Uint));
     entries
 }
 
@@ -442,7 +444,7 @@ impl InfiniteState {
                 bind_groups: 2,
                 storage_buffers: 7,
                 uniform_buffers: 1,
-                sampled_textures: 9,
+                sampled_textures: 10,
                 storage_textures: 2,
                 samplers: 0,
             },
@@ -729,6 +731,7 @@ impl InfiniteState {
         };
         let sss = optional(helio_frame_api::gbuffer::SSS);
         let extra = optional(helio_frame_api::gbuffer::EXTRA);
+        let face = ctx.registry.texture_view(ResourceKey::new(history::FACE))?;
         let dir_lights = ctx
             .scene_buffers
             .get(BufferKey::of(DIRECTIONAL_LIGHTS))
@@ -757,6 +760,7 @@ impl InfiniteState {
             tex_entry(16, &self.vis_scales_array),
             tex_entry(17, sampling_scalar),
             tex_entry(18, sampling_vec2),
+            tex_entry(19, face),
         ];
         let g0 = self.cache.bind_group(
             ctx.device,
@@ -1250,6 +1254,7 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     let mut prep_reads = vec![
         helio_frame_api::gbuffer::GROUP,
         helio_frame_api::gbuffer::DEPTH,
+        history::FACE,
         sampling::SCALAR,
         sampling::VECTOR,
     ];
@@ -1278,6 +1283,7 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
             stream.hits,
             helio_frame_api::gbuffer::GROUP,
             helio_frame_api::gbuffer::DEPTH,
+            history::FACE,
         ]),
         writes: helio_frame_api::static_names(&resolve_writes),
         optional_reads: &[],
