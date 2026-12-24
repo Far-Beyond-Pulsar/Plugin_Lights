@@ -620,6 +620,7 @@ fn direct_candidates(
     let stride = choice_bits(i, 201u) | 1u;
     var sum = 0.0;
     var kept = none;
+    var kept_weight = 0.0;
     var kept_unshadowed = false;
     for (var k = 0u; k < c; k++) {
         let slot = bucket_base + ((start + k * stride) & 31u);
@@ -633,15 +634,20 @@ fn direct_candidates(
         }
         let d = light_evaluate_draw(q, cand_light);
         let s = light_sample_of(cand_light, cand_prob, d.radiance, d.dir, d.distance, d.density, d.point);
-        let w = bsdf_luminance(reflected(prepared, s));
+        if !light_sample_found(s) { continue; }
+        let w = bsdf_weight(prepared, light_sample_dir(s)) * bsdf_luminance(light_sample_radiance(s));
         if !(w > 0.0) { continue; }
         sum += w;
         if choice(i, 64u + k) * sum < w {
             kept = s;
+            kept_weight = w;
             kept_unshadowed = d.unshadowed;
         }
     }
-    let mean = sum / f32(c);
+    // The candidates' mean over the kept one's weight is what it stands for;
+    // times what the surface truly reflects of it, as the later stages, which
+    // weigh by that, read it.
+    let mean = select(0.0, sum / f32(c) * (bsdf_luminance(reflected(prepared, kept)) / kept_weight), kept_weight > 0.0);
 
     // The previous reservoir where the traced pixel was.
     var prev_index = DIRECT_NONE;
