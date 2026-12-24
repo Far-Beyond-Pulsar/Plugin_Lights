@@ -822,15 +822,6 @@ fn resample_temporal(b: vec2<u32>) -> f32 {
     return out.weight * out.target_here;
 }
 
-// A reservoir that reflects far more than its group's lit texels do is a rare
-// sample whose weight reuse then hands on for `M` frames and to every
-// neighbour: a speck that boils. It is limited where history takes it, and
-// keeps one sample's confidence, so the next frames replace it (the boiling
-// filter of RTXDI). Limiting it only where it is shaded would leave the stored
-// weight to come back each frame.
-const DIRECT_BOIL_RATIO: f32 = 20.0;
-const DIRECT_BOIL_LIT: f32 = 8.0;
-
 @compute @workgroup_size(8, 8)
 fn direct_temporal(
     @builtin(global_invocation_id) id: vec3<u32>,
@@ -857,11 +848,9 @@ fn direct_temporal(
     if tid == 0u {
         texels[3u * (id.y * traced.x + id.x)].w = wg_changes[0].x / max(wg_changes[0].y, 1.0);
     }
-    // Nothing boils without reuse: each frame's sample is its own.
-    let lit = wg_reflects[0].y;
-    if !reusing() || !(reflects > 0.0) || lit < DIRECT_BOIL_LIT { return; }
-    let most = DIRECT_BOIL_RATIO * wg_reflects[0].x / lit;
-    if reflects > most {
+    // A reservoir that boils (`frame_reservoir`).
+    let most = reservoir_boil_limit(wg_reflects[0].x, wg_reflects[0].y);
+    if reusing() && reflects > most {
         let i = id.y * traced.x + id.x;
         let eye = direct.eye.xyz;
         var kept = res_unpack(current[i], eye);
