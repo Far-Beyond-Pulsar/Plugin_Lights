@@ -4,10 +4,12 @@ use helio_core::{CommandRecorder, PassContext, PrepareContext, RenderPass, Resul
 pub mod atlas;
 pub mod atlas_tracer;
 pub mod feature;
+pub mod low_media;
 mod material_refresh;
 pub mod sun_page_requests;
 pub use atlas::{ShadowAtlasPass, ShadowAtlasRetirePass};
 pub use feature::{shadow_atlas_needed, ShadowViewsFeature};
+pub use low_media::LowMediaPass;
 // The lights' contract (matrices, budget, settings, flags) is the api's.
 use helio_light_api::*;
 

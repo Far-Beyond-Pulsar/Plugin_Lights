@@ -11,15 +11,16 @@
 use std::sync::Arc;
 
 use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar};
+use helio_frame_api::lighting::sun_transmittance::{self, LOW_MEDIA_ORDER};
 use helio_frame_api::rays::stream::RegisterRayTracer;
-use helio_frame_api::{FrameNode, Phase};
+use helio_frame_api::{FrameNode, Phase, Slot};
 use helio_light_api::{
     DirectQuality, DirectSettings, GpuShadowMatrix, LightDirtyFlags, ShadowAtlasControl,
     ShadowAtlasDemand, ShadowDirtyBuffers, ShadowSettings, SunMode, MAX_SHADOW_CASTERS,
     MAX_SHADOW_FACES,
 };
 
-use crate::{ShadowAtlasPass, ShadowAtlasRetirePass, ShadowMatrixPass};
+use crate::{LowMediaPass, ShadowAtlasPass, ShadowAtlasRetirePass, ShadowMatrixPass};
 
 /// The lights' shadow views and shadow atlas ([`crate`]).
 pub struct ShadowViewsFeature;
@@ -118,9 +119,30 @@ impl Feature for ShadowViewsFeature {
         registrar.occlusion_tracer(crate::atlas_tracer::tracer());
         // Hot reload swaps the matrix pass, atlas pass, and retire pass with
         // every pass sharing the dirty flags / buffers.
+        registrar.swappable::<LowMediaPass>();
         registrar.swap_shares::<LightDirtyFlags, ShadowMatrixPass>();
         registrar.swap_shares::<LightDirtyFlags, ShadowAtlasPass>();
         registrar.swap_shares::<LightDirtyFlags, ShadowAtlasRetirePass>();
+
+        registrar.node(
+            pass_node(
+                "low_media",
+                "Shadows: Media In The Scene",
+                "Passes: Scene Prep",
+                "Places the maps of what the media in the scene take from the sun, for the media to draw into.",
+                |build| {
+                    if !sun_transmittance::has_casters(build.env) {
+                        return Ok(());
+                    }
+                    let maps = sun_transmittance::request(build.env);
+                    let pass = LowMediaPass::new(build.env.device, maps);
+                    build.graph.add_pass(Box::new(pass));
+                    Ok(())
+                },
+            )
+            .once_per_frame()
+            .in_slot(Slot::Prepare, LOW_MEDIA_ORDER),
+        );
 
         registrar.node(
             pass_node(

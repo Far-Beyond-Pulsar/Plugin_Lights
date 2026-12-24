@@ -204,7 +204,8 @@ fn lit(cases: &[(GpuLight, Case)], cloud: bool) -> Option<Vec<Lit>> {
     let ies = helio_light_api::ies_stand_in(&device, &queue);
     let sampler = helio_light_api::ies_sampler(&device);
     let ltc = helio_light_api::ltc_table(&device, &queue);
-    // A thin layer over everything: `w` alone, an optical depth.
+    // A thin layer over everything (`w` alone, an optical depth), in the maps'
+    // high part; the low part is off.
     let (map, frame) = if cloud {
         let texel = [0.0f32, 0.0, 0.0, -CLOUD.ln()].map(half);
         let map = device
@@ -228,13 +229,14 @@ fn lit(cases: &[(GpuLight, Case)], cloud: bool) -> Option<Vec<Lit>> {
                 bytemuck::cast_slice(&[texel; 2]),
             )
             .create_view(&Default::default());
-        let frame: [[f32; 4]; 5] = [
+        let mut frame = [[0.0f32; 4]; 10];
+        frame[..5].copy_from_slice(&[
             [0.0, 0.0, 1.0, 1.0],
             [-SUN[1], SUN[0], 0.0, 0.0],
             [SUN[0], SUN[1], SUN[2], 1.0],
             [0.0, 0.0, 0.0, 1.0],
             [0.0, 0.0, 0.0, 10.0],
-        ];
+        ]);
         (map, init(bytemuck::cast_slice(&frame), uniform))
     } else {
         helio_frame_api::lighting::sun_transmittance::stand_in(&device)
