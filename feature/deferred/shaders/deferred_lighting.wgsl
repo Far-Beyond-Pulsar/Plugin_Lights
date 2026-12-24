@@ -692,6 +692,15 @@ fn sun_visibility_at(light_idx: u32, sun_seen: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(saturate(sun_seen.rgb), 1.0);
 }
 
+// The indirect light that reaches the back of a thin two-sided surface: the
+// bounced light found behind it (`back`, GI's irradiance / pi about the
+// opposite normal) as far as `weight` says it is known, else the sky's ambient
+// on that side. Light on the front says nothing about it: the leaf hides the
+// one side from the other.
+fn ambient_through(behind: vec3<f32>, back: vec3<f32>, weight: f32) -> vec3<f32> {
+    return mix(behind, back, weight);
+}
+
 fn finish_deferred_lighting(
     clip_xy: vec2<f32>,
     g: DeferredGeometry,
@@ -699,16 +708,23 @@ fn finish_deferred_lighting(
     Lo: vec3<f32>,
 ) -> vec4<f32> {
     let sky_scale = globals.ambient_color.rgb * globals.ambient_intensity;
-    var hemi = surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u) * diffuse_ref;
-
     let gi_word = u32(clip_xy.y) * u32(g.screen_size.x) + u32(clip_xy.x);
     var gi_weight = 0.0;
     var gi = vec3<f32>(0.0);
-    if arrayLength(&gi_irradiance) > 1u && gi_word < arrayLength(&gi_irradiance) {
+    let bounced = arrayLength(&gi_irradiance) > 1u && gi_word < arrayLength(&gi_irradiance);
+    if bounced {
         let gi_val = gi_irradiance[gi_word];
         let ba = unpack2x16float(gi_val.y);
         gi = vec3<f32>(unpack2x16float(gi_val.x), ba.x);
         gi_weight = clamp(ba.y, 0.0, 1.0);
+    }
+    // The sky's light on the front, read once.
+    var open = vec3<f32>(0.0);
+    if gi_weight < 1.0 || globals.debug_mode == 29u {
+        open = surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u);
+    }
+    var hemi = open * diffuse_ref;
+    if bounced {
         if globals.debug_mode == 29u {
             let l = vec3<f32>(0.2126, 0.7152, 0.0722);
             let stops = log2(max(dot(gi * diffuse_ref, l), 1e-6) / max(dot(hemi, l), 1e-6)) * gi_weight;
@@ -728,21 +744,22 @@ fn finish_deferred_lighting(
 
     var sheen_extra = vec3<f32>(0.0);
     if g.has_sheen {
-        let sheen_irradiance = mix(
-            surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u),
-            gi,
-            gi_weight,
-        );
+        let sheen_irradiance = mix(open, gi, gi_weight);
         sheen_extra = bsdf_layers_albedo(g.lit_surface, g.NdV) * sheen_irradiance * g.ao_combined;
     }
 
     var through_ambient = vec3<f32>(0.0);
     if g.two_sided {
         let behind = surface_ambient(g.world_pos - g.eye, -g.N, sky_scale, g.content_space == 0u);
-        let l = vec3<f32>(0.2126, 0.7152, 0.0722);
-        let open = max(dot(surface_ambient(g.world_pos - g.eye, g.N, sky_scale, g.content_space == 0u), l), 1e-6);
-        let seen = mix(1.0, clamp(dot(gi, l) / open, 0.0, 1.0), gi_weight);
-        through_ambient = behind * g.sss_color * seen;
+        // GI's rows behind the frame's (`gi_resolve.wgsl`).
+        var back = vec4<f32>(0.0);
+        let behind_word = gi_word + u32(g.screen_size.x) * u32(g.screen_size.y);
+        if bounced && behind_word < arrayLength(&gi_irradiance) {
+            let word = gi_irradiance[behind_word];
+            let ba = unpack2x16float(word.y);
+            back = vec4<f32>(unpack2x16float(word.x), ba.x, clamp(ba.y, 0.0, 1.0));
+        }
+        through_ambient = ambient_through(behind, back.rgb, back.a) * bsdf_through_reflectance(g.lit_surface, g.NdV);
     }
 
     let ambient_final = hemi + through_ambient;
@@ -1137,7 +1154,7 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
 
     let lit = lit_of(g);
     let body = bsdf_body_reflectance(lit);
-    let diffuse_ref = body - bsdf_through_colour(g.lit_surface);
+    let diffuse_ref = body - lit.through;
 
     var Lo = vec3<f32>(0.0);
     if ENABLE_LIGHTING {
