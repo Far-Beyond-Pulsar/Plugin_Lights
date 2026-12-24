@@ -81,8 +81,11 @@ struct GpuPackParams {
 const PACK_PARAMS_BYTES: u64 = std::mem::size_of::<GpuPackParams>() as u64;
 
 /// Snippets `direct_infinite_pack.wgsl` is built with.
-const PACK_SNIPPETS: [helio_core::shader::ShaderSnippet; 3] = [
+const PACK_SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
     denoise::VISIBILITY_SNIPPET,
+    HASH_SNIPPET,
+    stream::SNIPPET,
+    light_samples::SNIPPET,
     LIGHT_LIST_SNIPPET,
     helio_mesh_api::CANOPY_COVER_SNIPPET,
 ];
@@ -96,6 +99,24 @@ fn storage_buffer(device: &wgpu::Device, label: &str, bytes: u64) -> wgpu::Buffe
             | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     })
+}
+
+/// A texel that says nothing of its light (`DENOISE_VISIBILITY_NONE`; as a
+/// layer of [`DIRECTIONAL_VISIBILITY`], no term), in half floats: 0, 0, 0, -1.
+const NO_VISIBILITY: [u16; 4] = [0, 0, 0, 0xbc00];
+
+/// Writes the one texel of a 1x1 `Rgba16Float` texture.
+fn write_texel(queue: &wgpu::Queue, texture: &wgpu::Texture, texel: [u16; 4]) {
+    queue.write_texture(
+        texture.as_image_copy(),
+        bytemuck::cast_slice(&texel),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8),
+            rows_per_image: Some(1),
+        },
+        texture.size(),
+    );
 }
 
 fn create_d2_array(
@@ -397,6 +418,7 @@ fn pack_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         rows(6),
         rows(7),
         rows(8),
+        rows(9),
     ]
 }
 
@@ -493,13 +515,16 @@ impl InfiniteState {
             budget.max(1),
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
         );
-        let (_, stand_in_array, mut stand_in_layers) = create_d2_array(
+        let (stand_in, stand_in_array, mut stand_in_layers) = create_d2_array(
             device,
             "Direct infinite stand-in",
             [1, 1],
             1,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
         );
+        write_texel(env.queue, &stand_in, NO_VISIBILITY);
         let stand_in_d2 = stand_in_layers.pop().unwrap();
         let pack_uniforms = (0..budget.max(1))
             .map(|_| {
@@ -825,6 +850,7 @@ impl RenderPass for DirectInfinitePass {
                 }
                 // An earlier occluder's term, which the packed layers multiply.
                 builder.read_optional(DIRECTIONAL_VISIBILITY);
+                builder.read_optional(DIRECTIONAL_VISIBILITY_LIGHTS);
                 builder.read_optional(helio_mesh_api::RAY_CANOPY_COVER);
             }
         }
@@ -1079,6 +1105,12 @@ impl RenderPass for DirectInfinitePass {
                                     entry(6, ctx.camera),
                                     entry(7, &cover),
                                     entry(8, &lights),
+                                    entry(
+                                        9,
+                                        ctx.registry
+                                            .buffer_binding(DIRECTIONAL_VISIBILITY_LIGHTS)
+                                            .unwrap_or(&state.no_rows),
+                                    ),
                                 ],
                             },
                         ),
@@ -1270,7 +1302,8 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
             let inner = outer.clone();
             let slot = k as u32;
             let gate: helio_core::MemberGate = Arc::new(move || {
-                gate_slots.load(Ordering::Relaxed) > slot && inner.as_ref().is_none_or(|open| open())
+                gate_slots.load(Ordering::Relaxed) > slot
+                    && inner.as_ref().is_none_or(|open| open())
             });
             build.graph.set_member_gate(Some(gate));
         }
@@ -1358,7 +1391,7 @@ mod tests {
     }
 
     /// The packed layer multiplies what an earlier occluder published for the
-    /// same direction (the impostors' traced shadows), and only for it; and,
+    /// same light (the impostors' traced shadows), and only for it; and,
     /// for a light that casts, the canopy's cover past its distance.
     #[test]
     fn packing_multiplies_an_earlier_occluder_s_term() {
@@ -1396,8 +1429,8 @@ mod tests {
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC;
-        // A zeroed denoiser output reads as fully visible.
-        let (_, _, denoised) = create_d2_array(&device, "denoised", [1, 1], 1, usage);
+        let (filtered, _, denoised) = create_d2_array(&device, "denoised", [1, 1], 1, usage);
+        write_texel(&queue, &filtered, NO_VISIBILITY);
         // One selected light, straight up.
         let selection = storage_buffer(&device, "selection", SELECTION_BYTES);
         queue.write_buffer(&selection, 0, bytemuck::bytes_of(&[1u32, 0, 0, 0]));
@@ -1452,7 +1485,10 @@ mod tests {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let packed = |toward: [f32; 3], cover_from: f32, casts: bool| -> u16 {
+        let prior_lights = storage_buffer(&device, "prior lights", 32);
+        // The packed red and green where an earlier occluder let half the red
+        // and all the green of light-list row `prior_row` through.
+        let packed = |prior_row: u32, cover_from: f32, casts: bool| -> [u16; 2] {
             queue.write_buffer(
                 &params,
                 0,
@@ -1468,23 +1504,10 @@ mod tests {
             light.set_ray_traced_shadows(casts);
             queue.write_buffer(&lights, 0, bytemuck::bytes_of(&light));
             let (prior, prior_view, _) = create_d2_array(&device, "prior", [1, 1], 1, usage);
-            // Half visible towards `toward` (f16: 0.5 = 0x3800, 1 = 0x3c00).
-            let half = |v: f32| match v {
-                v if v == 1.0 => 0x3c00u16,
-                v if v == 0.5 => 0x3800,
-                _ => 0,
-            };
-            let texel = [half(0.5), half(toward[0]), half(toward[1]), half(toward[2])];
-            queue.write_texture(
-                prior.as_image_copy(),
-                bytemuck::cast_slice(&texel),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(8),
-                    rows_per_image: Some(1),
-                },
-                prior.size(),
-            );
+            // (f16: 0.5 = 0x3800, 1 = 0x3c00.)
+            write_texel(&queue, &prior, [0x3800, 0x3c00, 0x3c00, 0x3c00]);
+            let ids = [1u32, 0, 0, 0, prior_row | 0x8000_0000];
+            queue.write_buffer(&prior_lights, 0, bytemuck::bytes_of(&ids));
             let (out, _, out_layers) = create_d2_array(&device, "out", [1, 1], 1, usage);
             let view = wgpu::BindingResource::TextureView;
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1512,6 +1535,7 @@ mod tests {
                     entry(6, &camera),
                     entry(7, &canopy),
                     entry(8, &lights),
+                    entry(9, &prior_lights),
                 ],
             });
             let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1545,14 +1569,15 @@ mod tests {
                 .map_async(wgpu::MapMode::Read, |r| r.unwrap());
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             let bytes = staging.slice(..).get_mapped_range().unwrap();
-            u16::from_le_bytes([bytes[0], bytes[1]])
+            [0, 2].map(|at| u16::from_le_bytes([bytes[at], bytes[at + 1]]))
         };
-        let (up, east) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
-        assert_eq!(packed(up, -1.0, true), 0x3800, "the same sun: multiplied");
-        assert_eq!(packed(east, -1.0, true), 0x3c00, "another: ignored");
+        const LIT: [u16; 2] = [0x3c00; 2];
+        // The selected light is row 0.
+        assert_eq!(packed(0, -1.0, true), [0x3800, 0x3c00], "its own colour");
+        assert_eq!(packed(1, -1.0, true), LIT, "another light's: ignored");
         // 1 - 0.8 = 0.2 under a full canopy (f16: 0x3266).
-        assert_eq!(packed(east, 0.0, true), 0x3266, "covered everywhere");
-        assert_eq!(packed(east, 100.0, true), 0x3c00, "nearer than the cover");
-        assert_eq!(packed(east, 0.0, false), 0x3c00, "a light that casts none");
+        assert_eq!(packed(1, 0.0, true), [0x3266; 2], "covered everywhere");
+        assert_eq!(packed(1, 100.0, true), LIT, "nearer than the cover");
+        assert_eq!(packed(1, 0.0, false), LIT, "a light that casts none");
     }
 }

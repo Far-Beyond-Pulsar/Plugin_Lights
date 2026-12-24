@@ -512,13 +512,77 @@ fn the_reused_estimate_is_the_plain_one() {
     check("still scene", &measured, &reference);
 }
 
-/// The texels' confidences and whether each was lit (diffuse Y).
-fn confidences(signals: &[Vec<f32>; 4]) -> Vec<(f32, bool)> {
-    signals[0]
-        .chunks(4)
-        .zip(signals[1].chunks(4))
-        .map(|(d0, d1)| (d1[3], d0[0] > 0.0))
-        .collect()
+/// The texels' confidences (the specular signal's: the diffuse one tells its
+/// light's change).
+fn confidences(signals: &[Vec<f32>; 4]) -> Vec<f32> {
+    signals[3].chunks(4).map(|t| t[3]).collect()
+}
+
+/// The light arriving at the texels (diffuse Y) and its change since the last
+/// frame, each summed over them.
+fn arriving_and_change(signals: &[Vec<f32>; 4]) -> (f64, f64) {
+    let sum = |signal: &Vec<f32>, at: usize| signal.chunks(4).map(|t| f64::from(t[at])).sum();
+    (sum(&signals[0], 0), sum(&signals[1], 3))
+}
+
+/// The reservoirs tell by how much the light changed (`Signal::change`): not
+/// at all while it stays, by what is new when it grows, dims or moves away, and
+/// all of it when it goes out.
+#[test]
+fn the_change_of_the_light_is_told() {
+    let at = Vec3::new(1.2, 2.0, 0.8);
+    let mut entity = None;
+    let Some(mut run) = Run::new(true, |world| {
+        room(world);
+        entity = Some(light(world, rect_light(at, 20.0)));
+    }) else {
+        return;
+    };
+    run.ready();
+    // The room's light, a mean over the frames it stands still in, and the
+    // most those frames told it changed by.
+    let settle = |run: &mut Run| {
+        for _ in 0..BATCH {
+            run.frame();
+        }
+        let (mut sum, mut told) = (0.0, 0.0f64);
+        for _ in 0..BATCH {
+            run.frame();
+            let (light, change) = arriving_and_change(&run.signals().unwrap());
+            sum += light;
+            told = told.max(change.abs());
+        }
+        (sum / BATCH as f64, told)
+    };
+    // One frame's reservoirs know the room's light to a few percent, and what
+    // they tell of a change is as good.
+    const NOISE: f64 = 0.03;
+    let (mut before, still) = settle(&mut run);
+    assert_eq!(still, 0.0, "a light that stays changes by nothing");
+    for (what, to, intensity) in [
+        ("grows", at, 24.0),
+        ("dims", at, 15.0),
+        ("moves", at + Vec3::new(-0.2, 0.1, 0.2), 15.0),
+        ("goes out", at, 0.0),
+    ] {
+        run.scene.world.insert(
+            entity.unwrap(),
+            LightComponent::from(LightRow::from(rect_light(to, intensity))),
+        );
+        run.frame();
+        let (_, change) = arriving_and_change(&run.signals().unwrap());
+        let after = if intensity > 0.0 {
+            settle(&mut run).0
+        } else {
+            0.0
+        };
+        eprintln!("a light that {what}: {before:.2} to {after:.2}, told {change:.2}");
+        assert!(
+            (change - (after - before)).abs() < NOISE * before,
+            "{what}: {before} to {after}, told {change}"
+        );
+        before = after;
+    }
 }
 
 #[test]
@@ -548,7 +612,7 @@ fn a_light_switched_off_leaves_no_light() {
     let dropped = before
         .iter()
         .zip(&after)
-        .filter(|(was, (c, _))| **was && *c == 0.0)
+        .filter(|(was, c)| **was && **c == 0.0)
         .count();
     eprintln!("{dropped} of {kept} reservoirs read their light gone");
     assert_eq!(dropped, kept);
@@ -622,35 +686,19 @@ fn infinite_lights_order_brightest_first_and_write_disc_visibility_array() {
     // Brightest sun (`ids_ref[1]`) is layer 0, dimmer sun (`ids_ref[0]`) is layer 1.
     assert_eq!(ids[4] & 0x0fff_ffff, ids_ref[1]);
     assert_eq!(ids[5] & 0x0fff_ffff, ids_ref[0]);
-    // Verify layer 0 carries bright_dir's `toward` (`-bright_dir`), occluded + unoccluded pixels.
-    let expected0 = -bright_dir;
+    // Each holds a term, the brightest sun's with and without an occluder.
     let lit0 = layers[0].chunks(4).filter(|t| t[0] > 0.9).count();
     let shadowed0 = layers[0].chunks(4).filter(|t| t[0] < 0.2).count();
     assert!(
         lit0 > 100 && shadowed0 > 10,
         "layer 0 lit={lit0} shadowed={shadowed0}"
     );
-    let dir0 = layers[0]
-        .chunks(4)
-        .find(|t| t[0] > 0.9)
-        .expect("lit texel in layer 0");
-    assert!(
-        (Vec3::new(dir0[1], dir0[2], dir0[3]) - expected0).length() < 0.02,
-        "layer 0 dir mismatch: got {:?}, expected {:?}",
-        &dir0[1..4],
-        expected0
-    );
-    let expected1 = -dim_dir;
-    let dir1 = layers[1]
-        .chunks(4)
-        .find(|t| t[0] > 0.9)
-        .expect("lit texel in layer 1");
-    assert!(
-        (Vec3::new(dir1[1], dir1[2], dir1[3]) - expected1).length() < 0.02,
-        "layer 1 dir mismatch: got {:?}, expected {:?}",
-        &dir1[1..4],
-        expected1
-    );
+    for (k, layer) in layers.iter().enumerate() {
+        assert!(
+            layer.chunks(4).all(|t| t[3] == 1.0),
+            "layer {k} holds no term somewhere"
+        );
+    }
 }
 
 #[test]
@@ -877,8 +925,13 @@ fn the_closed_form_lights_the_sun_as_the_resampled_composite_does() {
 }
 
 /// A kind that draws no shadow map (terrain) and answers rays without ray
-/// queries: it stops every occlusion ray that starts at x < 0.
-struct SoftwareTracedKind;
+/// queries: of every occlusion ray that starts at x < 0 it lets `through` pass,
+/// per channel.
+struct SoftwareTracedKind {
+    through: [f32; 3],
+}
+
+const OPAQUE_KIND: SoftwareTracedKind = SoftwareTracedKind { through: [0.0; 3] };
 
 const SOFTWARE_TRACER_WGSL: &str = "
 //!use frame_ray_stream
@@ -886,10 +939,10 @@ const SOFTWARE_TRACER_WGSL: &str = "
 @group(0) @binding(1) var<storage, read> rays: array<SceneRay>;
 @group(0) @binding(2) var<storage, read_write> hits: array<SceneHit>;
 @compute @workgroup_size(64)
-fn stop_the_left_half(@builtin(global_invocation_id) id: vec3<u32>) {
+fn cover_the_left_half(@builtin(global_invocation_id) id: vec3<u32>) {
     let row = ray_stream_row(id);
     if row >= header.count || rays[row].t_max <= 0.0 || rays[row].origin.x >= 0.0 { return; }
-    hits[row] = scene_occlusion_at(hits[row], vec3<f32>(0.0), 5.0);
+    hits[row] = scene_occlusion_at(hits[row], THROUGH, 5.0);
 }
 ";
 
@@ -899,12 +952,13 @@ impl helio_feature_api::Feature for SoftwareTracedKind {
     }
 
     fn register(&self, registrar: &mut helio_feature_api::FeatureRegistrar<'_>) {
+        let through = self.through;
         registrar.ray_tracer(Tracer {
             name: "software_traced_kind",
             supported: Arc::new(|_| true),
-            trace: Arc::new(|build, stream, _| {
+            trace: Arc::new(move |build, stream, _| {
                 if stream.class == RayClass::Occlusion {
-                    let pass = SoftwareTracerPass::new(build.env.device, *stream);
+                    let pass = SoftwareTracerPass::new(build.env.device, *stream, through);
                     build.graph.add_pass(Box::new(pass));
                 }
                 Ok(())
@@ -923,7 +977,10 @@ struct SoftwareTracerPass {
 }
 
 impl SoftwareTracerPass {
-    fn new(device: &wgpu::Device, stream: Stream) -> Self {
+    fn new(device: &wgpu::Device, stream: Stream, through: [f32; 3]) -> Self {
+        let [r, g, b] = through;
+        let source =
+            format!("{SOFTWARE_TRACER_WGSL}const THROUGH = vec3<f32>({r:?}, {g:?}, {b:?});\n");
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Software tracer"),
             entries: &[0, 1, 2].map(|binding| wgpu::BindGroupLayoutEntry {
@@ -942,7 +999,7 @@ impl SoftwareTracerPass {
         let module = helio_core::shader::module_with(
             device,
             "Software tracer",
-            SOFTWARE_TRACER_WGSL,
+            source.as_str(),
             &[helio_frame_api::rays::stream::SNIPPET],
         );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -956,7 +1013,7 @@ impl SoftwareTracerPass {
                 label: Some("Software tracer"),
                 layout: Some(&pipeline_layout),
                 module: &module,
-                entry_point: Some("stop_the_left_half"),
+                entry_point: Some("cover_the_left_half"),
                 compilation_options: Default::default(),
                 cache: None,
             },
@@ -1054,7 +1111,7 @@ fn without_ray_queries_a_software_traced_kind_shadows_the_sun() {
             }
         })
     };
-    let traced = helio_feature_api::FeatureSet::new().with(SoftwareTracedKind);
+    let traced = helio_feature_api::FeatureSet::new().with(OPAQUE_KIND);
     // The floor beside the box, left and right of x = 0: the image's columns
     // away from its middle.
     let halves = |pixels: &[[u8; 4]]| {
@@ -1095,6 +1152,58 @@ fn without_ray_queries_a_software_traced_kind_shadows_the_sun() {
     );
 }
 
+/// The sun through coloured glass lights what is behind it in the glass's
+/// colour: the visibility keeps it through the filter, and the picture shows
+/// it. (A scalar visibility made it grey, of the glass's luminance.)
+#[test]
+fn the_sun_through_coloured_glass_keeps_its_colour() {
+    const GLASS: [f32; 3] = [0.8, 0.2, 0.05];
+    let glass = SoftwareTracedKind { through: GLASS };
+    let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
+        .with_hardware_ray_queries(false);
+    let kinds = helio_feature_api::FeatureSet::new().with(glass);
+    let Some(mut run) = Run::with_features(config, &kinds, |world| {
+        room(world);
+        let toward = Vec3::new(-0.35, -1.0, 0.15).normalize();
+        light(world, directional_sun(toward, 2.0, 0.01));
+    }) else {
+        return;
+    };
+    let picture = sunlit_image(&mut run);
+    let (_, layers) = run.directional_visibility().expect("the sun is traced");
+    let side = (layers[0].len() / 4).isqrt();
+    // The floor left of the glass's edge and clear of the box.
+    let behind: Vec<&[f32]> = layers[0]
+        .chunks(4)
+        .enumerate()
+        .filter(|(i, _)| i / side >= side * 3 / 4 && (side / 8..side * 3 / 8).contains(&(i % side)))
+        .map(|(_, t)| t)
+        .collect();
+    let mean = [0, 1, 2].map(|c| behind.iter().map(|t| t[c]).sum::<f32>() / behind.len() as f32);
+    let shown = [0, 1, 2].map(|c| {
+        let texels = picture.iter().enumerate();
+        texels
+            .filter(|(i, _)| {
+                let side = SIZE as usize;
+                let (x, y) = (i % side, i / side);
+                y >= side * 3 / 4 && (side / 8..side * 3 / 8).contains(&x)
+            })
+            .map(|(_, p)| u32::from(p[c]))
+            .sum::<u32>()
+    });
+    eprintln!("behind the glass: visibility {mean:.3?}, picture {shown:?}");
+    for c in 0..3 {
+        assert!(
+            (mean[c] - GLASS[c]).abs() < 0.01,
+            "the glass lets {GLASS:?} through, the sun's visibility holds {mean:?}"
+        );
+    }
+    assert!(
+        shown[0] > 2 * shown[1] && shown[1] > shown[2],
+        "the floor behind red glass is not red: {shown:?}"
+    );
+}
+
 /// With the sun in its shadow maps, on a device with ray queries, the direct
 /// pass's own visibility holds the maps' shadow: of a box no acceleration
 /// structure was built for, so nothing but the maps can know of it. A kind
@@ -1107,7 +1216,7 @@ fn the_sun_in_shadow_maps_is_shadowed_by_the_maps_and_by_what_draws_none() {
             sun_mode: helio_light_api::SunMode::Maps,
             ..Default::default()
         });
-    let traced = helio_feature_api::FeatureSet::new().with(SoftwareTracedKind);
+    let traced = helio_feature_api::FeatureSet::new().with(OPAQUE_KIND);
     let Some(mut run) = Run::with_features(config, &traced, |world| {
         room(world);
         // The box's shadow falls to the right.
@@ -1159,7 +1268,7 @@ fn the_sun_in_shadow_maps_is_shadowed_by_the_maps_and_by_what_draws_none() {
 /// resampled tier (no ray queries) it marches none, as that tier.
 #[test]
 fn the_chosen_closed_form_marches_a_traced_sun_s_contact_shadow() {
-    let traced = helio_feature_api::FeatureSet::new().with(SoftwareTracedKind);
+    let traced = helio_feature_api::FeatureSet::new().with(OPAQUE_KIND);
     // The texels the light's contact shadow darkens and brightens.
     let changed = |chosen: bool| -> Option<(u32, u32)> {
         let image = |contact: bool| -> Option<Vec<[u8; 4]>> {
@@ -1633,5 +1742,242 @@ fn half(bits: u16) -> f32 {
         -value
     } else {
         value
+    }
+}
+
+/// A kind that lacquers what is drawn before it: a clear coat of full strength
+/// and [`LACQUER_ROUGHNESS`] in the G-buffer's surface extensions.
+struct Lacquer;
+
+const LACQUER_ROUGHNESS: f32 = 0.15;
+
+const LACQUER_WGSL: &str = "
+//!use frame_surface
+override ROUGHNESS: f32;
+struct Extensions {
+    @location(0) sss: vec4<f32>,
+    @location(1) extra: vec4<f32>,
+}
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+@fragment
+fn fs() -> Extensions {
+    return Extensions(vec4<f32>(1.0, 0.0, 0.0, ROUGHNESS), vec4<f32>(0.0, 0.0, 0.0, f32(SURFACE_FLAG_CLEARCOAT)));
+}
+";
+
+const LACQUERED: [&str; 2] = [
+    helio_frame_api::gbuffer::SSS,
+    helio_frame_api::gbuffer::EXTRA,
+];
+
+impl helio_feature_api::Feature for Lacquer {
+    fn id(&self) -> &'static str {
+        "test.lacquer"
+    }
+
+    fn register(&self, registrar: &mut helio_feature_api::FeatureRegistrar<'_>) {
+        use helio_frame_api::FrameNode;
+        registrar.node(
+            helio_feature_api::pass_node("lacquer", "Lacquer", "Test", "A clear coat.", |build| {
+                let pass = LacquerPass::new(build.env.device);
+                build.graph.add_pass(Box::new(pass));
+                Ok(())
+            })
+            .drawer(helio_frame_api::Phase::GBuffer, 1000),
+        );
+    }
+}
+
+struct LacquerPass {
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl LacquerPass {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = helio_core::shader::module_with(
+            device,
+            "Lacquer",
+            LACQUER_WGSL,
+            &[helio_frame_api::gbuffer::SURFACE_SNIPPET],
+        );
+        let targets = [
+            helio_frame_api::gbuffer::SSS_FORMAT,
+            helio_frame_api::gbuffer::EXTRA_FORMAT,
+        ]
+        .map(|format| Some(format.to_wgpu().into()));
+        #[allow(clippy::disallowed_methods)] // a test's one-off pipeline, not a pass's
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Lacquer"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("ROUGHNESS", f64::from(LACQUER_ROUGHNESS))],
+                    ..Default::default()
+                },
+                targets: &targets,
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { pipeline }
+    }
+}
+
+impl helio_core::RenderPass for LacquerPass {
+    fn name(&self) -> &'static str {
+        "Lacquer"
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        &LACQUERED
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        &LACQUERED
+    }
+
+    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
+        for name in LACQUERED {
+            builder.read(name);
+        }
+    }
+
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        _target: &'a wgpu::TextureView,
+        _depth: &'a wgpu::TextureView,
+        _resources: &'a helio_core::ResourceRegistry<'a>,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        None
+    }
+
+    fn execute(&mut self, ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
+        let views = LACQUERED.map(|name| {
+            ctx.registry
+                .texture_view(helio_core::ResourceKey::new(name))
+                .expect("the G-buffer's extensions")
+        });
+        let attachments = views.map(|view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        });
+        let mut cmds = ctx.graphics_cmds();
+        let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Lacquer"),
+            color_attachments: &attachments,
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.draw(0..3, 0..1);
+        Ok(())
+    }
+}
+
+/// A lacquered floor shows each lamp above it as a highlight of its own, where
+/// a mirror would show the lamp, as bright as the closed form's: the coat is
+/// lit by the light sample, not by the mean direction of all the lamps' light
+/// (which put one highlight between two of them).
+#[test]
+fn a_clear_coat_shows_each_lamp_where_it_is() {
+    // Either side of the view's plane, far enough apart to tell on the image.
+    let lamps = [Vec3::new(-1.3, 1.5, 0.0), Vec3::new(1.3, 1.5, 0.0)];
+    let image = |quality, coated: bool| -> Option<Vec<[u8; 4]>> {
+        let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
+            DirectSettings {
+                enabled: true,
+                quality,
+                block: 1,
+                ..Default::default()
+            },
+        );
+        let mut extra = helio_feature_api::FeatureSet::new();
+        if coated {
+            extra = extra.with(Lacquer);
+        }
+        let mut run = Run::with_features(config, &extra, |world| {
+            floor(world);
+            for lamp in lamps {
+                light(world, sphere_light(lamp, 0.15, 6.0, [1.0; 3]));
+            }
+        })?;
+        if quality == helio_light_api::DirectQuality::Resampled {
+            run.ready();
+        }
+        let start = Instant::now();
+        while mean_luma(read_rgba8(&run.device, &run.queue, &run.target_tex).iter()) == 0.0 {
+            assert!(start.elapsed() < GUARD, "the floor was never drawn");
+            run.frame();
+        }
+        for _ in 0..64 {
+            run.frame();
+        }
+        Some(read_rgba8(&run.device, &run.queue, &run.target_tex))
+    };
+    // The floor's top is y = 0: the eye's line to a lamp's mirror image.
+    let eye = Vec3::new(0.0, 5.0, 4.0);
+    let cam = camera();
+    let at = |world: Vec3| -> [i32; 2] {
+        let clip = cam.proj * cam.rotation * (world - eye).extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        [
+            ((ndc.x * 0.5 + 0.5) * SIZE as f32) as i32,
+            ((0.5 - ndc.y * 0.5) * SIZE as f32) as i32,
+        ]
+    };
+    let highlight = |lamp: Vec3| {
+        let image = Vec3::new(lamp.x, -lamp.y, lamp.z);
+        at(eye + (image - eye) * (eye.y / (eye.y - image.y)))
+    };
+    let [left, right] = lamps.map(highlight);
+    let between = [(left[0] + right[0]) / 2, (left[1] + right[1]) / 2];
+    // The mean of the 3x3 pixels about each.
+    let luma = |pixels: &[[u8; 4]], p: [i32; 2]| {
+        let mut block = Vec::new();
+        for y in p[1] - 1..=p[1] + 1 {
+            for x in p[0] - 1..=p[0] + 1 {
+                block.push(pixels[(y * SIZE as i32 + x) as usize]);
+            }
+        }
+        mean_luma(block.iter())
+    };
+    let Some(resampled) = image(helio_light_api::DirectQuality::Resampled, true) else {
+        return;
+    };
+    let plain = image(helio_light_api::DirectQuality::Resampled, false).unwrap();
+    let closed = image(helio_light_api::DirectQuality::Analytic, true).unwrap();
+    let at_points = |pixels: &[[u8; 4]]| [left, between, right].map(|p| luma(pixels, p));
+    let (r, p, c) = (at_points(&resampled), at_points(&plain), at_points(&closed));
+    eprintln!("left lamp, between, right lamp: {r:.1?}, uncoated {p:.1?}, closed form {c:.1?}");
+    for k in [0, 2] {
+        assert!(r[k] < 240.0, "the exposure tells nothing: {r:.1?}");
+        assert!(
+            r[k] - p[k] > 4.0 * (r[1] - p[1]).max(1.0),
+            "the coat's highlight is not at its lamp: {r:.1?}, uncoated {p:.1?}"
+        );
+        assert!(
+            (r[k] / c[k] - 1.0).abs() < 0.1,
+            "the coat's highlight is not the closed form's: {r:.1?} against {c:.1?}"
+        );
     }
 }

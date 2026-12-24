@@ -81,6 +81,10 @@ pub use sun_occlusion::*;
 pub mod host_rows;
 
 #[cfg(feature = "gpu")]
+mod forward_lamps;
+#[cfg(feature = "gpu")]
+pub use forward_lamps::{BoundLamps, ForwardLampModel, ForwardLamps};
+#[cfg(feature = "gpu")]
 mod forward_shadows;
 #[cfg(feature = "gpu")]
 pub use forward_shadows::*;

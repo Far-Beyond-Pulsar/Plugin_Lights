@@ -914,7 +914,7 @@ fn spread_lights(count: u32) -> (Vec<GpuLight>, [Vec3; 8]) {
     let scale = 1000.0 / count as f32;
     let mut lights = Vec::with_capacity(count as usize);
     for i in 0..count {
-        let r = |k: u32| uniform01(i.wrapping_mul(0x9e37_79b9) ^ (k * 0x85eb_ca6b));
+        let r = |k: u32| uniform01(i.wrapping_mul(0x9e37_79b9) ^ k.wrapping_mul(0x85eb_ca6b));
         let kind = r(1);
         let colour = Vec3::new(1.0, 0.7 + 0.3 * r(2), 0.4 + 0.5 * r(3));
         let light = if kind < 0.02 {

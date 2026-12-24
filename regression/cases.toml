@@ -9,7 +9,7 @@
 # folder, {repo} the checkout, {plugin} this plugin's folder. The captures
 # render at a fixed 1/60 s step counted from the first frame with no pipeline
 # compile in flight (`helio_capture::SurfaceCapture`); the city and its lights
-# are seeded and written once, the camera still.
+# are seeded and written once, the camera still but in `lights_moving`.
 
 [[case]]
 name = "lights_many_path_traced_1k"
@@ -222,6 +222,59 @@ prefix = "[timings] DeferredLight "
 report_only = true
 
 [[case]]
+name = "lights_moving_path_traced"
+guards = """
+The reference `lights_moving` is measured against: the city held as it is at
+the frame that case captures (`HELIO_MOVE_AT`), the camera and every driving
+lamp where they are then, summed by the reference path tracer over 2400 frames
+at one bounce (`max_depth` 1: direct light)."""
+exe = "light_benchmark"
+package = "lights-examples"
+reference_only = true
+runs = 1
+timeout_s = 2400
+env = { HELIO_LIGHT_COUNT = "10000", HELIO_MOVE_AT = "150", HELIO_WINDOW_WIDTH = "2560", HELIO_WINDOW_HEIGHT = "1440", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "2400" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f.png"
+
+[[case]]
+name = "lights_moving"
+guards = """
+Normal play: the camera flies up a street of the 10,000-light city at 20 m/s
+looking from side to side, every fourth lamp drives along its street at 14 m/s
+(`HELIO_MOVE=1`), 1440p resolved over time from the quality scale
+(`HELIO_TSR=quality`). One frame of it, 2.5 s in, against its stored image and
+against the path tracer's image of that same instant. Every still case passes
+with light that lags what it lights: this one catches a lamp's light trailing
+behind it, history smeared by the camera or by its jitter, and (reported) what
+a moving frame costs."""
+exe = "light_benchmark"
+package = "lights-examples"
+timeout_s = 900
+env = { HELIO_DEBUG_MODE = "250", HELIO_LIGHT_COUNT = "10000", HELIO_MOVE = "1", HELIO_TSR = "quality", HELIO_WINDOW_WIDTH = "2560", HELIO_WINDOW_HEIGHT = "1440", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "150", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f.png"
+
+[[case.metric]]
+type = "path_traced"
+id = "lit_pt"
+frames = "f.png"
+reference = "lights_moving_path_traced"
+max = { mre = 0.12 }
+
+[[case.metric]]
+type = "log"
+id = "gpu_graphics_ms"
+prefix = "[timings] __graph_graphics "
+report_only = true
+
+[[case]]
 name = "sun_penumbra_path_traced"
 guards = """
 Reference path-traced ground truth for `sun_penumbra`: one directional disc
@@ -233,7 +286,7 @@ package = "lights-examples"
 reference_only = true
 runs = 1
 timeout_s = 900
-env = { HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "1200" }
+env = { HELIO_WINDOW_WIDTH = "960", HELIO_WINDOW_HEIGHT = "640", HELIO_DEBUG_MODE = "62", HELIO_REFERENCE_MAX_DEPTH = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "1200" }
 
 [[case.metric]]
 type = "image"
@@ -250,7 +303,7 @@ elevated far blocker (`2 * d * tan(alpha)`), composited against
 exe = "sun_penumbra"
 package = "lights-examples"
 timeout_s = 300
-env = { HELIO_DEBUG_MODE = "250", HELIO_DIRECT_ENABLED = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8" }
+env = { HELIO_WINDOW_WIDTH = "960", HELIO_WINDOW_HEIGHT = "640", HELIO_DEBUG_MODE = "250", HELIO_DIRECT_ENABLED = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8" }
 
 [[case.metric]]
 type = "image"
@@ -391,7 +444,7 @@ exe = "sun_penumbra"
 package = "lights-examples"
 gate = false
 timeout_s = 300
-env = { HELIO_DEBUG_MODE = "250", HELIO_DIRECT_ENABLED = "0", HELIO_GLASS = "1", HELIO_GLASS_THICKNESS = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8" }
+env = { HELIO_WINDOW_WIDTH = "960", HELIO_WINDOW_HEIGHT = "640", HELIO_DEBUG_MODE = "250", HELIO_DIRECT_ENABLED = "0", HELIO_GLASS = "1", HELIO_GLASS_THICKNESS = "1", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8" }
 
 [[case.metric]]
 type = "image"

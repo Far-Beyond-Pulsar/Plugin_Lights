@@ -78,20 +78,6 @@ test = "crates/core/engine_class_derive/tests/gpu_mirror_derive.rs (without_gpu_
 status = "verified"
 
 [[schema]]
-type = "EmitterDiskPropsGpuMirror"
-path = "lights_component::light::sub_props::emitter_disk::EmitterDiskPropsGpuMirror"
-buffers = []
-clears_on_remove = true
-releases_var_len = false
-registered = false
-writer = "none: the generated companion uploads a GPU row only for an #[engine_class(gpu_rows)] class (Phase 4); no engine class opts in"
-owner = "lights_component::light::sub_props::emitter_disk"
-disposition = "keep as a CPU mapping type (LightComponent's derived LightSourceRow is built from its mirror); nothing is uploaded"
-target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
-test = "crates/core/engine_class_derive/tests/gpu_mirror_derive.rs (without_gpu_rows_the_companion_uploads_nothing)"
-status = "verified"
-
-[[schema]]
 type = "GeneralLightPropsGpuMirror"
 path = "lights_component::light::sub_props::general::GeneralLightPropsGpuMirror"
 buffers = []
@@ -162,7 +148,7 @@ status = "verified"
 [[buffer]]
 key = "scene_lights"
 producers = ["LightComponent"]
-consumers = ["helio-pass-corona", "helio-pass-deferred-light", "helio-pass-flare", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-light-cull", "helio-pass-light-sampler", "helio-pass-neural-fluids", "helio-pass-neural-fog", "helio-pass-shadow-matrix", "helio-pass-transparent", "helio-pass-vg-shade", "helio-pass-volumetric-fog", "helio-pass-water-sim"]
+consumers = ["helio-pass-corona", "helio-pass-deferred-light", "helio-pass-flare", "helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-impostor", "helio-pass-light-cull", "helio-pass-light-direct", "helio-pass-light-sampler", "helio-pass-neural-fluids", "helio-pass-shadow-matrix", "helio-pass-transparent", "helio-pass-vg-shade", "helio-pass-volumetric-fog", "helio-pass-water-sim"]
 owner = "helio-scene-derivations scene join (execution output)"
 disposition = "keep: light rows are joined on the GPU from LightSourceRow and the owner transform/visibility; shadow-matrix assigns atlas slots in them (Phase 2)"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -204,7 +190,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-shadow-matrix"
 in_default_graph = false
-reads = ["builtin_mesh_index", "builtin_mesh_vertex", "directional_lights", "materials", "scene_lights"]
+reads = ["scene_lights"]
 owner = "helio-presets (mapping); helio-pass-shadow-matrix (algorithm)"
 disposition = "keep: reads scene_lights, the scene join's output from each LightComponent's derived LightSourceRow and its owner transform (Phases 2 and 4)"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
@@ -299,7 +285,7 @@ status = "unverified"
 [[pass]]
 crate = "helio-pass-light-direct"
 in_default_graph = false
-reads = ["directional_lights"]
+reads = ["directional_lights", "scene_lights"]
 owner = "helio-pass-light-direct"
 disposition = "keep: direct light from every local light and emitter over the frame's light contract (ReSTIR DI)"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
