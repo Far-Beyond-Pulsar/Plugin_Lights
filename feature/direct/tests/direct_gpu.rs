@@ -511,13 +511,77 @@ fn the_reused_estimate_is_the_plain_one() {
     check("still scene", &measured, &reference);
 }
 
-/// The texels' confidences and whether each was lit (diffuse Y).
-fn confidences(signals: &[Vec<f32>; 4]) -> Vec<(f32, bool)> {
-    signals[0]
-        .chunks(4)
-        .zip(signals[1].chunks(4))
-        .map(|(d0, d1)| (d1[3], d0[0] > 0.0))
-        .collect()
+/// The texels' confidences (the specular signal's: the diffuse one tells its
+/// light's change).
+fn confidences(signals: &[Vec<f32>; 4]) -> Vec<f32> {
+    signals[3].chunks(4).map(|t| t[3]).collect()
+}
+
+/// The light arriving at the texels (diffuse Y) and its change since the last
+/// frame, each summed over them.
+fn arriving_and_change(signals: &[Vec<f32>; 4]) -> (f64, f64) {
+    let sum = |signal: &Vec<f32>, at: usize| signal.chunks(4).map(|t| f64::from(t[at])).sum();
+    (sum(&signals[0], 0), sum(&signals[1], 3))
+}
+
+/// The reservoirs tell by how much the light changed (`Signal::change`): not
+/// at all while it stays, by what is new when it grows, dims or moves away, and
+/// all of it when it goes out.
+#[test]
+fn the_change_of_the_light_is_told() {
+    let at = Vec3::new(1.2, 2.0, 0.8);
+    let mut entity = None;
+    let Some(mut run) = Run::new(true, |world| {
+        room(world);
+        entity = Some(light(world, rect_light(at, 20.0)));
+    }) else {
+        return;
+    };
+    run.ready();
+    // The room's light, a mean over the frames it stands still in, and the
+    // most those frames told it changed by.
+    let settle = |run: &mut Run| {
+        for _ in 0..BATCH {
+            run.frame();
+        }
+        let (mut sum, mut told) = (0.0, 0.0f64);
+        for _ in 0..BATCH {
+            run.frame();
+            let (light, change) = arriving_and_change(&run.signals().unwrap());
+            sum += light;
+            told = told.max(change.abs());
+        }
+        (sum / BATCH as f64, told)
+    };
+    // One frame's reservoirs know the room's light to a few percent, and what
+    // they tell of a change is as good.
+    const NOISE: f64 = 0.03;
+    let (mut before, still) = settle(&mut run);
+    assert_eq!(still, 0.0, "a light that stays changes by nothing");
+    for (what, to, intensity) in [
+        ("grows", at, 24.0),
+        ("dims", at, 15.0),
+        ("moves", at + Vec3::new(-0.2, 0.1, 0.2), 15.0),
+        ("goes out", at, 0.0),
+    ] {
+        run.scene.world.insert(
+            entity.unwrap(),
+            LightComponent::from(LightRow::from(rect_light(to, intensity))),
+        );
+        run.frame();
+        let (_, change) = arriving_and_change(&run.signals().unwrap());
+        let after = if intensity > 0.0 {
+            settle(&mut run).0
+        } else {
+            0.0
+        };
+        eprintln!("a light that {what}: {before:.2} to {after:.2}, told {change:.2}");
+        assert!(
+            (change - (after - before)).abs() < NOISE * before,
+            "{what}: {before} to {after}, told {change}"
+        );
+        before = after;
+    }
 }
 
 #[test]
@@ -547,7 +611,7 @@ fn a_light_switched_off_leaves_no_light() {
     let dropped = before
         .iter()
         .zip(&after)
-        .filter(|(was, (c, _))| **was && *c == 0.0)
+        .filter(|(was, c)| **was && **c == 0.0)
         .count();
     eprintln!("{dropped} of {kept} reservoirs read their light gone");
     assert_eq!(dropped, kept);

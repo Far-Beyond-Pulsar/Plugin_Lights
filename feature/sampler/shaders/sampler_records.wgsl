@@ -11,8 +11,8 @@
 // stable while the light lives), for the frame's light tree. Written on a
 // frame the light list or the frame's origin changed; each row's record is
 // compared with the one it replaces (moved by the origin move) and listed
-// when it changed, the set flagged when a light appeared, left, or turned
-// between local and directional.
+// when it changed (what a change means to the tree, a refit or a build, the
+// tree judges).
 
 // `rows`: the light list's rows. `sampler`: this sampler's number.
 // `moved`: 1 on an origin move, `delta` its shift of frame positions.
@@ -38,7 +38,7 @@ struct InfiniteCandidate {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> lights: array<GpuLight>;
 @group(0) @binding(2) var<storage, read_write> records: array<LightRecord>;
-// How many changed, whether the set changed, then the changed rows.
+// How many changed, then zeros, then the changed rows (after the header).
 @group(0) @binding(3) var<storage, read_write> changes: array<atomic<u32>>;
 // `met[0]`: lights a ray can meet; `met[1]`: tracked infinite candidates;
 // `met[2]`: live local lights; `met[3]`: live directional lights.
@@ -133,12 +133,6 @@ fn light_records(@builtin(global_invocation_id) id: vec3<u32>) {
     var emitted = false;
     if !same {
         emitted = true;
-        let lived = held.power > 0.0;
-        let lives = fresh.power > 0.0;
-        let turned = (held.info ^ fresh.info) & LIGHT_RECORD_INFINITE;
-        if lived != lives || turned != 0u {
-            atomicStore(&changes[1], 1u);
-        }
         let at = atomicAdd(&changes[0], 1u);
         atomicStore(&changes[4u + at], row);
     }

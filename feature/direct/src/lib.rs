@@ -29,6 +29,11 @@
 //! 4. [`Stage::Shade`]: shades the diffuse and specular denoiser signals from
 //!    `direct_exact`.
 //!
+//! `direct_temporal` and `direct_combine` run twice (`DIRECT_LAYERS`): without
+//! the BSDF's sheen and clear coat for every texel whose surfaces have none,
+//! and with them, dispatched indirectly, for the rest. Their code costs time
+//! where no surface uses it.
+//!
 //! **What scales with what.** Between stages, a traced texel transfers only
 //! `2 + 2k` occlusion rays and 1 `"at"` row (`direct_exact`: 64 bytes/texel)
 //! regardless of `C` (`4, 8, 16`); candidates and resampling work stay in
@@ -109,9 +114,10 @@ const STATE: &str = "direct_state";
 const PICKS: &str = "direct_picks";
 const RESERVOIRS: &str = "direct_reservoirs";
 
-/// The direct pass's diffuse signal (irradiance, with a confidence).
+/// The direct pass's diffuse signal (irradiance, with its light's change:
+/// `Signal::change`).
 pub fn diffuse_signal(block: TraceBlock) -> Signal {
-    Signal::irradiance("direct_diffuse", block).with_confidence()
+    Signal::irradiance("direct_diffuse", block).with_change()
 }
 
 /// The direct pass's specular signal: a lobe-estimate radiance signal
@@ -226,6 +232,9 @@ struct Buffers {
     picks: Option<wgpu::Buffer>,
     texels: Option<wgpu::Buffer>,
     neighbours: Option<wgpu::Buffer>,
+    /// The dispatch of the stages built with a surface's layers, as the
+    /// candidates stage found it needed.
+    layers_dispatch: wgpu::Buffer,
     tile_samples: Option<wgpu::Buffer>,
     exact_queries: Option<wgpu::Buffer>,
     exact_samples: Option<wgpu::Buffer>,
@@ -316,6 +325,7 @@ impl Buffers {
             picks: None,
             texels: None,
             neighbours: None,
+            layers_dispatch: header_buffer(device, "Direct layers dispatch"),
             tile_samples: None,
             exact_queries: None,
             exact_samples: None,
@@ -350,6 +360,8 @@ struct State {
     layouts: [wgpu::BindGroupLayout; 6],
     evaluation: LightEvaluation,
     pipelines: [helio_core::shader::DeferredCompute; 6],
+    /// [`LAYERED`]'s stages, built with a surface's layers.
+    layered: [helio_core::shader::DeferredCompute; LAYERED.len()],
     stand_in: wgpu::TextureView,
     cache: helio_core::gpu_cache::GpuCache,
     /// The frame's origin when the view last rendered, its eye then.
@@ -371,6 +383,11 @@ const ENTRIES: [&str; 6] = [
     "direct_combine",
     "direct_shade",
 ];
+
+/// The stages of [`ENTRIES`] built twice (`DIRECT_LAYERS` in the shader): with
+/// a surface's sheen and clear coat for where a surface has any, and without
+/// for everywhere else.
+const LAYERED: [usize; 2] = [2, 4];
 
 /// Stage-scoped `@group(0)` bind-group layout entries matching each entry
 /// point's static accesses (cuts live storage-buffer bindings from 13 to 2–7
@@ -430,6 +447,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
                 storage(17, false),
                 storage(18, false),
                 storage(25, false),
+                storage(26, false),
             ]);
         }
         2 => {
@@ -524,13 +542,17 @@ impl State {
                 f64::from(traced_specular::BLEND_FROM),
             ),
         ];
-        let pipelines = std::array::from_fn(|i| {
+        let build = |i: usize, layers: bool| {
             let entry = ENTRIES[i];
+            let layer_constants = [("DIRECT_LAYERS", f64::from(u8::from(layers)))];
             let (bind_group_layouts, constants): (&[Option<&wgpu::BindGroupLayout>], &[_]) =
                 if entry == "direct_shade" {
                     (&[Some(&layouts[i])], &shade_constants[..])
                 } else {
-                    (&[Some(&layouts[i]), Some(evaluation.layout())], &[][..])
+                    (
+                        &[Some(&layouts[i]), Some(evaluation.layout())],
+                        &layer_constants[..usize::from(LAYERED.contains(&i))],
+                    )
                 };
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(entry),
@@ -551,7 +573,9 @@ impl State {
                     cache: None,
                 },
             )
-        });
+        };
+        let pipelines = std::array::from_fn(|i| build(i, false));
+        let layered = LAYERED.map(|i| build(i, true));
         let stand_in = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("Direct light no G-buffer target"),
@@ -583,6 +607,7 @@ impl State {
             layouts,
             evaluation,
             pipelines,
+            layered,
             stand_in,
             cache: helio_core::gpu_cache::GpuCache::new(),
             origin: DVec3::ZERO,
@@ -731,6 +756,7 @@ impl State {
                     entry(17, buffers.v1_rays.as_ref()?),
                     entry(18, buffers.v1_hits.as_ref()?),
                     entry(25, buffers.tile_samples.as_ref()?),
+                    entry(26, &buffers.layers_dispatch),
                 ];
                 self.cache.bind_group(
                     ctx.device,
@@ -1066,6 +1092,11 @@ impl RenderPass for DirectPass {
         let tile_groups = [traced[0].div_ceil(TILE_SIDE), traced[1].div_ceil(TILE_SIDE)];
         let scopes = self.scopes();
         let mut cmds = ctx.graphics_cmds();
+        if self.stage == Stage::Candidates {
+            if let Some(buffers) = state.buffers.as_ref() {
+                cmds.clear_buffer(&buffers.layers_dispatch, 0, None);
+            }
+        }
         if self.stage == Stage::Combine {
             if let Some(samples) = state
                 .buffers
@@ -1092,6 +1123,11 @@ impl RenderPass for DirectPass {
                 }
                 pass.set_pipeline(&state.pipelines[pipeline]);
                 pass.dispatch_workgroups(dispatch[0], dispatch[1], 1);
+                let layered = LAYERED.iter().position(|&stage| stage == pipeline);
+                if let (Some(i), Some(buffers)) = (layered, state.buffers.as_ref()) {
+                    pass.set_pipeline(&state.layered[i]);
+                    pass.dispatch_workgroups_indirect(&buffers.layers_dispatch, 0);
+                }
             }
             ctx.end_gpu_scope(&mut cmds, scope);
         }
