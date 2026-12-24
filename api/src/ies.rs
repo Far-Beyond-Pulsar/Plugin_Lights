@@ -181,7 +181,11 @@ impl IesProfileData {
             } else {
                 phi_wrapped
             };
-            if p > 90.0 { 180.0 - p } else { p }
+            if p > 90.0 {
+                180.0 - p
+            } else {
+                p
+            }
         } else if h_max <= 180.0 + 1e-3 {
             // Bilateral symmetry: fold 0..360 -> 0..180.
             if phi_wrapped > 180.0 {
