@@ -88,6 +88,7 @@ pub fn sun_occlusion_stand_in(
             format: SUN_OCCLUSION_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&wgpu::TextureViewDescriptor::default());
     let pages = device.create_buffer(&wgpu::BufferDescriptor {
