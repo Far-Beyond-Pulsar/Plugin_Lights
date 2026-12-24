@@ -3,8 +3,8 @@
 // lighting gives a surface in the G-buffer. A shaped light is its closed form
 // (`//!use light_ltc`: the highlight has the lamp's shape), any other its full
 // incidence (`//!use light_incidence`: the IES profile, the light function and
-// the air a directional light crosses), and the sun loses what the media above
-// the scene take (`//!use sun_transmittance`: the clouds' shadow). A drawer
+// the air a directional light crosses), and the sun loses what the scene's
+// media take (`//!use sun_transmittance`: the shadow of clouds and smoke). A drawer
 // without room for what this reads takes `light_forward_point.wgsl` instead.
 //
 // The drawer binds `ies_textures`, `ies_sampler`, `ltc_table`,
@@ -17,9 +17,8 @@ fn light_forward_lamp(light: GpuLight, world_pos: vec3<f32>, surface: ForwardSur
     }
     let eye = cameras[0].position_near.xyz;
     var incidence = light_incidence(light, world_pos, eye);
-    // The media's map is along one light, the sky's sun.
-    if light.light_type == LIGHT_DIRECTIONAL && dot(-sun_transmittance_frame.forward.xyz, incidence.L) > 0.99999 {
-        incidence.radiance *= sun_transmittance_at(world_pos - eye);
+    if light.light_type == LIGHT_DIRECTIONAL {
+        incidence.radiance *= sun_transmittance_towards(incidence.L, world_pos - eye);
     }
     return light_forward_incident(surface, incidence);
 }
