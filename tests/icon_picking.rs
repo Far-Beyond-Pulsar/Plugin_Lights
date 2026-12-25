@@ -35,17 +35,16 @@ inventory::submit! {
 }
 
 fn spawn_light(world: &mut World, position: [f64; 3], scale: [f32; 3]) -> Entity {
-    let owner = world
-        .spawn_object(
-            SpawnObject::new("light")
-                .with_id("light")
-                .with_transform(TransformValue {
+    let owner =
+        world
+            .spawn_object(SpawnObject::new("light").with_id("light").with_transform(
+                TransformValue {
                     position,
                     scale,
                     ..Default::default()
-                }),
-        )
-        .unwrap();
+                },
+            ))
+            .unwrap();
     pulsar_world_registry::attach_value(world, owner, LightComponent::default()).unwrap();
     owner
 }

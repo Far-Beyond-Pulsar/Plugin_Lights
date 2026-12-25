@@ -9,6 +9,8 @@
 //!use sky_table
 //!use sky_radiance
 //!use surface_ambient
+//!use surface_environment
+//!use frame_indirect_diffuse
 //!use frame_indirect_specular
 //!use frame_indirect_occlusion
 //!use light_list
@@ -203,7 +205,7 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 @group(2) @binding(4) var <storage, read> shadow_matrices: array<LightMatrix>;
 @group(2) @binding(6) var env_sampler:    sampler;
 // The sky's radiance table (the atmosphere's sky along a direction) and its
-// sampler, for `sky_radiance_eval`.
+// sampler, for `sky_lobe_eval`.
 @group(2) @binding(22) var sky_radiance: texture_3d<f32>;
 @group(2) @binding(23) var sky_radiance_sampler: sampler;
 @group(2) @binding(7) var shadow_depth_sampler: sampler;  // Non-comparison sampler for PCSS blocker search
@@ -401,13 +403,23 @@ fn capture_weight(P: vec3<f32>, cap: GpuReflectionCapture) -> f32 {
     return clamp((radius - dist) / fade, 0.0, 1.0);
 }
 
+// The frame's indirect irradiance / pi at pixel `pix` of `width` (`w` how much
+// it holds the pixel, 0 where nothing publishes it).
+fn bounced_at(pix: vec2<i32>, width: u32) -> vec4<f32> {
+    let word = u32(pix.y) * width + u32(pix.x);
+    if arrayLength(&gi_irradiance) <= 1u || word >= arrayLength(&gi_irradiance) { return vec4<f32>(0.0); }
+    return indirect_diffuse_unpack(gi_irradiance[word]);
+}
+
 // Blend every capture covering P, then let the skylight fill whatever coverage
-// is left over.
+// is left over, as far as it reaches the surface (`surface_sky_share`; N its
+// normal, `bounced` its indirect light).
 //
 // Captures arrive sorted smallest-influence-first, so accumulating front-to-back
 // gives a small capture first claim on the pixel and lets the loop stop early
 // once coverage saturates.
-fn sample_reflection_environment(P: vec3<f32>, R: vec3<f32>, lod: f32) -> vec3<f32> {
+fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f32>, N: vec3<f32>, roughness: f32, under_sky: bool, bounced: vec4<f32>) -> vec3<f32> {
+    let lod = roughness * ENV_MAX_LOD;
     var accum   = vec3<f32>(0.0);
     var accum_a = 0.0;
 
@@ -448,14 +460,18 @@ fn sample_reflection_environment(P: vec3<f32>, R: vec3<f32>, lod: f32) -> vec3<f
     if accum_a < 0.999 {
         // Layer 0 stands in as the skylight: an un-parallaxed lookup for points
         // no capture reaches.
-        var sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
-        if !any(sky > vec3<f32>(0.0)) {
-            // No cube holds the sky: the atmosphere's own radiance along R
-            // (km from the eye), so a rough dielectric's F0 and the coat
-            // reflect the sky as the BSDF's lobe says.
-            sky = sky_radiance_eval((P - cameras[0].position_near.xyz) * 0.001, R);
+        let ambient = globals.ambient_color.rgb * globals.ambient_intensity;
+        let bands = specular_lobe_bands(roughness);
+        let share = surface_sky_share(from_camera, N, bands, ambient, under_sky, bounced);
+        var sky = vec3<f32>(0.0);
+        if share > 0.0 {
+            sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
+            if !any(sky > vec3<f32>(0.0)) && sky_frame.planet.w > 0.5 {
+                // No skylight cube: the atmosphere's own sky about R.
+                sky = surface_sky(from_camera, R, bands, ambient, under_sky);
+            }
         }
-        accum = accum + sky * (1.0 - accum_a);
+        accum = accum + mix(bounced.rgb, sky, share) * (1.0 - accum_a);
     }
     return accum;
 }
@@ -709,15 +725,10 @@ fn finish_deferred_lighting(
 ) -> vec4<f32> {
     let sky_scale = globals.ambient_color.rgb * globals.ambient_intensity;
     let gi_word = u32(clip_xy.y) * u32(g.screen_size.x) + u32(clip_xy.x);
-    var gi_weight = 0.0;
-    var gi = vec3<f32>(0.0);
+    let held = bounced_at(vec2<i32>(clip_xy), u32(g.screen_size.x));
+    let gi = held.rgb;
+    let gi_weight = held.w;
     let bounced = arrayLength(&gi_irradiance) > 1u && gi_word < arrayLength(&gi_irradiance);
-    if bounced {
-        let gi_val = gi_irradiance[gi_word];
-        let ba = unpack2x16float(gi_val.y);
-        gi = vec3<f32>(unpack2x16float(gi_val.x), ba.x);
-        gi_weight = clamp(ba.y, 0.0, 1.0);
-    }
     // The sky's light on the front, read once.
     var open = vec3<f32>(0.0);
     if gi_weight < 1.0 || globals.debug_mode == 29u {
@@ -755,9 +766,7 @@ fn finish_deferred_lighting(
         var back = vec4<f32>(0.0);
         let behind_word = gi_word + u32(g.screen_size.x) * u32(g.screen_size.y);
         if bounced && behind_word < arrayLength(&gi_irradiance) {
-            let word = gi_irradiance[behind_word];
-            let ba = unpack2x16float(word.y);
-            back = vec4<f32>(unpack2x16float(word.x), ba.x, clamp(ba.y, 0.0, 1.0));
+            back = indirect_diffuse_unpack(gi_irradiance[behind_word]);
         }
         through_ambient = ambient_through(behind, back.rgb, back.a) * bsdf_through_reflectance(g.lit_surface, g.NdV);
     }
@@ -1289,21 +1298,22 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
     // probes' and every layer's radiance alike.
     let lobe = bsdf_specular_reflectance(NdV, roughness * roughness, F0);
 
-    var spec_ind = vec3<f32>(0.0);
-    if globals.enable_env_reflections != 0u {
-        let env_lod = roughness * ENV_MAX_LOD;
-        let env_sample = sample_reflection_environment(world_pos, R, env_lod);
-        spec_ind = env_sample * lobe;
-    }
-
+    // What the reflection layers hold there, the later over the earlier.
     // Screen-space hits are of the host's view; a remapped pixel has none of its own.
-    if !remapped && globals.enable_reflections != 0u && ssr_hit.a > 0.0 {
-        spec_ind = spec_ind * (1.0 - ssr_hit.a) + ssr_hit.rgb * lobe;
+    var traced = vec4<f32>(0.0);
+    let planar_hit = indirect_specular_at(specular_layer_1, uv);
+    if !remapped && globals.enable_reflections != 0u {
+        if ssr_hit.a > 0.0 { traced = ssr_hit; }
+        if planar_hit.a > 0.0 {
+            traced = vec4<f32>(traced.rgb * (1.0 - planar_hit.a) + planar_hit.rgb, mix(traced.a, 1.0, planar_hit.a));
+        }
     }
 
-    let planar_hit = indirect_specular_at(specular_layer_1, uv);
-    if !remapped && globals.enable_reflections != 0u && planar_hit.a > 0.0 {
-        spec_ind = spec_ind * (1.0 - planar_hit.a) + planar_hit.rgb * lobe;
+    let bounced = bounced_at(pix, u32(screen_size.x));
+    var spec_ind = traced.rgb * lobe;
+    if globals.enable_env_reflections != 0u && traced.a < 1.0 {
+        let env_sample = sample_reflection_environment(world_pos, world_pos - eye, R, N, roughness, content_space == 0u, bounced);
+        spec_ind += env_sample * lobe * (1.0 - traced.a);
     }
 
     // The far occluders hide the sky the probes reflect, too.
@@ -1336,22 +1346,14 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         let cos_coat = max(dot(coat_n, V), 0.0);
         contribution *= bsdf_layers_keep(layered, cos_coat);
         let coat_r = reflect(-V, coat_n);
-        let coat_sky = sky_radiance_eval((world_pos - eye) * 0.001, coat_r);
-        let gi_word = u32(in.clip_pos.y) * u32(screen_size.x) + u32(in.clip_pos.x);
-        var gi_weight = 0.0;
-        var gi = vec3<f32>(0.0);
-        if arrayLength(&gi_irradiance) > 1u && gi_word < arrayLength(&gi_irradiance) {
-            let g_val = gi_irradiance[gi_word];
-            let ba = unpack2x16float(g_val.y);
-            gi = vec3<f32>(unpack2x16float(g_val.x), ba.x);
-            gi_weight = clamp(ba.y, 0.0, 1.0);
+        let from_camera = world_pos - eye;
+        let ambient = globals.ambient_color.rgb * globals.ambient_intensity;
+        let bands = specular_lobe_bands(sqrt(bsdf_coat_alpha(layered).x));
+        let sky_share = surface_sky_share(from_camera, coat_n, bands, ambient, content_space == 0u, bounced);
+        var coat_light = bounced.rgb;
+        if sky_share > 0.0 {
+            coat_light = mix(bounced.rgb, surface_sky(from_camera, coat_r, bands, ambient, content_space == 0u), sky_share);
         }
-        let coat_ambient = mix(
-            surface_ambient(world_pos - eye, coat_r, globals.ambient_color.rgb * globals.ambient_intensity, content_space == 0u),
-            gi,
-            gi_weight,
-        );
-        let coat_light = select(coat_ambient, coat_sky, any(coat_sky > vec3<f32>(0.0)));
         coat_extra = coat_light * bsdf_layers_albedo(layered, cos_coat) * ao_combined * occlusion.visibility;
     }
 
