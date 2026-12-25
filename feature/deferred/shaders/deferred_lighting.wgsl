@@ -970,6 +970,17 @@ fn shadow_heat(world_pos: vec3<f32>, N: vec3<f32>, frag_coord: vec2<f32>) -> vec
     return vec4<f32>(select(color, mix(color, vec3<f32>(1.0, 0.0, 1.0), 0.5), cut), 1.0);
 }
 
+// The share of its indirect diffuse a surface keeps under what hides it up
+// close: the creases the depth buffer shows (`indirect_occlusion`) and, over
+// them, the ones its material paints (`surface.ao`: a texture's joints and
+// pits). They are one visibility, so what the light gains by bouncing among
+// them is counted once, for the two together.
+fn indirect_occlusion_near(pix: vec2<i32>, surface: SurfaceData) -> f32 {
+    var near = indirect_occlusion_load(indirect_occlusion, pix, surface.normal);
+    near.visibility *= surface.ao;
+    return indirect_occlusion_diffuse(near, surface.albedo.rgb);
+}
+
 // Every light's closed-form terms: the whole frame without the composite
 // (`fs_main`), and the remapped pixels over it (`fs_remapped`).
 fn shade_closed_form(in: VSOut) -> vec4<f32> {
@@ -982,10 +993,7 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
 
     let far = indirect_occlusion_far_load(indirect_occlusion_far, pix);
-    let ao_returned = surface.ao * indirect_occlusion_diffuse(
-        indirect_occlusion_load(indirect_occlusion, pix, surface.normal),
-        surface.albedo.rgb,
-    );
+    let ao_returned = indirect_occlusion_near(pix, surface);
     let ao_combined = ao_returned * far.visibility;
 
     if globals.debug_mode == 38u {
@@ -1146,10 +1154,7 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
     let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
 
     let far = indirect_occlusion_far_load(indirect_occlusion_far, pix);
-    let ao_returned = surface.ao * indirect_occlusion_diffuse(
-        indirect_occlusion_load(indirect_occlusion, pix, surface.normal),
-        surface.albedo.rgb,
-    );
+    let ao_returned = indirect_occlusion_near(pix, surface);
     let ao_combined = ao_returned * far.visibility;
 
     let pre_dbg = try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined);
@@ -1199,10 +1204,7 @@ fn fs_infinite(in: VSOut) -> @location(0) vec4<f32> {
     let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
 
     let far = indirect_occlusion_far_load(indirect_occlusion_far, pix);
-    let ao_returned = surface.ao * indirect_occlusion_diffuse(
-        indirect_occlusion_load(indirect_occlusion, pix, surface.normal),
-        surface.albedo.rgb,
-    );
+    let ao_returned = indirect_occlusion_near(pix, surface);
     let ao_combined = ao_returned * far.visibility;
 
     if try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined).hit { discard; }
@@ -1272,7 +1274,6 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
 
     let screen_size = vec2<f32>(textureDimensions(gbuf_normal));
     let screen_uv = in.clip_pos.xy / screen_size;
-    let ao_combined = orm_r.r;
     let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
 
     let ndc_xy = vec2<f32>(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0);
@@ -1320,11 +1321,12 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         spec_ind += env_sample * lobe * (1.0 - traced.a);
     }
 
-    // The far occluders hide the sky the probes reflect, too.
+    // What the material paints as hidden narrows the open cone as what the
+    // depth shows does; the far occluders hide the sky the probes reflect, too.
     var occlusion = indirect_occlusion_load(indirect_occlusion, pix, N_host);
-    occlusion.visibility *= indirect_occlusion_far_load(indirect_occlusion_far, pix).visibility;
+    occlusion.visibility *= orm_r.r * indirect_occlusion_far_load(indirect_occlusion_far, pix).visibility;
     let R_host = reflect(-normalize(cameras[0].position_near.xyz - world_pos_host), N_host);
-    var contribution = spec_ind * ao_combined * indirect_specular_occlusion(occlusion, R_host, roughness);
+    var contribution = spec_ind * indirect_specular_occlusion(occlusion, R_host, roughness);
 
     // Clearcoat's sky reflection (moved here so `sky_radiance` stays owned by
     // `fs_reflection` and `fs_main` / `fs_composite` stay <= 16 textures).
@@ -1358,7 +1360,7 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         if sky_share > 0.0 {
             coat_light = mix(bounced.rgb, surface_sky(from_camera, coat_r, bands, ambient, content_space == 0u), sky_share);
         }
-        coat_extra = coat_light * bsdf_layers_albedo(layered, cos_coat) * ao_combined * occlusion.visibility;
+        coat_extra = coat_light * bsdf_layers_albedo(layered, cos_coat) * occlusion.visibility;
     }
 
     var added = vec3<f32>(0.0);
