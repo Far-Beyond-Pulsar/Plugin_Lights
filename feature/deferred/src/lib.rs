@@ -72,6 +72,8 @@ const SHADER_SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     SKY_TABLE_SNIPPET,
     SKY_RADIANCE_SNIPPET,
     helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
+    helio_frame_api::lighting::sky::SURFACE_ENVIRONMENT_SNIPPET,
+    helio_frame_api::lighting::INDIRECT_DIFFUSE_SNIPPET,
     helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
     helio_frame_api::lighting::indirect_occlusion::SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,

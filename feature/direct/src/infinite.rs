@@ -24,6 +24,7 @@ use helio_core::{
 use helio_feature_api::{BuildEnv, NodeBuild};
 use helio_frame_api::denoise::{self, Filtered, Signal, TraceBlock};
 use helio_frame_api::gbuffer::{GBufferReads, DEPTH, EXTRA, SSS};
+use helio_frame_api::history;
 use helio_frame_api::lighting::{
     DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS, DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
     DIRECTIONAL_VISIBILITY_MAX_LIGHTS,
@@ -55,7 +56,7 @@ pub const INFINITE_SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
     denoise::IRRADIANCE_SNIPPET,
     denoise::VISIBILITY_SNIPPET,
     LIGHT_LIST_SNIPPET,
-    crate::FACE_NORMAL_SNIPPET,
+    history::SNIPPET,
 ];
 
 #[repr(C)]
@@ -178,6 +179,7 @@ struct MainPorts {
     depth: Port<Texture>,
     sss: Opt<Texture>,
     extra: Opt<Texture>,
+    face: Port<Texture>,
     scalar: Port<Texture>,
     vector: Port<Texture>,
     directional: Port<Buffer>,
@@ -190,6 +192,7 @@ impl MainPorts {
             depth: io.read("depth", DEPTH),
             sss: io.maybe("sss", SSS),
             extra: io.maybe("extra", EXTRA),
+            face: io.read(history::FACE.name, history::FACE),
             scalar: io.read("sampling_scalar", sampling::SCALAR),
             vector: io.read("sampling_vec2", sampling::VECTOR),
             directional: io.scene(DIRECTIONAL_LIGHTS_ROW),
@@ -423,6 +426,7 @@ fn main_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     };
     entries.push(uint_array(17));
     entries.push(uint_array(18));
+    entries.push(tex_2d(19, wgpu::TextureSampleType::Uint));
     entries
 }
 
@@ -527,7 +531,7 @@ impl InfiniteState {
                 bind_groups: 2,
                 storage_buffers: 7,
                 uniform_buffers: 1,
-                sampled_textures: 9,
+                sampled_textures: 10,
                 storage_textures: 2,
                 samplers: 0,
             },
@@ -833,6 +837,7 @@ impl InfiniteState {
             ctx.view(io.gbuffer.emissive),
         ];
         let depth = ctx.view(io.depth);
+        let face = ctx.view(io.face);
         let sss = ctx
             .try_view(io.sss)
             .unwrap_or_else(|| self.stand_in_d2.clone());
@@ -866,6 +871,7 @@ impl InfiniteState {
             tex_entry(16, &self.vis_scales_array),
             tex_entry(17, &sampling_scalar),
             tex_entry(18, &sampling_vec2),
+            tex_entry(19, &face),
         ];
         let g0 = self.cache.bind_group(
             ctx.device,

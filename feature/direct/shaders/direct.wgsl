@@ -19,7 +19,6 @@
 //!use frame_surface_seen
 //!use frame_denoise_irradiance
 //!use frame_reservoir
-//!use direct_face_normal
 //
 // A frame, a traced texel `i` (receiver `x`, normal `n`, its G-buffer
 // surface), in six dispatches across four stages with traces/exact resolve
@@ -111,6 +110,7 @@ override DIRECT_LAYERS: bool = false;
 @group(0) @binding(7) var gbuf_sss: texture_2d<f32>;
 @group(0) @binding(8) var gbuf_extra: texture_2d<f32>;
 @group(0) @binding(9) var history_pixels: texture_2d<f32>;
+@group(0) @binding(27) var guide_face: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read_write> previous: array<DirectReservoir>;
 @group(0) @binding(11) var<storage, read_write> current: array<DirectReservoir>;
 // Two vec4 a texel:
@@ -230,8 +230,8 @@ fn screen_pixel(x: vec3<f32>) -> vec2<i32> {
     return clamp(vec2<i32>(floor(uv * vec2<f32>(internal_size()))), vec2<i32>(0), vec2<i32>(internal_size()) - 1);
 }
 
-fn same_surface(x: vec3<f32>, n: vec3<f32>, q: vec3<f32>, nq: vec3<f32>, footprint: f32, reach: f32) -> bool {
-    return distance(x, q) <= reach && surface_stops_weight(x, n, q, nq, footprint) > 0.0;
+fn same_surface(x: vec3<f32>, n: vec3<f32>, face: vec3<f32>, q: vec3<f32>, nq: vec3<f32>, footprint: f32, reach: f32) -> bool {
+    return distance(x, q) <= reach && surface_stops_weight(x, n, face, q, nq, footprint) > 0.0;
 }
 
 fn block_reach(footprint: f32) -> f32 {
@@ -385,8 +385,9 @@ struct VisibilityRow {
     ask: SceneHit,
 }
 
-// The face a ray leaves its surface by: its normal (`direct_face_normal`, not the
-// normal its pixel is shaded with), and whether light arrives through it from behind.
+// The face a ray leaves its surface by: its normal (the frame's `history_face`,
+// not the normal its pixel is shaded with: an origin moved along that one
+// starts inside the neighbouring faces it leans over), and whether light arrives through it from behind.
 struct Leaves {
     n: vec3<f32>,
     both_sides: bool,
@@ -609,7 +610,7 @@ fn direct_candidates(
     let surface = surface_at(here.p);
     let behind = lit_from_behind(surface);
     let from_face = Leaves(
-        direct_face_normal(here.p, here.x, here.n, internal_size(), direct.eye.xyz, direct.forward.xyz, here.width),
+        history_face(textureLoad(guide_face, here.p, 0).r),
         behind,
     );
     let prepared = bsdf_prepare_on(surface, normalize(direct.eye.xyz - here.x), from_face.n);
@@ -619,6 +620,7 @@ fn direct_candidates(
     let stride = choice_bits(i, 201u) | 1u;
     var sum = 0.0;
     var kept = none;
+    var kept_weight = 0.0;
     var kept_unshadowed = false;
     for (var k = 0u; k < c; k++) {
         let slot = bucket_base + ((start + k * stride) & 31u);
@@ -632,15 +634,20 @@ fn direct_candidates(
         }
         let d = light_evaluate_draw(q, cand_light);
         let s = light_sample_of(cand_light, cand_prob, d.radiance, d.dir, d.distance, d.density, d.point);
-        let w = bsdf_luminance(reflected(prepared, s));
+        if !light_sample_found(s) { continue; }
+        let w = bsdf_weight(prepared, light_sample_dir(s)) * bsdf_luminance(light_sample_radiance(s));
         if !(w > 0.0) { continue; }
         sum += w;
         if choice(i, 64u + k) * sum < w {
             kept = s;
+            kept_weight = w;
             kept_unshadowed = d.unshadowed;
         }
     }
-    let mean = sum / f32(c);
+    // The candidates' mean over the kept one's weight is what it stands for;
+    // times what the surface truly reflects of it, as the later stages, which
+    // weigh by that, read it.
+    let mean = select(0.0, sum / f32(c) * (bsdf_luminance(reflected(prepared, kept)) / kept_weight), kept_weight > 0.0);
 
     // The previous reservoir where the traced pixel was.
     var prev_index = DIRECT_NONE;
@@ -659,7 +666,7 @@ fn direct_candidates(
                 let j = b.y * traced.x + b.x;
                 let r = res_unpack(previous[j], direct.previous_eye.xyz);
                 let footprint = footprint_at(here.x);
-                if r.surface && r.m > 0.0 && same_surface(here.x, here.n, r.x, r.n, footprint, block_reach(footprint))
+                if r.surface && r.m > 0.0 && same_surface(here.x, here.n, from_face.n, r.x, r.n, footprint, block_reach(footprint))
                     && surface_stops_seen(here.p, screen_pixel(r.x), here.x, here.n, r.x, r.n) {
                     prev_index = j;
                     prev = r;
@@ -822,15 +829,6 @@ fn resample_temporal(b: vec2<u32>) -> f32 {
     return out.weight * out.target_here;
 }
 
-// A reservoir that reflects far more than its group's lit texels do is a rare
-// sample whose weight reuse then hands on for `M` frames and to every
-// neighbour: a speck that boils. It is limited where history takes it, and
-// keeps one sample's confidence, so the next frames replace it (the boiling
-// filter of RTXDI). Limiting it only where it is shaded would leave the stored
-// weight to come back each frame.
-const DIRECT_BOIL_RATIO: f32 = 20.0;
-const DIRECT_BOIL_LIT: f32 = 8.0;
-
 @compute @workgroup_size(8, 8)
 fn direct_temporal(
     @builtin(global_invocation_id) id: vec3<u32>,
@@ -857,11 +855,9 @@ fn direct_temporal(
     if tid == 0u {
         texels[3u * (id.y * traced.x + id.x)].w = wg_changes[0].x / max(wg_changes[0].y, 1.0);
     }
-    // Nothing boils without reuse: each frame's sample is its own.
-    let lit = wg_reflects[0].y;
-    if !reusing() || !(reflects > 0.0) || lit < DIRECT_BOIL_LIT { return; }
-    let most = DIRECT_BOIL_RATIO * wg_reflects[0].x / lit;
-    if reflects > most {
+    // A reservoir that boils (`frame_reservoir`).
+    let most = reservoir_boil_limit(wg_reflects[0].x, wg_reflects[0].y);
+    if reusing() && reflects > most {
         let i = id.y * traced.x + id.x;
         let eye = direct.eye.xyz;
         var kept = res_unpack(current[i], eye);
@@ -902,7 +898,7 @@ fn direct_spatial_rows(@builtin(global_invocation_id) id: vec3<u32>) {
             if all(q >= vec2<i32>(0)) && all(q < vec2<i32>(traced)) && any(q != vec2<i32>(id.xy)) {
                 let qi = u32(q.y) * traced.x + u32(q.x);
                 let r = res_unpack(current[qi], eye);
-                if r.surface && r.m > 0.0 && same_surface(own.x, own.n, r.x, r.n, footprint, reach)
+                if r.surface && r.m > 0.0 && same_surface(own.x, own.n, face_of(i), r.x, r.n, footprint, reach)
                     && surface_stops_seen(here.p, vec2<i32>(traced_pixel(vec2<u32>(q))), own.x, own.n, r.x, r.n) {
                     found = qi;
                 }
