@@ -263,8 +263,8 @@ fn lit(cases: &[(GpuLight, Case)], cloud: bool) -> Option<Vec<Lit>> {
                 bytemuck::cast_slice(&[[0u16; 4]]),
             )
             .create_view(&Default::default());
-        let frame: [[f32; 4]; 5] = [[0.0; 4]; 5];
-        (zero, init(bytemuck::cast_slice(&frame), uniform))
+        let frame = [0u8; helio_frame_api::lighting::sun_transmittance::FRAME_BYTES as usize];
+        (zero, init(&frame, uniform))
     };
     let size = (cases.len() * std::mem::size_of::<Lit>()) as u64;
     let out = device.create_buffer(&wgpu::BufferDescriptor {

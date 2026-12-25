@@ -84,7 +84,10 @@ fn a_crowns_gloss_is_a_fresnel_sheen_of_the_view_and_sun() {
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() }],
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: out.as_entire_binding(),
+        }],
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     {
@@ -95,7 +98,8 @@ fn a_crowns_gloss_is_a_fresnel_sheen_of_the_view_and_sun() {
     }
     encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
     queue.submit([encoder.finish()]);
-    read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    read.slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let mapped = read.slice(..).get_mapped_range().expect("mapped");
     let v: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
@@ -110,9 +114,16 @@ fn a_crowns_gloss_is_a_fresnel_sheen_of_the_view_and_sun() {
     let vdh = (wo[0] * h[0] + wo[1] * h[1] + wo[2] * h[2]).max(0.0);
     let f = 0.04 + 0.96 * (1.0 - vdh).powi(5);
     let want = 1.05 * f / (8.0 * std::f32::consts::PI);
-    for (i, what) in ["normal up", "normal sideways", "normal away from the sun"].iter().enumerate() {
+    for (i, what) in ["normal up", "normal sideways", "normal away from the sun"]
+        .iter()
+        .enumerate()
+    {
         for c in 0..3 {
-            assert!((v[i][c] - want).abs() < 1e-5, "{what}: channel {c} is {} not {want}", v[i][c]);
+            assert!(
+                (v[i][c] - want).abs() < 1e-5,
+                "{what}: channel {c} is {} not {want}",
+                v[i][c]
+            );
         }
     }
     assert_eq!(v[3][0], 0.0, "a rough crown is not glossy");

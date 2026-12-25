@@ -91,7 +91,10 @@ fn a_crowns_light_through_its_leaves_is_a_broad_lobe() {
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() }],
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: out.as_entire_binding(),
+        }],
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     {
@@ -102,7 +105,8 @@ fn a_crowns_light_through_its_leaves_is_a_broad_lobe() {
     }
     encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
     queue.submit([encoder.finish()]);
-    read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    read.slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let mapped = read.slice(..).get_mapped_range().expect("mapped");
     let v: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
@@ -111,7 +115,11 @@ fn a_crowns_light_through_its_leaves_is_a_broad_lobe() {
     let close = |got: [f32; 4], k: f32, what: &str| {
         for c in 0..3 {
             let want = tint[c] / pi * k;
-            assert!((got[c] - want).abs() < 1e-4, "{what}: channel {c} is {} not {want}", got[c]);
+            assert!(
+                (got[c] - want).abs() < 1e-4,
+                "{what}: channel {c} is {} not {want}",
+                got[c]
+            );
         }
     };
     // Broad: (1 - cos) / 2 at cos -1, 1, 0.5 and -0.5.
