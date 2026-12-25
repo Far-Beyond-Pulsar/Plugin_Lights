@@ -331,7 +331,6 @@ struct InfiniteState {
     /// `GpuPackParams::cover_from`.
     cover_from: f32,
     lights_sampler_id: u32,
-    signals: Vec<Signal>,
     filtered: Vec<Filtered>,
     buffers: Option<InfiniteBuffers>,
     packed: Option<PackedOutput>,
@@ -535,7 +534,6 @@ impl InfiniteState {
     fn new(
         env: &mut BuildEnv<'_>,
         config: &DirectConfig,
-        signals: Vec<Signal>,
         stream: Stream,
         answers: Arc<stream::Answers>,
         evaluation: LightEvaluation,
@@ -661,7 +659,6 @@ impl InfiniteState {
                 -1.0
             },
             lights_sampler_id,
-            signals,
             filtered: Vec::new(),
             buffers: None,
             packed: None,
@@ -1318,7 +1315,6 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     let state = Arc::new(Mutex::new(InfiniteState::new(
         build.env,
         config,
-        signals.clone(),
         stream,
         answers,
         evaluation,
