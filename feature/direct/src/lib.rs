@@ -17,7 +17,8 @@
 //!    3D AABB(s) with no normal culling (`light_tree_choose_box`), then draws
 //!    `C` distinct candidates per pixel from the tile's shared-memory table,
 //!    evaluates them inline (`light_evaluate_draw`) over
-//!    `//!use frame_light_evaluate`, resamples them into 1 kept candidate,
+//!    `//!use frame_light_evaluate`, resamples them into 1 kept candidate (by
+//!    `bsdf_weight`, cheaper than the BSDF, which the kept one alone takes),
 //!    evaluates the previous reservoir's light at `x` (`light_evaluate_at`),
 //!    and writes visibility stream `direct_visibility` (2 rays/traced pixel).
 //! 2. [`Stage::Reuse`]: evaluates temporal "at" answers inline, combines
@@ -80,7 +81,7 @@ use helio_frame_api::{FrameNode, Slot};
 use helio_light_api::DirectSettings;
 
 /// The snippets `direct.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 11] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
     HASH_SNIPPET,
     stream::SNIPPET,
     light_samples::SNIPPET,
@@ -91,15 +92,7 @@ pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 11] = [
     history::SURFACE_SEEN_SNIPPET,
     denoise::IRRADIANCE_SNIPPET,
     helio_frame_api::reservoir::SNIPPET,
-    FACE_NORMAL_SNIPPET,
 ];
-
-/// `//!use direct_face_normal`: the normal of the face a G-buffer pixel lies
-/// on, which the lights' shadow rays leave their surface along.
-pub(crate) const FACE_NORMAL_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
-    "//!use direct_face_normal",
-    "../shaders/direct_face_normal.wgsl"
-);
 
 /// A reservoir's bytes (`DirectReservoir`).
 pub const RESERVOIR_BYTES: u64 = 36;
@@ -328,6 +321,7 @@ struct StageIo {
     sss: Opt<Texture>,
     extra: Opt<Texture>,
     pixels: Port<Texture>,
+    face: Port<Texture>,
     tile_samples: Option<Port<Buffer>>,
     picks: Option<Port<Buffer>>,
     texels: Option<Port<Buffer>>,
@@ -349,6 +343,7 @@ impl StageIo {
             sss: io.maybe("sss", SSS),
             extra: io.maybe("extra", EXTRA),
             pixels: io.read("history_pixels", history::PIXELS),
+            face: io.read(history::FACE.name, history::FACE),
             tile_samples: None,
             picks: None,
             texels: None,
@@ -489,6 +484,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
         1 => {
             // direct_candidates
             entries.extend((3..10).map(|b| texture(b, float)));
+            entries.push(texture(27, wgpu::TextureSampleType::Uint));
             entries.extend([
                 storage(10, false),
                 storage(12, false),
@@ -765,6 +761,7 @@ impl State {
         ];
         let depth = ctx.view(io.depth);
         let pixels = ctx.view(io.pixels);
+        let face = ctx.view(io.face);
         let sss = ctx.try_view(io.sss).unwrap_or_else(|| self.stand_in.clone());
         let extra = ctx
             .try_view(io.extra)
@@ -802,6 +799,7 @@ impl State {
                     view(7, &sss),
                     view(8, &extra),
                     view(9, &pixels),
+                    view(27, &face),
                     entry(10, &buffers.reservoirs[buffers.latest ^ 1]),
                     entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),

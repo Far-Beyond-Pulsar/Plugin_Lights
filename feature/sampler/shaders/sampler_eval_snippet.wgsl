@@ -31,7 +31,7 @@ fn lights_at(q: LightQuery, light_id_val: u32, point: u32) -> LightDraw {
     let air = lights_air(light, p);
     let at = light_shape_at(light, p, point, light_evaluate_eye());
     let distance = select(at.distance, LIGHT_SAMPLE_FAR, light.light_type == LIGHT_DIRECTIONAL);
-    return LightDraw(at.seen * at.measure * air, distance, at.L, at.pdf, point, !light_traces_shadows(light));
+    return LightDraw(at.seen * at.measure * air, distance, at.L, 0.0, point, !light_traces_shadows(light));
 }
 
 fn lights_density(q: LightQuery, light_id_val: u32, point: u32) -> f32 {

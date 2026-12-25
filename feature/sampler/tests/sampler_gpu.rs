@@ -791,12 +791,7 @@ fn an_at_query_answers_the_drawn_point() {
         );
         let dir = Vec3::from(unpack_unit(s.dir));
         assert!(Vec3::from(unpack_unit(a.dir)).dot(dir) > 1.0 - 1e-6);
-        assert!(
-            (a.pdf - s.pdf).abs() <= 1e-4 * s.pdf,
-            "light {row}: density {} against {}",
-            a.pdf,
-            s.pdf
-        );
+        assert_eq!(a.pdf, 0.0, "a density is a question of its own");
         let infinite = s.distance >= 1e29;
         // What a unit of solid angle holds of the light's measure there.
         // The GPU answers at the point the word names exactly (the draw
