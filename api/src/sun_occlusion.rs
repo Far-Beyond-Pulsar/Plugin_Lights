@@ -258,8 +258,14 @@ pub fn sun_occlusion_entry(page: [i32; 2], physical: u32) -> u32 {
     (physical + 1) | (tag(page[0]) << 13) | (tag(page[1]) << 22)
 }
 
+/// Set in a table entry whose page's occluders changed since it was traced:
+/// it holds what stood there until it is traced again, a few frames later. A
+/// reader that can find the occluders another way does so meanwhile.
+pub const SUN_OCCLUSION_CHANGED: u32 = 1 << 31;
+
 /// The physical page an entry holds `page` in, if it does.
 pub fn sun_occlusion_entry_physical(entry: u32, page: [i32; 2]) -> Option<u32> {
+    let entry = entry & !SUN_OCCLUSION_CHANGED;
     let physical = entry & 0x1fff;
     (physical != 0 && sun_occlusion_entry(page, physical - 1) == entry).then(|| physical - 1)
 }
