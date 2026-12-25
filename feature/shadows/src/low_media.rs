@@ -9,15 +9,44 @@
 //! a row it switches the part off and records nothing.
 
 use helio_core::gpu_cache::GpuCache;
-use helio_core::graph::{ResourceBuilder, SceneContent};
-use helio_core::{BufferKey, PassContext, RenderPass, ResourceRegistry, Result as HelioResult};
+use helio_core::graph::ports::{Access, Buffer, Io, Opt, Port, PortDecl, Ports, Texture};
+use helio_core::graph::SceneContent;
+use helio_core::{PassContext, PortReads, RenderPass, Result as HelioResult};
 use helio_frame_api::lighting::{sky, sun_transmittance};
 use sun_transmittance::Maps;
+
+/// The pass's ports.
+pub struct LowMediaPorts {
+    sun: Port<Buffer>,
+    sky_frame: Opt<Buffer>,
+    map: Port<Texture>,
+    frame: Port<Buffer>,
+}
+
+impl Ports for LowMediaPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            sun: io.scene(helio_light_api::DIRECTIONAL_LIGHTS_ROW),
+            sky_frame: io.maybe("sky_frame", sky::SKY_FRAME),
+            map: io.modify(
+                "sun_transmittance_map",
+                sun_transmittance::MAP,
+                Access::ColorAttachment,
+            ),
+            frame: io.modify(
+                "sun_transmittance_frame",
+                sun_transmittance::FRAME,
+                Access::StorageReadWrite,
+            ),
+        }
+    }
+}
 
 /// See the module docs.
 pub struct LowMediaPass {
     maps: Maps,
-    publishes: bool,
+    decls: Vec<PortDecl>,
+    io: LowMediaPorts,
     layout: wgpu::BindGroupLayout,
     place: wgpu::ComputePipeline,
     empty: wgpu::RenderPipeline,
@@ -37,9 +66,8 @@ const SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
 ];
 
 impl LowMediaPass {
-    /// The pass over the graph's maps, and whether it publishes them
-    /// (`sun_transmittance::request`).
-    pub fn new(device: &wgpu::Device, (maps, publishes): (Maps, bool)) -> Self {
+    /// The pass over the graph's maps (`sun_transmittance::request`).
+    pub fn new(device: &wgpu::Device, maps: Maps) -> Self {
         let entry = |binding, ty, bytes| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -108,9 +136,11 @@ impl LowMediaPass {
                 cache: None,
             },
         );
+        let (decls, io) = LowMediaPorts::declared(Vec::new());
         Self {
             maps,
-            publishes,
+            decls,
+            io,
             layout,
             place,
             empty,
@@ -139,27 +169,8 @@ impl RenderPass for LowMediaPass {
         "LowMedia"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[sky::SKY_FRAME]
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        // Its first writer publishes the maps; a second only draws.
-        if self.publishes {
-            &[sun_transmittance::MAP, sun_transmittance::FRAME]
-        } else {
-            &[]
-        }
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read_optional(sky::SKY_FRAME);
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        let mut buffers = vec![helio_light_api::DIRECTIONAL_LIGHTS];
-        buffers.extend(&self.maps.casters);
-        helio_frame_api::static_names(&buffers)
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     /// Always: the maps are there for their other writer too.
@@ -174,9 +185,7 @@ impl RenderPass for LowMediaPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let directional = ctx
-            .scene_buffers
-            .get(BufferKey::of(helio_light_api::DIRECTIONAL_LIGHTS));
+        let directional = ctx.rows(self.io.sun);
         let Some(directional) = directional.filter(|_| self.live) else {
             if std::mem::take(&mut self.on) {
                 helio_core::upload::write_buffer(
@@ -190,9 +199,8 @@ impl RenderPass for LowMediaPass {
         };
         self.on = true;
         let sky_frame = ctx
-            .registry
-            .buffer_binding(sky::SKY_FRAME)
-            .unwrap_or(&self.no_sky);
+            .try_buffer(self.io.sky_frame)
+            .unwrap_or_else(|| self.no_sky.clone());
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -202,7 +210,7 @@ impl RenderPass for LowMediaPass {
                 entries: &[
                     bound(0, ctx.camera),
                     bound(1, &directional.buffer),
-                    bound(2, sky_frame),
+                    bound(2, &sky_frame),
                     bound(3, &self.maps.frame),
                 ],
             },
@@ -226,11 +234,6 @@ impl RenderPass for LowMediaPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut ResourceRegistry<'a>) {
-        if self.publishes {
-            sun_transmittance::publish(&self.maps, frame, "LowMedia");
-        }
-    }
 }
 
 #[cfg(test)]

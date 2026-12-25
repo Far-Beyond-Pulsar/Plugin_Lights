@@ -1,15 +1,20 @@
 //! GPU shadow allocation with a bounded asynchronous residency commit.
 use bytemuck::{Pod, Zeroable};
-use helio_core::{CommandRecorder, PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports, Texture, Value};
+use helio_core::{
+    CommandRecorder, Demands, PassContext, PassIo, PortReads, PrepareContext, RenderPass,
+    Result as HelioResult,
+};
+use std::sync::Arc;
 pub mod atlas;
 pub mod atlas_tracer;
 pub mod feature;
 pub mod low_media;
 mod material_refresh;
 pub mod sun_page_requests;
-pub use atlas::{ShadowAtlasPass, ShadowAtlasRetirePass};
+pub use atlas::{ShadowAtlasPass, ShadowAtlasPorts, ShadowAtlasRetirePass, ShadowAtlasRetirePorts};
 pub use feature::{shadow_atlas_needed, ShadowViewsFeature};
-pub use low_media::LowMediaPass;
+pub use low_media::{LowMediaPass, LowMediaPorts};
 // The lights' contract (matrices, budget, settings, flags) is the api's.
 use helio_light_api::*;
 
@@ -52,7 +57,41 @@ enum Readback {
     Mapping(u32, MapDone),
 }
 
+/// The shadow matrix pass's pins.
+#[derive(Clone, Copy)]
+pub struct ShadowMatrixPorts {
+    pub lights: Port<Buffer>,
+    pub sun: Port<Buffer>,
+    /// The depth pyramids placing the cascades (none yet: the default range).
+    pub hiz: Port<Texture>,
+    pub hiz_nearest: Port<Texture>,
+    pub matrices: Port<Buffer>,
+    pub views: Port<Value<ShadowMatricesFrameData>>,
+    /// The demand on the sun's maps: who samples them asks for them.
+    pub sun_maps: Port<Value<()>>,
+    pub dirty_flags: Port<Value<LightDirtyFlags>>,
+}
+
+impl Ports for ShadowMatrixPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            lights: io.scene(helio_light_api::SCENE_LIGHTS),
+            sun: io.scene(helio_light_api::DIRECTIONAL_LIGHTS_ROW),
+            hiz: io.optional("hiz", helio_frame_api::depth::HIZ),
+            hiz_nearest: io.optional("hiz_nearest", helio_frame_api::depth::HIZ_NEAREST),
+            matrices: io.publish("shadow_matrices", helio_light_api::SHADOW_MATRICES),
+            views: io.publish("shadow_views", helio_light_api::SHADOW_VIEWS),
+            sun_maps: io.publish("sun_shadow_maps", helio_light_api::SUN_SHADOW_MAPS),
+            dirty_flags: io.offer("light_dirty_flags", helio_light_api::LIGHT_DIRTY_FLAGS),
+        }
+    }
+}
+
 pub struct ShadowMatrixPass {
+    decls: Vec<PortDecl>,
+    io: ShadowMatrixPorts,
+    /// The flags it offers: the buffer the matrix shader writes.
+    dirty_flags: std::sync::Arc<wgpu::Buffer>,
     pipeline: helio_core::shader::DeferredCompute,
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
@@ -95,7 +134,7 @@ pub struct ShadowMatrixPass {
     candidates: wgpu::Buffer,
     staging: wgpu::Buffer,
     readback: Readback,
-    residency: ResidencyTable,
+    residency: Arc<ResidencyTable>,
     nonce: u32,
     rows: u32,
     frame: u64,
@@ -393,7 +432,11 @@ impl ShadowMatrixPass {
             "commit_lights",
         ]
         .map(|entry| pipeline(device, &caster_layout, &shader, entry));
+        let (decls, io) = ShadowMatrixPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
+            dirty_flags: std::sync::Arc::new(dirty.clone()),
             pipeline: matrix_pipeline,
             bind_group_layout: layout,
             uniform_buf,
@@ -431,7 +474,7 @@ impl ShadowMatrixPass {
                 U::COPY_DST | U::MAP_READ,
             ),
             readback: Readback::Idle,
-            residency: ResidencyTable::default(),
+            residency: Arc::new(ResidencyTable::default()),
             nonce: 0,
             rows: 0,
             frame: 0,
@@ -560,7 +603,7 @@ impl ShadowMatrixPass {
                                     );
                                 }
                             }
-                            self.residency.residents[s] = new;
+                            Arc::make_mut(&mut self.residency).residents[s] = new;
                         }
                         self.commit = true;
                         // Retry missing tiles after fading residents release their space.
@@ -607,80 +650,55 @@ impl ShadowMatrixPass {
     }
 }
 impl RenderPass for ShadowMatrixPass {
-    fn declare_frame_demands(
-        &mut self,
-        _ctx: &PrepareContext,
-        demands: &mut helio_core::FrameDemands,
-    ) {
+    fn declare_frame_demands(&mut self, _ctx: &PrepareContext, demands: &mut Demands<'_>) {
         // The nearest pyramid only places the cascades: not built while no
         // cascade is read (last frame's answer; this frame's comes later).
         if self.cascades_live {
-            demands.demand(helio_frame_api::depth::HIZ_NEAREST);
+            demands.demand(self.io.hiz_nearest);
         }
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        &[
-            helio_light_api::LIGHT_LIST,
-            helio_light_api::DIRECTIONAL_LIGHTS,
-        ]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn offer(&self, ports: &mut PassIo<'_>) {
+        ports.publish(
+            self.io.dirty_flags,
+            LightDirtyFlags(self.dirty_flags.clone()),
+        );
     }
 
     fn name(&self) -> &'static str {
         "ShadowMatrix"
     }
-    fn writes(&self) -> &'static [&'static str] {
-        &[helio_light_api::SHADOW_MATRICES]
-    }
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        let matrices = unsafe {
-            std::mem::transmute::<&wgpu::Buffer, &'a wgpu::Buffer>(&self.shadow_matrix_buf)
-        };
-        let desired = unsafe {
-            std::mem::transmute::<&wgpu::Buffer, &'a wgpu::Buffer>(&self.desired_matrices)
-        };
-        let residency =
-            unsafe { std::mem::transmute::<&ResidencyTable, &'a ResidencyTable>(&self.residency) };
-        frame.write(
-            crate::shadow_matrices(),
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish_buffer(self.io.matrices, &self.shadow_matrix_buf);
+        ports.publish(self.io.sun_maps, ());
+        ports.publish(
+            self.io.views,
             ShadowMatricesFrameData {
-                shadow_matrices: matrices,
-                desired_matrices: Some(desired),
-                residency: Some(residency),
+                shadow_matrices: self.shadow_matrix_buf.clone(),
+                desired_matrices: Some(self.desired_matrices.clone()),
+                residency: Some(self.residency.clone()),
                 budget: self.budget,
                 shadow_count: self.face_capacity,
                 per_caster_dirty_gen: self.generations,
                 movable_objects_generation: self.frame,
                 caster_layout: None,
             },
-            self.name(),
         );
-    }
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
     }
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         helio_core::cpu_scope!("ShadowMatrix: prepare");
-        let lights = ctx
-            .scene_buffers
-            .get(helio_core::BufferKey::of(helio_light_api::LIGHT_LIST));
-        self.rows = lights.map_or(0, |l| l.row_capacity());
-        let sun = ctx
-            .scene_buffers
-            .get(helio_core::BufferKey::of(
-                helio_light_api::DIRECTIONAL_LIGHTS,
-            ))
-            .map(|handle| &handle.buffer);
-        let new_sun = sun.filter(|buffer| **buffer != self.bound_sun);
+        let lights = ctx.rows(self.io.lights);
+        self.rows = lights.as_ref().map_or(0, |l| l.row_capacity());
+        let sun = ctx.rows(self.io.sun).map(|handle| handle.buffer);
+        let new_sun = sun.as_ref().filter(|buffer| **buffer != self.bound_sun);
         if let Some(buffer) = new_sun {
             self.bound_sun = buffer.clone();
         }
-        let new_lights = lights.filter(|l| l.buffer != self.bound_lights);
+        let new_lights = lights.as_ref().filter(|l| l.buffer != self.bound_lights);
         if new_sun.is_some() && new_lights.is_none() {
             self.caster_bind_group = self.allocation_bindings(ctx.device);
             self.rebuild = true;
@@ -689,7 +707,7 @@ impl RenderPass for ShadowMatrixPass {
         // frame's demands, which this graph collected, do not name its maps.
         let skip = self.direct.get().is_some()
             && sun.is_some()
-            && !helio_core::is_demanded(ctx.registry, helio_light_api::SUN_SHADOW_MAPS);
+            && !ctx.demanded(self.io.sun_maps);
         if skip != self.sun_skipped {
             self.sun_skipped = skip;
             self.rebuild = true;
@@ -720,7 +738,7 @@ impl RenderPass for ShadowMatrixPass {
             self.commit = true;
             self.next_rebuild = 0;
         }
-        let generation = lights.map(|l| (l.epoch, l.content_generation));
+        let generation = lights.as_ref().map(|l| (l.epoch, l.content_generation));
         if generation != self.last_generation {
             // The lights buffer is joined from the scene-wide `Transform`
             // column, so its `content_generation` moves whenever ANY object
@@ -786,7 +804,7 @@ impl RenderPass for ShadowMatrixPass {
             self.rebuild = true;
         }
         for s in 0..self.caster_capacity() as usize {
-            let r = &mut self.residency.residents[s];
+            let r = &mut Arc::make_mut(&mut self.residency).residents[s];
             if r.owner == 0 {
                 continue;
             }
@@ -815,7 +833,7 @@ impl RenderPass for ShadowMatrixPass {
         }
         // The allocator always reads the current fade values and stable ownership.
         ctx.queue
-            .write_buffer(&self.committed, 0, bytemuck::bytes_of(&self.residency));
+            .write_buffer(&self.committed, 0, bytemuck::bytes_of(&*self.residency));
         let max_res = self.budget.largest_face(
             self.budget
                 .max_resolution
@@ -890,13 +908,13 @@ impl RenderPass for ShadowMatrixPass {
         // The distances the view saw last frame (HiZ/HiZ_NEAREST) set the
         // cascade splits before the light matrices are computed.
         let hiz_far = ctx
-            .resource_pool
-            .get_texture(helio_frame_api::depth::HIZ)
-            .cloned();
+            .written(self.io.hiz)
+            .then(|| ctx.texture(self.io.hiz))
+            .flatten();
         let hiz_near = ctx
-            .resource_pool
-            .get_texture(helio_frame_api::depth::HIZ_NEAREST)
-            .cloned();
+            .written(self.io.hiz_nearest)
+            .then(|| ctx.texture(self.io.hiz_nearest))
+            .flatten();
         let needs_rebuild = match self.depth_bounds_group.as_ref() {
             Some((f, n, _)) => *f != hiz_far || *n != hiz_near,
             None => true,

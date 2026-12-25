@@ -31,16 +31,17 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Texture};
+use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
 use helio_feature_api::NodeBuild;
 use helio_frame_api::lighting::sky::{SKY_FRAME, SKY_FRAME_BYTES};
-use helio_frame_api::lighting::sun_transmittance::{self, SunTransmittance};
+use helio_frame_api::lighting::sun_transmittance;
 use helio_frame_api::rays::light_samples::{
-    self, LightPdfBatch, SamplerId, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES, LIGHT_TREE_NODES,
+    self, LightPdfBatch, LightPdfBatchPorts, SamplerId, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES,
+    LIGHT_TREE_NODES,
 };
-use helio_frame_api::rays::stream::{self, RayClass, Stream, Tracer, TracerId};
-use helio_light_api::{IesProfiles, LIGHT_LIST};
-use pulsar_scenedb::gpu::BufferKey;
+use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamPorts, Tracer, TracerId};
+use helio_light_api::{IesProfiles, SCENE_LIGHTS};
 
 use crate::{entry, storage, uniform};
 
@@ -126,7 +127,6 @@ fn add(build: &mut NodeBuild<'_, '_>, mode: Mode, tracer: TracerId) -> Result<()
         return Ok(());
     };
     let hittable = hittable(build.env);
-    let sun = sun_transmittance::current(build.env);
     let ies = build
         .env
         .setting::<IesProfiles>()
@@ -139,7 +139,7 @@ fn add(build: &mut NodeBuild<'_, '_>, mode: Mode, tracer: TracerId) -> Result<()
         .get_or_insert_with(|| Arc::new(Pipelines::new(&device)))
         .clone();
     build.graph.add_pass(Box::new(LightRayPass::new(
-        &device, &queue, pipelines, mode, tracer, sampler, hittable, sun, ies,
+        &device, &queue, pipelines, mode, tracer, sampler, hittable, ies,
     )));
     Ok(())
 }
@@ -274,6 +274,58 @@ impl Pipelines {
     }
 }
 
+/// The pins of one pass of the tracer.
+struct RayPorts {
+    lights: Port<Buffer>,
+    nodes: Opt<Buffer>,
+    leaves: Opt<Buffer>,
+    info: Opt<Buffer>,
+    sky: Port<Buffer>,
+    sun_map: Port<Texture>,
+    sun_frame: Port<Buffer>,
+    kind: RayKind,
+}
+
+enum RayKind {
+    /// A trace or a surface pass: the stream it answers.
+    Stream(StreamPorts),
+    /// Densities about the stream's hits, for the batch's questions.
+    Density {
+        rays: Port<Buffer>,
+        hits: Port<Buffer>,
+        batch: LightPdfBatchPorts,
+    },
+}
+
+impl RayPorts {
+    fn declare(io: &mut Io, mode: &Mode) -> Self {
+        let [nodes, leaves, info] =
+            [LIGHT_TREE_NODES, LIGHT_TREE_LEAVES, LIGHT_TREE_INFO].map(|c| io.maybe(c.name, c));
+        let kind = match mode {
+            Mode::Trace(s) | Mode::Surface(s) => RayKind::Stream(s.declare_tracer(io)),
+            Mode::Density(b) => {
+                let rays = b.stream.rays_contract();
+                let hits = b.stream.hits_contract();
+                RayKind::Density {
+                    rays: io.read(rays.name, rays),
+                    hits: io.read(hits.name, hits),
+                    batch: b.declare_answerer(io),
+                }
+            }
+        };
+        Self {
+            lights: io.scene(SCENE_LIGHTS),
+            nodes,
+            leaves,
+            info,
+            sky: io.optional("sky_frame", SKY_FRAME),
+            sun_map: io.optional("sun_transmittance_map", sun_transmittance::MAP),
+            sun_frame: io.optional("sun_transmittance_frame", sun_transmittance::FRAME),
+            kind,
+        }
+    }
+}
+
 /// One pass of the lights' tracer: a stream's trace, its surfaces, or a
 /// density batch about its hits.
 pub struct LightRayPass {
@@ -283,15 +335,12 @@ pub struct LightRayPass {
     hittable: Hittable,
     pipelines: Arc<Pipelines>,
     params: wgpu::Buffer,
-    sun: Option<SunTransmittance>,
-    no_sun: (wgpu::TextureView, wgpu::Buffer),
-    no_sky: wgpu::Buffer,
     ies: wgpu::TextureView,
     ies_sampler: wgpu::Sampler,
     cache: helio_core::gpu_cache::GpuCache,
     name: &'static str,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
+    decls: Vec<PortDecl>,
+    io: RayPorts,
 }
 
 impl LightRayPass {
@@ -304,33 +353,15 @@ impl LightRayPass {
         tracer: TracerId,
         sampler: SamplerId,
         hittable: Hittable,
-        sun: Option<SunTransmittance>,
         ies: Option<wgpu::TextureView>,
     ) -> Self {
-        let stream = *mode.stream();
-        let tree = [LIGHT_TREE_NODES, LIGHT_TREE_LEAVES, LIGHT_TREE_INFO];
-        let mut reads: Vec<&'static str> = vec![stream.header, stream.rays, SKY_FRAME];
-        reads.extend(tree);
-        if let Some(sun) = sun {
-            reads.extend([sun.map, sun.frame]);
-        }
-        let (name, writes) = match mode {
-            Mode::Trace(s) => (format!("LightRays {}", s.name), vec![s.hits]),
-            Mode::Surface(s) => {
-                reads.push(s.hits);
-                (
-                    format!("LightRaySurfaces {}", s.name),
-                    s.surfaces.into_iter().collect(),
-                )
-            }
-            Mode::Density(b) => {
-                reads.extend([b.stream.hits, b.header, b.queries]);
-                (
-                    format!("LightRayDensities {}", b.name),
-                    vec![b.densities, b.radiances],
-                )
-            }
+        let name = match mode {
+            Mode::Trace(s) => format!("LightRays {}", s.name),
+            Mode::Surface(s) => format!("LightRaySurfaces {}", s.name),
+            Mode::Density(b) => format!("LightRayDensities {}", b.name),
         };
+        let mut io = Io::default();
+        let ports = RayPorts::declare(&mut io, &mode);
         Self {
             mode,
             tracer,
@@ -343,20 +374,12 @@ impl LightRayPass {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            sun,
-            no_sun: sun_transmittance::stand_in(device),
-            no_sky: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Light rays no sky"),
-                size: SKY_FRAME_BYTES,
-                usage: wgpu::BufferUsages::UNIFORM,
-                mapped_at_creation: false,
-            }),
             ies: ies.unwrap_or_else(|| helio_light_api::ies_stand_in(device, queue)),
             ies_sampler: helio_light_api::ies_sampler(device),
             cache: helio_core::gpu_cache::GpuCache::new(),
             name: helio_frame_api::static_name(&name),
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&writes),
+            decls: io.into_ports(),
+            io: ports,
         }
     }
 }
@@ -366,16 +389,8 @@ impl RenderPass for LightRayPass {
         self.name
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        &[LIGHT_LIST]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     /// Only while the frame has a light a ray can meet.
@@ -395,73 +410,52 @@ impl RenderPass for LightRayPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.cache.end_frame();
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let stream = *self.mode.stream();
-        let (Some(lights), Some(rays), Some(hits), Some(nodes), Some(leaves), Some(info)) = (
-            ctx.scene_buffers
-                .get(BufferKey::of(LIGHT_LIST))
-                .map(|handle| handle.buffer.clone()),
-            binding(stream.rays),
-            binding(stream.hits),
-            binding(LIGHT_TREE_NODES),
-            binding(LIGHT_TREE_LEAVES),
-            binding(LIGHT_TREE_INFO),
+        let io = &self.io;
+        let (Some(nodes), Some(leaves), Some(info)) = (
+            ctx.try_buffer(io.nodes),
+            ctx.try_buffer(io.leaves),
+            ctx.try_buffer(io.info),
         ) else {
             return Ok(());
         };
+        let lights = ctx.buffer(io.lights);
         let [unused_read, unused_write_0, unused_write_1] = &self.pipelines.unused;
-        let (header, surfaces, queries, densities, radiances, pipeline) = match self.mode {
-            Mode::Trace(s) | Mode::Surface(s) => {
-                let (Some(header), Some(surfaces)) =
-                    (binding(s.header), s.surfaces.and_then(binding))
-                else {
-                    return Ok(());
-                };
-                let pipeline = if matches!(self.mode, Mode::Trace(_)) {
-                    &self.pipelines.nearest
-                } else {
-                    &self.pipelines.surface
-                };
-                (
-                    header,
-                    surfaces,
-                    unused_read,
-                    unused_write_0,
-                    unused_write_1,
-                    pipeline,
-                )
-            }
-            Mode::Density(b) => {
-                let (Some(header), Some(queries), Some(densities), Some(radiances)) = (
-                    binding(b.header),
-                    binding(b.queries),
-                    binding(b.densities),
-                    binding(b.radiances),
-                ) else {
-                    return Ok(());
-                };
-                (
-                    header,
-                    unused_write_0,
-                    queries,
-                    densities,
-                    radiances,
+        let (header, rays, hits, surfaces, queries, densities, radiances, pipeline) =
+            match &io.kind {
+                RayKind::Stream(stream) => {
+                    let Some(surfaces) = stream.surfaces else {
+                        return Ok(());
+                    };
+                    let pipeline = if matches!(self.mode, Mode::Trace(_)) {
+                        &self.pipelines.nearest
+                    } else {
+                        &self.pipelines.surface
+                    };
+                    (
+                        ctx.buffer(stream.header),
+                        ctx.buffer(stream.rays),
+                        ctx.buffer(stream.hits),
+                        ctx.buffer(surfaces),
+                        unused_read.clone(),
+                        unused_write_0.clone(),
+                        unused_write_1.clone(),
+                        pipeline,
+                    )
+                }
+                RayKind::Density { rays, hits, batch } => (
+                    ctx.buffer(batch.header),
+                    ctx.buffer(*rays),
+                    ctx.buffer(*hits),
+                    unused_write_0.clone(),
+                    ctx.buffer(batch.queries),
+                    ctx.buffer(batch.densities),
+                    ctx.buffer(batch.radiances),
                     &self.pipelines.density,
-                )
-            }
-        };
-        let sky = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(SKY_FRAME))
-            .unwrap_or(&self.no_sky);
-        let (sun_map, sun_frame) = self
-            .sun
-            .and_then(|sun| {
-                ctx.registry
-                    .texture_binding(sun.map)
-                    .zip(binding(sun.frame))
-            })
-            .unwrap_or((&self.no_sun.0, &self.no_sun.1));
+                ),
+            };
+        let sky = ctx.buffer(io.sky);
+        let sun_map = ctx.view(io.sun_map);
+        let sun_frame = ctx.buffer(io.sun_frame);
         let group = self.cache.bind_group(
             ctx.device,
             &wgpu::BindGroupDescriptor {
@@ -470,16 +464,16 @@ impl RenderPass for LightRayPass {
                 entries: &[
                     entry(0, &self.params),
                     entry(1, &lights),
-                    entry(2, header),
-                    entry(3, rays),
-                    entry(4, hits),
-                    entry(5, surfaces),
-                    entry(6, nodes),
-                    entry(7, leaves),
-                    entry(8, info),
-                    entry(9, queries),
-                    entry(10, densities),
-                    entry(11, sky),
+                    entry(2, &header),
+                    entry(3, &rays),
+                    entry(4, &hits),
+                    entry(5, &surfaces),
+                    entry(6, &nodes),
+                    entry(7, &leaves),
+                    entry(8, &info),
+                    entry(9, &queries),
+                    entry(10, &densities),
+                    entry(11, &sky),
                     wgpu::BindGroupEntry {
                         binding: 12,
                         resource: wgpu::BindingResource::TextureView(&self.ies),
@@ -490,14 +484,13 @@ impl RenderPass for LightRayPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 14,
-                        resource: wgpu::BindingResource::TextureView(sun_map),
+                        resource: wgpu::BindingResource::TextureView(&sun_map),
                     },
-                    entry(15, sun_frame),
-                    entry(16, radiances),
+                    entry(15, &sun_frame),
+                    entry(16, &radiances),
                 ],
             },
         );
-        let header = header.clone();
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(self.name),

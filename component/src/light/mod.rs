@@ -13,14 +13,14 @@ pub use component::LightComponent;
 pub use component::LightComponentGpuMirror;
 #[cfg(feature = "gpu")]
 pub use source_row::{
-    LIGHT_SOURCE_ENABLED_BIT, LIGHT_SOURCES_BUFFER, LightSourceRow, MAX_SUN_ANGULAR_RADIUS_DEGREES,
-    sun_angular_radius,
+    sun_angular_radius, LightSourceRow, LIGHT_SOURCES_BUFFER, LIGHT_SOURCE_ENABLED_BIT,
+    MAX_SUN_ANGULAR_RADIUS_DEGREES,
 };
 pub use sub_props::{EmitterDiskTexture, IesProfilePath, LightFunctionMaterialPath};
 
 /// The light's emission axis before its owner's world rotation.
 pub const LOCAL_LIGHT_DIRECTION: [f32; 3] = [0.0, -1.0, 0.0];
 pub use types::{
-    AreaShape, IntensityUnits, LightType, MobileQualityLevel, ShadowCacheMode,
-    area_shape_to_gpu_u32, light_type_to_gpu_u32,
+    area_shape_to_gpu_u32, light_type_to_gpu_u32, AreaShape, IntensityUnits, LightType,
+    MobileQualityLevel, ShadowCacheMode,
 };

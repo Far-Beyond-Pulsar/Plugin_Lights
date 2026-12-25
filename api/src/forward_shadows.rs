@@ -6,12 +6,12 @@
 //! occlusion (`//!use sun_occlusion`) is bound directly by the forward drawers
 //! and applied once in `light_forward.wgsl`.
 
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, ResourceKey};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, Texture, Value};
+use helio_core::{Demands, PassContext, PortReads};
 
 use crate::{
-    ShadowConfig, ShadowMatricesFrameData, ShadowQuality, SHADOW_ATLAS, SHADOW_MATRICES,
-    SHADOW_SAMPLER, SHADOW_TRANSMITTANCE, STATIC_SHADOW_ATLAS,
+    ShadowConfig, ShadowQuality, SHADOW_ATLAS, SHADOW_MATRICES, SHADOW_SAMPLER,
+    SHADOW_TRANSMITTANCE, STATIC_SHADOW_ATLAS, SUN_SHADOW_MAPS,
 };
 
 /// `light_visibility` reading the shadow maps through [`ForwardShadows`]' bind
@@ -26,6 +26,26 @@ pub const LIGHT_UNSHADOWED_SNIPPET: helio_core::shader::ShaderSnippet =
 
 /// The bind group index [`FORWARD_SHADOWS_SNIPPET`] declares.
 pub const FORWARD_SHADOWS_GROUP: u32 = 3;
+
+/// The ports [`ForwardShadows`] reads. Without what they name every light is
+/// unoccluded.
+#[derive(Clone, Copy)]
+pub struct ForwardShadowPorts {
+    atlas: Opt<Texture>,
+    static_atlas: Opt<Texture>,
+    transmittance: Opt<Texture>,
+    sampler: Opt<Value<wgpu::Sampler>>,
+    matrices: Opt<Buffer>,
+    sun_maps: Port<Value<()>>,
+}
+
+impl ForwardShadowPorts {
+    /// A drawer lighting with these samples the sun's maps: call from
+    /// `declare_frame_demands`.
+    pub fn demand(&self, demands: &mut Demands<'_>) {
+        demands.demand(self.sun_maps);
+    }
+}
 
 /// The resources a shadowed forward drawer binds ([`FORWARD_SHADOWS_GROUP`]),
 /// read from what the shadow features publish each frame; without them every
@@ -163,44 +183,39 @@ impl ForwardShadows {
         &self.layout
     }
 
-    /// The graph resources [`Self::bind_group`] reads.
-    pub fn declare(builder: &mut ResourceBuilder) {
-        for name in [
-            SHADOW_ATLAS,
-            STATIC_SHADOW_ATLAS,
-            SHADOW_SAMPLER,
-            SHADOW_TRANSMITTANCE,
-            SHADOW_MATRICES,
-        ] {
-            builder.read_optional(name);
+    /// The ports [`Self::bind_group`] reads.
+    pub fn declare(io: &mut Io) -> ForwardShadowPorts {
+        ForwardShadowPorts {
+            atlas: io.maybe("shadow_atlas", SHADOW_ATLAS),
+            static_atlas: io.maybe("static_shadow_atlas", STATIC_SHADOW_ATLAS),
+            transmittance: io.maybe("shadow_transmittance", SHADOW_TRANSMITTANCE),
+            sampler: io.maybe("shadow_sampler", SHADOW_SAMPLER),
+            matrices: io.maybe("shadow_matrices", SHADOW_MATRICES),
+            sun_maps: io.optional("sun_shadow_maps", SUN_SHADOW_MAPS),
         }
     }
 
     /// The group for this frame's shadow views, rebuilt when what they publish
     /// changes.
-    pub fn bind_group(&mut self, ctx: &PassContext) -> &wgpu::BindGroup {
-        let view = |name, absent: &wgpu::TextureView| {
-            ctx.registry
-                .get::<&wgpu::TextureView>(ResourceKey::new(name))
-                .unwrap_or(absent)
-                .clone()
+    pub fn bind_group(
+        &mut self,
+        ctx: &PassContext,
+        ports: &ForwardShadowPorts,
+    ) -> &wgpu::BindGroup {
+        let view = |port, absent: &wgpu::TextureView| {
+            ctx.try_view(port).unwrap_or_else(|| absent.clone())
         };
+        let sampler = ctx.try_value(ports.sampler);
         let bound = Bound {
             matrices: ctx
-                .registry
-                .get::<ShadowMatricesFrameData<'_>>(crate::shadow_matrices())
-                .map_or(&self.no_matrices, |views| views.shadow_matrices)
-                .clone(),
+                .try_buffer(ports.matrices)
+                .unwrap_or_else(|| self.no_matrices.clone()),
             textures: [
-                view(SHADOW_ATLAS, &self.no_atlas),
-                view(STATIC_SHADOW_ATLAS, &self.no_atlas),
-                view(SHADOW_TRANSMITTANCE, &self.no_transmittance),
+                view(ports.atlas, &self.no_atlas),
+                view(ports.static_atlas, &self.no_atlas),
+                view(ports.transmittance, &self.no_transmittance),
             ],
-            sampler: ctx
-                .registry
-                .get::<&wgpu::Sampler>(ResourceKey::new(SHADOW_SAMPLER))
-                .unwrap_or(&self.sampler)
-                .clone(),
+            sampler: sampler.as_deref().unwrap_or(&self.sampler).clone(),
         };
         if self.bound.as_ref().is_none_or(|(last, _)| *last != bound) {
             let texture = |binding, at: usize| wgpu::BindGroupEntry {

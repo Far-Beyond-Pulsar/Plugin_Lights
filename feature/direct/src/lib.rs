@@ -55,18 +55,26 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_core::graph::ports::{
+    Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Ports, Texture,
+};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_feature_api::{
     BuildEnv, Feature, FeatureRegistrar, NodeBuild, NodeDescriptor, ParamDesc,
 };
 use helio_frame_api::denoise::{self, Signal, TraceBlock};
 use helio_frame_api::history::{self, Need};
+use helio_frame_api::lighting::{DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS};
 use helio_frame_api::lighting::traced_specular::{self, TracedSpecular};
 use helio_frame_api::rays::light_samples::{
     self, LightBatch, LightEvaluation, ShaderResourceCounts,
 };
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamHeader};
+use helio_frame_api::gbuffer::{GBufferReads, DEPTH, EXTRA, SSS};
+use helio_frame_api::rays::light_samples::LightBatchPorts;
+use helio_frame_api::rays::stream::StreamPorts;
 use helio_frame_api::sampling::HASH_SNIPPET;
 use helio_frame_api::view::view_of;
 use helio_frame_api::{FrameNode, Slot};
@@ -99,27 +107,10 @@ pub const TILE_SIDE: u32 = 8;
 /// 1 header + 64 presampled `(light, probability)` entries).
 pub const TILE_STRIDE: u64 = 65;
 
+pub use helio_light_api::{diffuse_signal, specular_signal};
+
 const HAS_PREVIOUS: u32 = 1;
 const REUSE: u32 = 2;
-
-/// Graph keys between the pass's stages.
-const STATE: &str = "direct_state";
-const PICKS: &str = "direct_picks";
-const RESERVOIRS: &str = "direct_reservoirs";
-
-/// The direct pass's diffuse signal (irradiance, with its light's change:
-/// `Signal::change`).
-pub fn diffuse_signal(block: TraceBlock) -> Signal {
-    Signal::irradiance("direct_diffuse", block).with_change()
-}
-
-/// The direct pass's specular signal: a lobe-estimate radiance signal
-/// (`RadianceSample::Lobe`, with a confidence). Input 0: rgb demodulated by the
-/// lobe's split-sum albedo and the light's distance; input 1: the light's
-/// direction and confidence.
-pub fn specular_signal(block: TraceBlock) -> Signal {
-    Signal::radiance_lobe("direct_specular", block).with_confidence()
-}
 
 /// `DirectFrame` (`direct.wgsl`).
 #[repr(C)]
@@ -194,27 +185,9 @@ impl Names {
     }
 }
 
-/// Uniform usage for all intra-frame transient buffers so the frame graph's
-/// `TransientBufferPool` can alias disjoint stages into shared memory.
-const TRANSIENT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
-    .union(wgpu::BufferUsages::COPY_DST)
-    .union(wgpu::BufferUsages::COPY_SRC);
-
-/// Transient buffer pool keys for `DirectPass`.
-const TB_PICKS: &str = "direct_picks";
-const TB_TEXELS: &str = "direct_texels";
-const TB_NEIGHBOURS: &str = "direct_neighbours";
-const TB_TILE_SAMPLES: &str = "direct_tile_samples";
-const TB_V1_RAYS: &str = "direct_v1_rays";
-const TB_V1_HITS: &str = "direct_v1_hits";
-const TB_V2_RAYS: &str = "direct_v2_rays";
-const TB_V2_HITS: &str = "direct_v2_hits";
-const TB_EXACT_QUERIES: &str = "direct_exact_queries";
-const TB_EXACT_SAMPLES: &str = "direct_exact_samples";
-
 /// The buffers of one traced size. Persistent buffers stay allocated across
-/// frames; intra-frame buffers are acquired from `PassContext::transient_buffers`
-/// and released as soon as their last consumer finishes.
+/// frames; intra-frame buffers are leased per stage port and released by the graph
+/// once their last reader has recorded.
 struct Buffers {
     traced: [u32; 2],
     /// The two reservoir sets: this frame's is `latest`.
@@ -259,23 +232,6 @@ fn header_buffer(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
             | wgpu::BufferUsages::INDIRECT,
         mapped_at_creation: false,
     })
-}
-
-fn acquire_transient(
-    ctx: &PassContext,
-    key: &'static str,
-    label: &'static str,
-    size: u64,
-) -> wgpu::Buffer {
-    ctx.transient_buffers.acquire(
-        ctx.device,
-        key,
-        helio_core::graph::TransientBufferDesc {
-            label,
-            size: size.max(16),
-            usage: TRANSIENT_USAGE,
-        },
-    )
 }
 
 impl Buffers {
@@ -341,6 +297,100 @@ impl Buffers {
         u64::from(
             self.traced[0].max(1).div_ceil(TILE_SIDE) * self.traced[1].max(1).div_ceil(TILE_SIDE),
         )
+    }
+}
+
+/// What the stages hand each other, leased from the graph's transient pool
+/// until the last stage that reads it has recorded.
+const fn stage_buffer(name: &'static str, id: &'static str, stride: u64) -> Contract<Buffer> {
+    Contract::buffer(name, Layout { id, stride })
+}
+const PICKS: Contract<Buffer> = stage_buffer("direct_picks", "helio.direct_picks", 32);
+const TEXELS: Contract<Buffer> = stage_buffer("direct_state", "helio.direct_texels", 48);
+const NEIGHBOURS: Contract<Buffer> = stage_buffer("direct_neighbours", "helio.u32", 4);
+const TILE_SAMPLES: Contract<Buffer> =
+    stage_buffer("direct_tile_samples", "helio.direct_tile_samples", 8);
+pub const RESERVOIRS: Contract<Buffer> =
+    stage_buffer("direct_reservoirs", "helio.direct_reservoirs", RESERVOIR_BYTES);
+
+/// One stage's pins (the graph's `eval` pins are declared first, so their
+/// handles are the same for every stage that evaluates lights).
+struct StageIo {
+    gbuffer: GBufferReads,
+    depth: Port<Texture>,
+    sss: Opt<Texture>,
+    extra: Opt<Texture>,
+    pixels: Port<Texture>,
+    face: Port<Texture>,
+    tile_samples: Option<Port<Buffer>>,
+    picks: Option<Port<Buffer>>,
+    texels: Option<Port<Buffer>>,
+    neighbours: Option<Port<Buffer>>,
+    reservoirs: Option<Port<Buffer>>,
+    streams: [Option<StreamPorts>; 2],
+    exact: Option<LightBatchPorts>,
+    signals: Option<[Port<Texture>; 4]>,
+}
+
+impl StageIo {
+    /// The pins of `stage`; `eval` is declared first where the stage
+    /// evaluates lights.
+    fn declare(io: &mut Io, stage: Stage, names: &Names) -> Self {
+        let gbuffer = GBufferReads::declare(io);
+        let mut ports = Self {
+            gbuffer,
+            depth: io.read("depth", DEPTH),
+            sss: io.maybe("sss", SSS),
+            extra: io.maybe("extra", EXTRA),
+            pixels: io.read("history_pixels", history::PIXELS),
+            face: io.read(history::FACE.name, history::FACE),
+            tile_samples: None,
+            picks: None,
+            texels: None,
+            neighbours: None,
+            reservoirs: None,
+            streams: [None, None],
+            exact: None,
+            signals: None,
+        };
+        let [v1, v2] = names.streams;
+        match stage {
+            Stage::Candidates => {
+                ports.tile_samples = Some(io.publish("tile_samples", TILE_SAMPLES));
+                ports.picks = Some(io.publish("picks", PICKS));
+                ports.texels = Some(io.publish("texels", TEXELS));
+                ports.streams[0] = Some(v1.declare_owner(io));
+            }
+            Stage::Reuse => {
+                ports.picks = Some(io.read("picks", PICKS));
+                ports.texels = Some(io.read("texels", TEXELS));
+                ports.streams[0] = Some(v1.declare_reader(io));
+                ports.neighbours = Some(io.publish("neighbours", NEIGHBOURS));
+                ports.reservoirs = Some(io.publish("reservoirs", RESERVOIRS));
+                ports.streams[1] = Some(v2.declare_owner(io));
+            }
+            Stage::Combine => {
+                ports.picks = Some(io.read("picks", PICKS));
+                ports.texels = Some(io.read("texels", TEXELS));
+                ports.neighbours = Some(io.read("neighbours", NEIGHBOURS));
+                ports.reservoirs = Some(io.read("reservoirs", RESERVOIRS));
+                ports.streams[1] = Some(v2.declare_reader(io));
+                ports.exact = Some(names.exact.declare_owner(io));
+            }
+            Stage::Shade => {
+                ports.picks = Some(io.read("picks", PICKS));
+                ports.texels = Some(io.read("texels", TEXELS));
+                ports.reservoirs = Some(io.read("reservoirs", RESERVOIRS));
+                ports.exact = Some(names.exact.declare_reader(io));
+                ports.signals = Some([
+                    io.publish("diffuse_signal_0", names.diffuse.input(0)),
+                    io.publish("diffuse_signal_1", names.diffuse.input(1)),
+                    io.publish("specular_signal_0", names.specular.input(0)),
+                    io.publish("specular_signal_1", names.specular.input(1)),
+                ]);
+            }
+        }
+        ports
     }
 }
 
@@ -696,24 +746,26 @@ impl State {
     }
 
     /// The stage's `@group(0)` bind group for `pipeline_idx`.
-    fn bind_pipeline(&mut self, ctx: &PassContext, pipeline_idx: usize) -> Option<wgpu::BindGroup> {
+    fn bind_pipeline(
+        &mut self,
+        ctx: &PassContext,
+        io: &StageIo,
+        pipeline_idx: usize,
+    ) -> Option<wgpu::BindGroup> {
         let buffers = self.buffers.as_ref()?;
-        let group = ctx
-            .registry
-            .get::<helio_core::ViewGroup<'_, 4>>(ResourceKey::new(
-                helio_frame_api::gbuffer::GROUP,
-            ))?;
-        let pixels = ctx
-            .registry
-            .texture_view(ResourceKey::new(history::PIXELS))?;
-        let face = ctx.registry.texture_view(ResourceKey::new(history::FACE))?;
-        let optional = |name: &'static str| {
-            ctx.registry
-                .texture_view(ResourceKey::new(name))
-                .unwrap_or(&self.stand_in)
-        };
-        let sss = optional(helio_frame_api::gbuffer::SSS);
-        let extra = optional(helio_frame_api::gbuffer::EXTRA);
+        let gbuffer = [
+            ctx.view(io.gbuffer.albedo),
+            ctx.view(io.gbuffer.normal),
+            ctx.view(io.gbuffer.orm),
+            ctx.view(io.gbuffer.emissive),
+        ];
+        let depth = ctx.view(io.depth);
+        let pixels = ctx.view(io.pixels);
+        let face = ctx.view(io.face);
+        let sss = ctx.try_view(io.sss).unwrap_or_else(|| self.stand_in.clone());
+        let extra = ctx
+            .try_view(io.extra)
+            .unwrap_or_else(|| self.stand_in.clone());
         let view = |binding, view| wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
@@ -723,7 +775,7 @@ impl State {
                 let entries = [
                     entry(0, &self.frame),
                     entry(1, ctx.camera),
-                    view(2, ctx.depth),
+                    view(2, &depth),
                     entry(25, buffers.tile_samples.as_ref()?),
                 ];
                 self.cache.bind_group(
@@ -739,15 +791,15 @@ impl State {
                 let entries = [
                     entry(0, &self.frame),
                     entry(1, ctx.camera),
-                    view(2, ctx.depth),
-                    view(3, group.views[0]),
-                    view(4, group.views[1]),
-                    view(5, group.views[2]),
-                    view(6, group.views[3]),
-                    view(7, sss),
-                    view(8, extra),
-                    view(9, pixels),
-                    view(27, face),
+                    view(2, &depth),
+                    view(3, &gbuffer[0]),
+                    view(4, &gbuffer[1]),
+                    view(5, &gbuffer[2]),
+                    view(6, &gbuffer[3]),
+                    view(7, &sss),
+                    view(8, &extra),
+                    view(9, &pixels),
+                    view(27, &face),
                     entry(10, &buffers.reservoirs[buffers.latest ^ 1]),
                     entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),
@@ -769,13 +821,13 @@ impl State {
                 let entries = [
                     entry(0, &self.frame),
                     entry(1, ctx.camera),
-                    view(2, ctx.depth),
-                    view(3, group.views[0]),
-                    view(4, group.views[1]),
-                    view(5, group.views[2]),
-                    view(6, group.views[3]),
-                    view(7, sss),
-                    view(8, extra),
+                    view(2, &depth),
+                    view(3, &gbuffer[0]),
+                    view(4, &gbuffer[1]),
+                    view(5, &gbuffer[2]),
+                    view(6, &gbuffer[3]),
+                    view(7, &sss),
+                    view(8, &extra),
                     entry(10, &buffers.reservoirs[buffers.latest ^ 1]),
                     entry(11, &buffers.reservoirs[buffers.latest]),
                     entry(12, buffers.picks.as_ref()?),
@@ -796,13 +848,13 @@ impl State {
                 let entries = [
                     entry(0, &self.frame),
                     entry(1, ctx.camera),
-                    view(2, ctx.depth),
-                    view(3, group.views[0]),
-                    view(4, group.views[1]),
-                    view(5, group.views[2]),
-                    view(6, group.views[3]),
-                    view(7, sss),
-                    view(8, extra),
+                    view(2, &depth),
+                    view(3, &gbuffer[0]),
+                    view(4, &gbuffer[1]),
+                    view(5, &gbuffer[2]),
+                    view(6, &gbuffer[3]),
+                    view(7, &sss),
+                    view(8, &extra),
                     entry(11, &buffers.reservoirs[buffers.latest]),
                     entry(13, buffers.texels.as_ref()?),
                     entry(14, buffers.neighbours.as_ref()?),
@@ -822,13 +874,13 @@ impl State {
                 let entries = [
                     entry(0, &self.frame),
                     entry(1, ctx.camera),
-                    view(2, ctx.depth),
-                    view(3, group.views[0]),
-                    view(4, group.views[1]),
-                    view(5, group.views[2]),
-                    view(6, group.views[3]),
-                    view(7, sss),
-                    view(8, extra),
+                    view(2, &depth),
+                    view(3, &gbuffer[0]),
+                    view(4, &gbuffer[1]),
+                    view(5, &gbuffer[2]),
+                    view(6, &gbuffer[3]),
+                    view(7, &sss),
+                    view(8, &extra),
                     entry(11, &buffers.reservoirs[buffers.latest]),
                     entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),
@@ -850,13 +902,13 @@ impl State {
                 let entries = [
                     entry(0, &self.frame),
                     entry(1, ctx.camera),
-                    view(2, ctx.depth),
-                    view(3, group.views[0]),
-                    view(4, group.views[1]),
-                    view(5, group.views[2]),
-                    view(6, group.views[3]),
-                    view(7, sss),
-                    view(8, extra),
+                    view(2, &depth),
+                    view(3, &gbuffer[0]),
+                    view(4, &gbuffer[1]),
+                    view(5, &gbuffer[2]),
+                    view(6, &gbuffer[3]),
+                    view(7, &sss),
+                    view(8, &extra),
                     entry(11, &buffers.reservoirs[buffers.latest]),
                     entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),
@@ -900,10 +952,8 @@ pub struct DirectPass {
     /// with `present`).
     lit: Arc<AtomicBool>,
     content: light_samples::ContentFn,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
-    optional_reads: &'static [&'static str],
-    scene_buffers: &'static [&'static str],
+    decls: Vec<PortDecl>,
+    io: StageIo,
 }
 
 impl DirectPass {
@@ -949,25 +999,8 @@ impl RenderPass for DirectPass {
         }
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        self.scene_buffers
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(helio_frame_api::gbuffer::GROUP);
-        builder.read_optional(helio_frame_api::gbuffer::SSS);
-        builder.read_optional(helio_frame_api::gbuffer::EXTRA);
-        for &name in self.optional_reads {
-            builder.read_optional(name);
-        }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
@@ -1008,17 +1041,6 @@ impl RenderPass for DirectPass {
         if self.stage == Stage::Candidates {
             state.cache.end_frame();
         }
-        if ctx
-            .registry
-            .get::<helio_core::ViewGroup<'_, 4>>(ResourceKey::new(helio_frame_api::gbuffer::GROUP))
-            .is_none()
-            || ctx
-                .registry
-                .texture_view(ResourceKey::new(history::PIXELS))
-                .is_none()
-        {
-            return Ok(());
-        }
         let rays = state.config.rays();
         let Some(buffers) = state.buffers.as_mut() else {
             return Ok(());
@@ -1026,62 +1048,59 @@ impl RenderPass for DirectPass {
         let n = buffers.traced_count();
         let tiles = buffers.tile_count();
         let traced = buffers.traced;
+        let io = &self.io;
+        let lease = |port: Option<Port<Buffer>>, label: &'static str, size: u64| {
+            port.map(|port| ctx.lease_buffer(port, label, size.max(16)))
+        };
+        let [v1, v2] = &io.streams;
         match self.stage {
             Stage::Candidates => {
-                buffers.tile_samples = Some(acquire_transient(
-                    ctx,
-                    TB_TILE_SAMPLES,
+                buffers.tile_samples = lease(
+                    io.tile_samples,
                     "Direct tile samples",
                     tiles * TILE_STRIDE * 8,
-                ));
-                buffers.picks = Some(acquire_transient(ctx, TB_PICKS, "Direct picks", n * 32));
-                buffers.texels = Some(acquire_transient(ctx, TB_TEXELS, "Direct texels", n * 48));
-                buffers.v1_rays = Some(acquire_transient(
-                    ctx,
-                    TB_V1_RAYS,
+                );
+                buffers.picks = lease(io.picks, "Direct picks", n * 32);
+                buffers.texels = lease(io.texels, "Direct texels", n * 48);
+                buffers.v1_rays = lease(
+                    v1.as_ref().map(|s| s.rays),
                     "Direct v1 rays",
                     n * u64::from(rays[0]) * stream::SceneRay::BYTES,
-                ));
-                buffers.v1_hits = Some(acquire_transient(
-                    ctx,
-                    TB_V1_HITS,
+                );
+                buffers.v1_hits = lease(
+                    v1.as_ref().map(|s| s.hits),
                     "Direct v1 hits",
                     n * u64::from(rays[0]) * stream::SceneHit::BYTES,
-                ));
+                );
             }
             Stage::Reuse => {
-                buffers.neighbours = Some(acquire_transient(
-                    ctx,
-                    TB_NEIGHBOURS,
+                buffers.neighbours = lease(
+                    io.neighbours,
                     "Direct neighbours",
                     n * 4 * u64::from(MAX_NEIGHBOURS),
-                ));
-                buffers.v2_rays = Some(acquire_transient(
-                    ctx,
-                    TB_V2_RAYS,
+                );
+                buffers.v2_rays = lease(
+                    v2.as_ref().map(|s| s.rays),
                     "Direct v2 rays",
                     n * u64::from(rays[1]) * stream::SceneRay::BYTES,
-                ));
-                buffers.v2_hits = Some(acquire_transient(
-                    ctx,
-                    TB_V2_HITS,
+                );
+                buffers.v2_hits = lease(
+                    v2.as_ref().map(|s| s.hits),
                     "Direct v2 hits",
                     n * u64::from(rays[1]) * stream::SceneHit::BYTES,
-                ));
+                );
             }
             Stage::Combine => {
-                buffers.exact_queries = Some(acquire_transient(
-                    ctx,
-                    TB_EXACT_QUERIES,
+                buffers.exact_queries = lease(
+                    io.exact.as_ref().map(|e| e.queries),
                     "Direct exact queries",
                     n * light_samples::LightQuery::BYTES,
-                ));
-                buffers.exact_samples = Some(acquire_transient(
-                    ctx,
-                    TB_EXACT_SAMPLES,
+                );
+                buffers.exact_samples = lease(
+                    io.exact.as_ref().map(|e| e.samples),
                     "Direct exact samples",
                     n * light_samples::LightSample::BYTES,
-                ));
+                );
             }
             Stage::Shade => {}
         }
@@ -1105,7 +1124,7 @@ impl RenderPass for DirectPass {
             }
         }
         for &(scope, pipeline) in scopes {
-            let Some(group0) = state.bind_pipeline(ctx, pipeline) else {
+            let Some(group0) = state.bind_pipeline(ctx, &self.io, pipeline) else {
                 continue;
             };
             let dispatch = if pipeline == 0 { tile_groups } else { groups };
@@ -1130,90 +1149,52 @@ impl RenderPass for DirectPass {
             ctx.end_gpu_scope(&mut cmds, scope);
         }
         drop(cmds);
-        match self.stage {
-            Stage::Candidates => {
-                ctx.transient_buffers.release(TB_TILE_SAMPLES);
-            }
-            Stage::Reuse => {
-                ctx.transient_buffers.release(TB_V1_RAYS);
-                ctx.transient_buffers.release(TB_V1_HITS);
-            }
-            Stage::Combine => {
-                ctx.transient_buffers.release(TB_NEIGHBOURS);
-                ctx.transient_buffers.release(TB_V2_RAYS);
-                ctx.transient_buffers.release(TB_V2_HITS);
-            }
-            Stage::Shade => {
-                ctx.transient_buffers.release(TB_EXACT_QUERIES);
-                ctx.transient_buffers.release(TB_EXACT_SAMPLES);
-                ctx.transient_buffers.release(TB_PICKS);
-                ctx.transient_buffers.release(TB_TEXELS);
-                if let Some(buffers) = state.buffers.as_mut() {
-                    buffers.primed = true;
-                }
+        if self.stage == Stage::Shade {
+            if let Some(buffers) = state.buffers.as_mut() {
+                buffers.primed = true;
             }
         }
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo<'_>) {
         let state = self.state.lock().unwrap();
         let Some(buffers) = state.buffers.as_ref() else {
             return;
         };
-        let names = &state.names;
-        let writer = self.name();
+        let io = &self.io;
+        let mut buffer = |port: Option<Port<Buffer>>, buffer: Option<&wgpu::Buffer>| {
+            if let (Some(port), Some(buffer)) = (port, buffer) {
+                ports.publish_buffer(port, buffer);
+            }
+        };
         match self.stage {
             Stage::Candidates => {
-                if let (Some(rays), Some(hits), Some(picks), Some(texels)) = (
-                    buffers.v1_rays.as_ref(),
-                    buffers.v1_hits.as_ref(),
-                    buffers.picks.as_ref(),
-                    buffers.texels.as_ref(),
-                ) {
-                    frame.write_buffer_binding(
-                        names.streams[0].header,
-                        &buffers.stream_headers[0],
-                        writer,
-                    );
-                    frame.write_buffer_binding(names.streams[0].rays, rays, writer);
-                    frame.write_buffer_binding(names.streams[0].hits, hits, writer);
-                    frame.write_buffer_binding(PICKS, picks, writer);
-                    frame.write_buffer_binding(STATE, texels, writer);
-                }
+                let v1 = io.streams[0].as_ref();
+                buffer(io.tile_samples, buffers.tile_samples.as_ref());
+                buffer(v1.map(|s| s.header), Some(&buffers.stream_headers[0]));
+                buffer(v1.map(|s| s.rays), buffers.v1_rays.as_ref());
+                buffer(v1.map(|s| s.hits), buffers.v1_hits.as_ref());
+                buffer(io.picks, buffers.picks.as_ref());
+                buffer(io.texels, buffers.texels.as_ref());
             }
             Stage::Reuse => {
-                if let (Some(rays), Some(hits)) =
-                    (buffers.v2_rays.as_ref(), buffers.v2_hits.as_ref())
-                {
-                    frame.write_buffer_binding(
-                        names.streams[1].header,
-                        &buffers.stream_headers[1],
-                        writer,
-                    );
-                    frame.write_buffer_binding(names.streams[1].rays, rays, writer);
-                    frame.write_buffer_binding(names.streams[1].hits, hits, writer);
-                    frame.write_buffer_binding(
-                        RESERVOIRS,
-                        &buffers.reservoirs[buffers.latest],
-                        writer,
-                    );
-                }
+                let v2 = io.streams[1].as_ref();
+                buffer(v2.map(|s| s.header), Some(&buffers.stream_headers[1]));
+                buffer(v2.map(|s| s.rays), buffers.v2_rays.as_ref());
+                buffer(v2.map(|s| s.hits), buffers.v2_hits.as_ref());
+                buffer(io.neighbours, buffers.neighbours.as_ref());
+                buffer(io.reservoirs, Some(&buffers.reservoirs[buffers.latest]));
             }
             Stage::Combine => {
-                if let (Some(queries), Some(samples)) = (
-                    buffers.exact_queries.as_ref(),
-                    buffers.exact_samples.as_ref(),
-                ) {
-                    frame.write_buffer_binding(names.exact.header, &buffers.exact_header, writer);
-                    frame.write_buffer_binding(names.exact.queries, queries, writer);
-                    frame.write_buffer_binding(names.exact.samples, samples, writer);
-                }
+                let exact = io.exact.as_ref();
+                buffer(exact.map(|e| e.header), Some(&buffers.exact_header));
+                buffer(exact.map(|e| e.queries), buffers.exact_queries.as_ref());
+                buffer(exact.map(|e| e.samples), buffers.exact_samples.as_ref());
             }
             Stage::Shade => {
-                let inputs = names.diffuse.inputs.iter().chain(&names.specular.inputs);
-                for (name, view) in inputs.zip(&buffers.views) {
-                    frame.write_texture_binding(*name, view, writer);
+                for (port, view) in io.signals.iter().flatten().zip(&buffers.views) {
+                    ports.publish_view(*port, view);
                 }
             }
         }
@@ -1225,14 +1206,6 @@ fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
         binding,
         resource: buffer.as_entire_binding(),
     }
-}
-
-fn batch_names(batch: &LightBatch) -> [&'static str; 3] {
-    [batch.header, batch.queries, batch.samples]
-}
-
-fn stream_names(stream: &Stream) -> [&'static str; 3] {
-    [stream.header, stream.rays, stream.hits]
 }
 
 /// Adds the direct pass's stages, the occlusion traces, and the final exact-emission
@@ -1278,9 +1251,6 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
     let signal = diffuse_signal(config.block);
     let traced = signal.traced_size([frame.internal_width.max(1), frame.internal_height.max(1)]);
     let names = Names::new(&config, traced[0] * traced[1]);
-    let eval_reads = evaluation.reads();
-    let eval_optional = evaluation.optional_reads();
-    let eval_scene_buffers = evaluation.scene_buffers();
     let state = Arc::new(Mutex::new(State::new(
         build.env, config, names, evaluation,
     )?));
@@ -1289,62 +1259,26 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
     let content = light_samples::content(build.env);
     let exact = names.exact;
     let [v1, v2] = names.streams;
-    let gbuffer = [
-        helio_frame_api::gbuffer::GROUP,
-        helio_frame_api::gbuffer::DEPTH,
-        history::PIXELS,
-        history::FACE,
-    ];
-    let stage = |stage: Stage, reads: &[&'static str], writes: &[&'static str]| {
-        let mut all = gbuffer.to_vec();
-        all.extend_from_slice(reads);
-        if matches!(stage, Stage::Candidates | Stage::Reuse | Stage::Combine) {
-            for &r in eval_reads {
-                if !all.contains(&r) {
-                    all.push(r);
-                }
-            }
+    let stage = |stage: Stage| {
+        let mut io = Io::default();
+        if stage != Stage::Shade {
+            state.lock().unwrap().evaluation.declare(&mut io);
         }
-        let uses_eval = matches!(stage, Stage::Candidates | Stage::Reuse | Stage::Combine);
+        let ports = StageIo::declare(&mut io, stage, &names);
         Box::new(DirectPass {
             stage,
             state: state.clone(),
             present: present.clone(),
             lit: lit.clone(),
             content: content.clone(),
-            reads: helio_frame_api::static_names(&all),
-            writes: helio_frame_api::static_names(writes),
-            optional_reads: if uses_eval { eval_optional } else { &[] },
-            scene_buffers: if uses_eval { eval_scene_buffers } else { &[] },
+            decls: io.into_ports(),
+            io: ports,
         })
     };
-    let candidates = stage(
-        Stage::Candidates,
-        &[],
-        &[&stream_names(&v1)[..], &[PICKS, STATE]].concat(),
-    );
-    let reuse = stage(
-        Stage::Reuse,
-        &[v1.hits, PICKS, STATE],
-        &[&stream_names(&v2)[..], &[RESERVOIRS]].concat(),
-    );
-    let combine = stage(
-        Stage::Combine,
-        &[v2.hits, RESERVOIRS, STATE, PICKS],
-        &batch_names(&exact),
-    );
-    let outputs: Vec<&'static str> = names
-        .diffuse
-        .inputs
-        .iter()
-        .chain(&names.specular.inputs)
-        .copied()
-        .collect();
-    let shade = stage(
-        Stage::Shade,
-        &[exact.samples, RESERVOIRS, STATE, PICKS],
-        &outputs,
-    );
+    let candidates = stage(Stage::Candidates);
+    let reuse = stage(Stage::Reuse);
+    let combine = stage(Stage::Combine);
+    let shade = stage(Stage::Shade);
     // Ensure the frame's light tree builds before `DirectCandidates` reads it.
     light_samples::tree(build)?;
     build.graph.add_pass(candidates);
@@ -1384,6 +1318,45 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
     built
 }
 
+/// The pins of the direct light node: what of the frame its passes read and
+/// what the lighting reads of them.
+#[derive(Clone, Copy)]
+pub struct DirectNodePorts {
+    pub gbuffer: GBufferReads,
+    pub depth: Port<Texture>,
+    pub sss: Opt<Texture>,
+    pub extra: Opt<Texture>,
+    pub pixels: Port<Texture>,
+    pub diffuse: [Port<Texture>; 2],
+    pub specular: Port<Texture>,
+    pub visibility: Port<Texture>,
+    pub visibility_lights: Port<Buffer>,
+}
+
+impl Ports for DirectNodePorts {
+    fn declare(io: &mut Io) -> Self {
+        let diffuse = helio_light_api::diffuse_signal(TraceBlock::One);
+        let specular = helio_light_api::specular_signal(TraceBlock::One);
+        Self {
+            gbuffer: GBufferReads::declare(io),
+            depth: io.read("depth", DEPTH),
+            sss: io.maybe("sss", SSS),
+            extra: io.maybe("extra", EXTRA),
+            pixels: io.read("history_pixels", history::PIXELS),
+            diffuse: [
+                io.publish("direct_diffuse_0", diffuse.output(0)),
+                io.publish("direct_diffuse_1", diffuse.output(1)),
+            ],
+            specular: io.publish("direct_specular_0", specular.output(0)),
+            visibility: io.publish("directional_visibility", DIRECTIONAL_VISIBILITY),
+            visibility_lights: io.publish(
+                "directional_visibility_lights",
+                DIRECTIONAL_VISIBILITY_LIGHTS,
+            ),
+        }
+    }
+}
+
 /// The lights' direct pass as a feature (module docs).
 pub struct DirectLightFeature;
 
@@ -1412,11 +1385,14 @@ impl Feature for DirectLightFeature {
                         .setting::<DirectSettings>()
                         .copied()
                         .unwrap_or_default();
-                    self::build(build, &settings)
+                    // Every pass it adds declares ports of its own (streams,
+                    // signals, the samplers'): the node shows the frame's.
+                    build.hidden(|build| self::build(build, &settings))
                 },
             )
             .with_param(ParamDesc::boolean("enabled", "Enabled", true))
-            .with_generated_pins()
+            .with_ports::<DirectNodePorts>()
+            .main_only()
             .in_slot(Slot::LightingInputs, 1),
         );
     }
