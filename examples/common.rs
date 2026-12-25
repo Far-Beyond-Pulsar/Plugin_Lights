@@ -194,6 +194,19 @@ pub fn spawn_object(
     transform: Mat4,
     radius: f32,
 ) -> SceneResult<Entity> {
+    spawn_graph_object(world, mesh, material, transform, radius, 0)
+}
+
+/// [`spawn_object`] whose surface is evaluated by the material graph
+/// registered under `graph_hash` (`helio_mats::register_graph_source`).
+pub fn spawn_graph_object(
+    world: &mut World,
+    mesh: Entity,
+    material: Entity,
+    transform: Mat4,
+    radius: f32,
+    graph_hash: u64,
+) -> SceneResult<Entity> {
     let mirror = world
         .gpu_mirror()
         .cloned()
@@ -236,7 +249,7 @@ pub fn spawn_object(
         indices.offset,
         vertices.offset as i32,
         material_component.material_class,
-        0,
+        graph_hash,
         0,
     ));
     let entity = world.spawn();
