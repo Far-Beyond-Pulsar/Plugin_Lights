@@ -12,14 +12,16 @@
 //! - words `48..176`: 64 z-bins, each `(min_sorted_idx, max_sorted_idx)`.
 //! - `sorted_offset..`: `local_count` frustum-visible local light row indices
 //!   sorted by minimum z-bin.
-//! - `masks_offset..`: `num_tiles_x * num_tiles_y * words_per_tile` bitmask
-//!   words (bit `s` set iff sorted local light `s` overlaps the tile).
+//! - `masks_offset..`: `words_per_tile` bitmask words for each of the
+//!   `num_tiles_x` tile columns, then for each of the `num_tiles_y` tile rows
+//!   (bit `s` set iff sorted local light `s`'s screen rectangle spans that
+//!   column or row). A tile's lights are its column's word AND its row's.
 //! - `remapped_offset..`: `remapped_count` live local light row indices for
 //!   portal-remapped pixels whose world position lies in another space.
 
 use helio_core::graph::ports::{Buffer, Contract, Layout, Value};
 
-/// Base screen-tile side in pixels (shift 4 = 16 px).
+/// Screen-tile side in pixels.
 pub const TILE_SIZE: u32 = 16;
 /// Number of logarithmic depth bins along camera view Z.
 pub const LIGHT_ZBINS_COUNT: u32 = 64;
@@ -59,7 +61,6 @@ pub struct LightZBinGrid {
     pub tile_light_counts: wgpu::Buffer,
     pub num_tiles_x: u32,
     pub num_tiles_y: u32,
-    pub tile_shift: u32,
 }
 
 /// Stand-in empty [`LIGHT_ZBIN_DATA`] buffer bound when no light culling pass

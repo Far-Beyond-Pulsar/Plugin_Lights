@@ -83,14 +83,25 @@ fn sun_occlusion_texel(p: vec3<f32>, e: u32, level: u32) -> SunOcclusionTexel {
     return SunOcclusionTexel(l.texel + vec2<i32>(whole), c - whole);
 }
 
+// Where the entry of page `page` of level `level` in table `slot` is.
+fn sun_occlusion_entry_index(slot: u32, level: u32, page: vec2<i32>) -> u32 {
+    let side = 1u << SUN_OCCLUSION_WINDOW_SHIFT;
+    let wrap = vec2<u32>(page) & vec2<u32>(side - 1u);
+    return ((slot * SUN_OCCLUSION_LEVEL_COUNT + level) * side + wrap.y) * side + wrap.x;
+}
+
+// Whether that page's occluders changed since it was traced
+// (`SUN_OCCLUSION_CHANGED`), of a page that is resident.
+fn sun_occlusion_changed(slot: u32, level: u32, page: vec2<i32>) -> bool {
+    return (sun_occlusion_pages[sun_occlusion_entry_index(slot, level, page)] >> 31u) != 0u;
+}
+
 // Page `page` of level `level` in table `slot`, from the eye's page `eye`:
 // its physical page, or none (not resident, or outside the level's window).
 fn sun_occlusion_physical(slot: u32, level: u32, page: vec2<i32>, eye: vec2<i32>) -> u32 {
     let half = 1 << (SUN_OCCLUSION_WINDOW_SHIFT - 1u);
     if any(abs(page - eye) >= vec2<i32>(half)) { return SUN_OCCLUSION_NONE; }
-    let side = 1u << SUN_OCCLUSION_WINDOW_SHIFT;
-    let wrap = vec2<u32>(page) & vec2<u32>(side - 1u);
-    let entry = sun_occlusion_pages[((slot * SUN_OCCLUSION_LEVEL_COUNT + level) * side + wrap.y) * side + wrap.x];
+    let entry = sun_occlusion_pages[sun_occlusion_entry_index(slot, level, page)];
     let tag = vec2<u32>(page >> vec2<u32>(SUN_OCCLUSION_WINDOW_SHIFT)) & vec2<u32>(511u);
     let physical = entry & 0x1fffu;
     if physical == 0u || ((entry >> 13u) & 511u) != tag.x || ((entry >> 22u) & 511u) != tag.y {

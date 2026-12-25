@@ -25,9 +25,7 @@
 //
 // Each lobe is clipped to its own horizon. The lobes' magnitudes are the
 // frame's: the diffuse lobe's reflectance under light from every direction
-// (`bsdf_diffuse_reflectance`) times its share of light from the light's
-// centre (`bsdf_diffuse_light_share`: the reciprocal lobe takes what the
-// specular one leaves of light from there), the specular lobe's reflectance
+// (`bsdf_diffuse_reflectance`), the specular lobe's reflectance
 // with multiple scattering (`bsdf_reflected` of `bsdf_albedo`: the table
 // holds the lobe's shape only); a thin two-sided surface passes the light
 // behind it by the back hemisphere's form factor (`subsurface_color`). The
@@ -279,11 +277,8 @@ fn light_ltc_lobes(light: GpuLight, p: vec3<f32>, s: SurfaceData, wo: vec3<f32>)
     let to_local = transpose(mat3x3<f32>(t1, t2, n));
     let form = light_ltc_integrate(poly, to_local);
     let lobe = light_ltc_integrate(poly, light_ltc_matrix(light_ltc_fetch(roughness, cos_o)) * to_local);
-    // The diffuse lobe's share of light from the light's centre (inside a
-    // sphere every direction's: the mean share, 1).
     let centre = light.position_range.xyz - p;
-    let share = bsdf_diffuse_light_share(s, max(dot(n, centre) / max(length(centre), 1e-9), 0.0));
-    var body = diffuse * share * form;
+    var body = diffuse * form;
     var specular = specular_albedo * lobe;
     if (s.flags & SURFACE_FLAG_CLEARCOAT) != 0u {
         specular += layers * light_ltc_integrate(poly, light_ltc_matrix(light_ltc_fetch(s.subsurface_radius, cos_o)) * to_local);
