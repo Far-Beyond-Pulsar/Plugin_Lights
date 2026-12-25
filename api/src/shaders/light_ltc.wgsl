@@ -61,6 +61,8 @@ fn light_ltc_matrix(t: vec4<f32>) -> mat3x3<f32> {
 }
 
 // A light's outline: frame-space vertices relative to the shading point.
+// Written at constant indices only: FXC unrolls every loop around a write at
+// an index it cannot fold, the lights' own loop included, and gives up (X3511).
 struct LightLtcPolygon {
     v: array<vec3<f32>, 12>,
     n: u32,
@@ -122,10 +124,17 @@ fn light_ltc_circle(c: vec3<f32>, r: f32, n: vec3<f32>) -> LightLtcPolygon {
     // An octagon of circumradius r' has area 2 sqrt(2) r'^2: pi r^2 at
     // r' = r sqrt(pi / (2 sqrt(2))).
     let rr = r * 1.0539080;
-    for (var k = 0u; k < 8u; k++) {
-        let t = f32(k) * (LIGHT_LTC_PI / 4.0);
-        poly.v[k] = c + rr * (cos(t) * basis[0] + sin(t) * basis[1]);
-    }
+    let x = rr * basis[0];
+    let y = rr * basis[1];
+    let half = 0.70710678;
+    poly.v[0] = c + x;
+    poly.v[1] = c + half * (x + y);
+    poly.v[2] = c + y;
+    poly.v[3] = c + half * (y - x);
+    poly.v[4] = c - x;
+    poly.v[5] = c - half * (x + y);
+    poly.v[6] = c - y;
+    poly.v[7] = c + half * (x - y);
     poly.n = 8u;
     poly.inside = false;
     return poly;
@@ -143,6 +152,32 @@ fn light_ltc_sphere(centre: vec3<f32>, r: f32, p: vec3<f32>) -> LightLtcPolygon 
         return poly;
     }
     return light_ltc_circle(gap * (1.0 - r * r / d2), r * sqrt(d2 - r * r) / sqrt(d2), gap / sqrt(d2));
+}
+
+// The outer arc of a tube's end at `end` (its silhouette circle seen from
+// `p`, sphere radius `r`) from `first` to `last` through the side `outward`
+// points to: the three points between, relative to `p`, of four chords pushed
+// out so that their fan has the arc's sector's area.
+fn light_ltc_arc(p: vec3<f32>, end: vec3<f32>, r: f32, first: vec3<f32>, last: vec3<f32>, outward: vec3<f32>) -> mat3x3<f32> {
+    let w = end - p;
+    let d2 = dot(w, w);
+    let s = p + w * (1.0 - r * r / d2);
+    let rho = r * sqrt(max(d2 - r * r, 0.0)) / sqrt(d2);
+    let u = normalize(first - s);
+    let v = cross(w / sqrt(d2), u);
+    // Go the way that passes the outward side.
+    let t_end = atan2(dot(last - s, v), dot(last - s, u));
+    var span = select(t_end + 2.0 * LIGHT_LTC_PI, t_end, t_end > 0.0);
+    if dot(cos(0.5 * span) * u + sin(0.5 * span) * v, outward) < 0.0 {
+        span -= 2.0 * LIGHT_LTC_PI;
+    }
+    let sweep = abs(span);
+    let push = rho * sqrt(0.5 * sweep / (2.0 * sin(0.25 * sweep)));
+    let t = span * vec3<f32>(0.25, 0.5, 0.75);
+    let x = push * cos(t);
+    let y = push * sin(t);
+    let o = s - p;
+    return mat3x3<f32>(o + x.x * u + y.x * v, o + x.y * u + y.y * v, o + x.z * u + y.z * v);
 }
 
 // `light`'s outline from frame point `p`.
@@ -182,50 +217,20 @@ fn light_ltc_polygon(light: GpuLight, p: vec3<f32>) -> LightLtcPolygon {
         let down = r * (ch * v.e1 - sh * v.e2);
         var poly: LightLtcPolygon;
         poly.inside = false;
+        let far = light_ltc_arc(p, a, r, a + up, a + down, v.axis);
+        let near = light_ltc_arc(p, b, r, b + down, b + up, -v.axis);
         poly.v[0] = b + up - p;
         poly.v[1] = a + up - p;
-        var n = 2u;
-        // Each end's outer arc of its silhouette circle, from one line's end
-        // to the other's, through the end's far side: four chords pushed out
-        // so their fan has the arc's sector's area.
-        for (var e = 0u; e < 2u; e++) {
-            if e == 1u {
-                // The other silhouette line, back to `b`.
-                poly.v[n] = b + down - p;
-                n += 1u;
-            }
-            let end = select(b, a, e == 0u);
-            let outward = select(-v.axis, v.axis, e == 0u);
-            let first = select(b + down, a + up, e == 0u);
-            let last = select(b + up, a + down, e == 0u);
-            let w = end - p;
-            let d2 = dot(w, w);
-            let s = p + w * (1.0 - r * r / d2);
-            let rho = r * sqrt(max(d2 - r * r, 0.0)) / sqrt(d2);
-            let u = normalize(first - s);
-            let nrm = w / sqrt(d2);
-            let vv = cross(nrm, u);
-            // Go the way that passes the outward side.
-            let t_end = atan2(dot(last - s, vv), dot(last - s, u));
-            var span = select(t_end + 2.0 * LIGHT_LTC_PI, t_end, t_end > 0.0);
-            let mid = cos(0.5 * span) * u + sin(0.5 * span) * vv;
-            if dot(mid, outward) < 0.0 {
-                span = span - 2.0 * LIGHT_LTC_PI;
-            }
-            let sweep = abs(span);
-            let push = sqrt(0.5 * sweep / (2.0 * sin(0.25 * sweep)));
-            for (var k = 1u; k < 4u; k++) {
-                let t = span * f32(k) / 4.0;
-                poly.v[n] = s + rho * push * (cos(t) * u + sin(t) * vv) - p;
-                n += 1u;
-            }
-            if e == 0u {
-                poly.v[n] = a + down - p;
-                n += 1u;
-            }
-        }
+        poly.v[2] = far[0];
+        poly.v[3] = far[1];
+        poly.v[4] = far[2];
+        poly.v[5] = a + down - p;
+        poly.v[6] = b + down - p;
         // The last arc ends at the first vertex (`b + up`).
-        poly.n = n;
+        poly.v[7] = near[0];
+        poly.v[8] = near[1];
+        poly.v[9] = near[2];
+        poly.n = 10u;
         return poly;
     }
     return light_ltc_sphere(c, light.shape.y, p);
