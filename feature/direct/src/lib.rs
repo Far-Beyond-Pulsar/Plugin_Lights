@@ -14,9 +14,12 @@
 //! 1. [`Stage::Candidates`]: presamples 32 light candidates per depth bucket
 //!    per 8x8 traced screen tile (`direct_tile_presample`: 32 unsplit on warp
 //!    0, 32 + 32 across warps 0 and 1 on depth-split tiles) over conservative
-//!    3D AABB(s) with no normal culling (`light_tree_choose_box`), then draws
-//!    `C` distinct candidates per pixel from the tile's shared-memory table,
-//!    evaluates them inline (`light_evaluate_draw`) over
+//!    3D AABB(s) with no normal culling (`light_tree_choose_box`), each a
+//!    light and the part of it to draw on (a mesh's triangle,
+//!    `light_evaluate_part`: its tree is walked 32 times a tile, not `C`
+//!    times a pixel), then draws `C` distinct candidates per pixel from the
+//!    tile's shared-memory table, evaluates them inline
+//!    (`light_evaluate_draw_part`) over
 //!    `//!use frame_light_evaluate`, resamples them into 1 kept candidate by
 //!    what the surface reflects of each,
 //!    evaluates the previous reservoir's light at `x` (`light_evaluate_at`),
@@ -103,10 +106,11 @@ pub const MAX_NEIGHBOURS: u32 = 4;
 pub const SPATIAL_RADIUS: f32 = 3.0;
 /// Traced texels per screen tile side for presampled candidate sets (`DIRECT_TILE_SIDE`).
 pub const TILE_SIDE: u32 = 8;
-/// `vec2<u32>` entries per screen tile in `tile_samples` (`DIRECT_TILE_STRIDE`:
-/// 1 header, the tile's depth split and the change of its light, + 64
-/// presampled `(light, probability)` entries).
+/// Entries per screen tile in `tile_samples` (`DIRECT_TILE_STRIDE`: 1 header, the
+/// tile's depth split and the change of its light, + 64 presampled lights).
 pub const TILE_STRIDE: u64 = 65;
+/// Bytes of one entry (`TileSample`: light, part, probability).
+const TILE_SAMPLE_BYTES: u64 = 12;
 
 pub use helio_light_api::{diffuse_signal, specular_signal};
 
@@ -310,7 +314,7 @@ const PICKS: Contract<Buffer> = stage_buffer("direct_picks", "helio.direct_picks
 const TEXELS: Contract<Buffer> = stage_buffer("direct_state", "helio.direct_texels", 16);
 const NEIGHBOURS: Contract<Buffer> = stage_buffer("direct_neighbours", "helio.u32", 4);
 const TILE_SAMPLES: Contract<Buffer> =
-    stage_buffer("direct_tile_samples", "helio.direct_tile_samples", 8);
+    stage_buffer("direct_tile_samples", "helio.direct_tile_samples", TILE_SAMPLE_BYTES);
 pub const RESERVOIRS: Contract<Buffer> =
     stage_buffer("direct_reservoirs", "helio.direct_reservoirs", RESERVOIR_BYTES);
 
@@ -1061,7 +1065,7 @@ impl RenderPass for DirectPass {
                 buffers.tile_samples = lease(
                     io.tile_samples,
                     "Direct tile samples",
-                    tiles * TILE_STRIDE * 8,
+                    tiles * TILE_STRIDE * TILE_SAMPLE_BYTES,
                 );
                 buffers.picks = lease(io.picks, "Direct picks", n * 16);
                 buffers.texels = lease(io.texels, "Direct texels", n * 16);
@@ -1411,6 +1415,7 @@ mod tests {
     fn the_shader_validates_and_its_rows_have_their_sizes() {
         let noop_eval = light_samples::SamplerEvaluation {
             prefix: "noop",
+            parts: false,
             source: "fn noop_draw(q: LightQuery, light: u32) -> LightDraw { return light_draw_none(); }\n\
                      fn noop_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\n\
                      fn noop_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n",

@@ -87,6 +87,13 @@ fn spawn_box(
     roughness: f32,
     glow: f32,
 ) {
+    let (vertices, indices) = box_mesh(half);
+    let colours = (colour, roughness, glow);
+    spawn_mesh(world, centre, half.length(), vertices, indices, colours);
+}
+
+/// The vertices and indices of a box of half extent `half`.
+fn box_mesh(half: Vec3) -> (Vec<helio_mesh_api::PackedVertex>, Vec<u32>) {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     for axis in 0..3 {
@@ -108,6 +115,18 @@ fn spawn_box(
             indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
     }
+    (vertices, indices)
+}
+
+/// A mesh at `centre` within `radius` of it, of one grey, roughness and glow.
+fn spawn_mesh(
+    world: &mut pulsar_scenedb::World,
+    centre: Vec3,
+    radius: f32,
+    vertices: Vec<helio_mesh_api::PackedVertex>,
+    indices: Vec<u32>,
+    (colour, roughness, glow): (f32, f32, f32),
+) {
     let mesh = world.spawn();
     world.insert(mesh, MeshComponent { vertices, indices });
     let material = world.spawn();
@@ -128,7 +147,7 @@ fn spawn_box(
         material.index(),
         material.generation().wrapping_add(1),
         Mat4::from_translation(centre),
-        [centre.x, centre.y, centre.z, half.length()],
+        [centre.x, centre.y, centre.z, radius],
         index_range.count,
         index_range.offset,
         vertex_range.offset as i32,
@@ -507,17 +526,17 @@ fn estimate(run: &mut Run, frames: usize, batch: usize) -> Vec<[(f64, f64); 2]> 
         .collect()
 }
 
-/// The reuse's estimate against the plain one, a tile and a signal: within
+/// An estimate against the reference one, a tile and a signal: within
 /// five standard errors of their difference, plus the half floats' rounding
 /// of the signal (2^-11 of the value).
-fn check(what: &str, reused: &[[(f64, f64); 2]], plain: &[[(f64, f64); 2]]) {
+fn check(what: &str, measured: &[[(f64, f64); 2]], reference: &[[(f64, f64); 2]]) {
     let mut lit = 0;
-    for (t, (r, p)) in reused.iter().zip(plain).enumerate() {
+    for (t, (r, p)) in measured.iter().zip(reference).enumerate() {
         for k in 0..2 {
             let ((a, sa), (b, sb)) = (r[k], p[k]);
             let bound = 5.0 * (sa * sa + sb * sb).sqrt() + 4.9e-4 * b.abs();
             eprintln!(
-                "{what} tile {t} {}: reused {a:.5} +- {sa:.5}, plain {b:.5} +- {sb:.5}",
+                "{what} tile {t} {}: {a:.5} +- {sa:.5}, reference {b:.5} +- {sb:.5}",
                 ["diffuse", "specular"][k]
             );
             assert!(
@@ -528,7 +547,7 @@ fn check(what: &str, reused: &[[(f64, f64); 2]], plain: &[[(f64, f64); 2]]) {
         }
     }
     assert!(
-        lit > reused.len(),
+        lit > measured.len(),
         "{what}: too little of the image is lit to test"
     );
 }
@@ -557,6 +576,46 @@ fn the_reused_estimate_is_the_plain_one() {
     }
     let measured = estimate(&mut reused, REUSED_FRAMES, BATCH);
     check("still scene", &measured, &reference);
+}
+
+/// A mesh's light is its triangles' light, however they are grouped: a tile
+/// chooses one triangle of the mesh for all its texels
+/// (`light_evaluate_part`), and where each triangle is a mesh of its own the
+/// lights' tree chooses it instead.
+#[test]
+fn a_mesh_lights_as_its_triangles_do_apart() {
+    let lit = |apart: bool| {
+        move |world: &mut pulsar_scenedb::World| {
+            room(world);
+            // One stands on the floor beside the occluder, where a tile holds
+            // texels of its near face, its foot and the floor; one hangs over
+            // the floor, seen from below by all of it.
+            for (centre, half) in [
+                (Vec3::new(1.0, 0.45, -0.6), Vec3::new(0.15, 0.4, 0.5)),
+                (Vec3::new(-1.4, 1.2, 0.9), Vec3::new(0.6, 0.05, 0.2)),
+            ] {
+                let (vertices, indices) = box_mesh(half);
+                let material = (0.5, 0.5, 5.0);
+                if apart {
+                    for t in indices.chunks(3) {
+                        let own = t.iter().map(|i| vertices[*i as usize]).collect();
+                        spawn_mesh(world, centre, half.length(), own, vec![0, 1, 2], material);
+                    }
+                } else {
+                    spawn_mesh(world, centre, half.length(), vertices, indices, material);
+                }
+            }
+        }
+    };
+    let measured = [false, true].map(|apart| {
+        let mut run = Run::new(false, lit(apart))?;
+        run.ready();
+        Some(estimate(&mut run, PLAIN_FRAMES, 1))
+    });
+    let [Some(whole), Some(apart)] = measured else {
+        return;
+    };
+    check("triangles apart", &whole, &apart);
 }
 
 /// The texels' confidences (the specular signal's: the diffuse one tells its
