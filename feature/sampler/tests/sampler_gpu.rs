@@ -31,14 +31,15 @@ use std::sync::Arc;
 
 use bytemuck::Zeroable;
 use glam::{DVec3, Vec3};
+use helio_core::graph::ports::{Io, PortDecl};
 use helio_core::{
-    BufferHandle, GpuCameraUniforms, PassContext, RenderGraph, RenderPass, Result as HelioResult,
-    SceneBufferProjection, SceneInput,
+    BufferHandle, GpuCameraUniforms, PassContext, PassIo, RenderGraph, RenderPass,
+    Result as HelioResult, SceneBufferProjection, SceneInput,
 };
 use helio_feature_api::{BuildEnv, FrameDesc, NodeBuild};
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightBatchBuffers, LightQuery, LightSample, QUERY_ANY_SIDE, QUERY_AT,
-    QUERY_NO_DIRECT_INFINITE,
+    self, LightBatch, LightBatchBuffers, LightBatchPorts, LightQuery, LightSample,
+    QUERY_ANY_SIDE, QUERY_AT, QUERY_NO_DIRECT_INFINITE,
 };
 use helio_frame_api::rays::stream::{self, pack_unit, unpack_unit, StreamHeader};
 use helio_light_api::{DirectSettings, GpuLight};
@@ -103,7 +104,8 @@ struct Point {
 
 /// The test's queries: `samples` rows a point, each with its own numbers.
 struct Queries {
-    batch: LightBatch,
+    decls: Vec<PortDecl>,
+    ports: LightBatchPorts,
     buffers: LightBatchBuffers,
     rows: Vec<LightQuery>,
 }
@@ -113,8 +115,8 @@ impl RenderPass for Queries {
         "TestQueries"
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        helio_frame_api::static_names(&[self.batch.header, self.batch.queries, self.batch.samples])
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -130,8 +132,8 @@ impl RenderPass for Queries {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        self.buffers.publish(&self.batch, frame, "TestQueries");
+    fn publish(&self, io: &mut PassIo<'_>) {
+        self.buffers.publish(&self.ports, io);
     }
 }
 
@@ -380,8 +382,11 @@ fn answer_with_direct(
         env.insert_setting(direct);
     }
     let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
+    let mut io = Io::default();
+    let ports = batch.declare_owner(&mut io);
     graph.add_pass(Box::new(Queries {
-        batch,
+        decls: io.into_ports(),
+        ports,
         buffers,
         rows: rows.clone(),
     }));
@@ -446,9 +451,8 @@ fn answer_with_direct(
         texture(wgpu::TextureFormat::Rgba8Unorm),
         texture(wgpu::TextureFormat::Depth32Float),
     );
-    let mut registry = helio_core::ResourceRegistry::empty();
     graph
-        .execute_with_registry(&scene, &target, &depth, &mut registry)
+        .execute(&scene, &target, &depth)
         .expect("the frame renders");
     gpu.device
         .poll(wgpu::PollType::wait_indefinitely())

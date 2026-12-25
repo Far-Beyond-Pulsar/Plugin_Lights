@@ -238,7 +238,31 @@ fn lit(cases: &[(GpuLight, Case)], cloud: bool) -> Option<Vec<Lit>> {
         ];
         (map, init(bytemuck::cast_slice(&frame), uniform))
     } else {
-        helio_frame_api::lighting::sun_transmittance::stand_in(&device)
+        // What the blank of the map's and frame's contracts holds: zeros, no medium.
+        let zero = device
+            .create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("no sun transmittance"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: helio_frame_api::lighting::sun_transmittance::FORMAT,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                },
+                Default::default(),
+                bytemuck::cast_slice(&[[0u16; 4]]),
+            )
+            .create_view(&Default::default());
+        let frame: [[f32; 4]; 5] = [[0.0; 4]; 5];
+        (zero, init(bytemuck::cast_slice(&frame), uniform))
     };
     let size = (cases.len() * std::mem::size_of::<Lit>()) as u64;
     let out = device.create_buffer(&wgpu::BufferDescriptor {

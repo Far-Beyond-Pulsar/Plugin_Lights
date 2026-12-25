@@ -40,16 +40,12 @@ fn shadow_settings(env: &BuildEnv<'_>) -> ShadowSettings {
 /// - the graph uses the forward lighting model (`model::FORWARD`), OR
 /// - the view is a secondary capture (`!is_primary()`) or secondary capture
 ///   views are enabled (`captures_enabled(env)`), OR
-/// - a feature or host explicitly demanded the atlas via [`ShadowAtlasDemand`], OR
-/// - the build is the render graph pin probe (`PinProbe`).
+/// - a feature or host explicitly demanded the atlas via [`ShadowAtlasDemand`].
 ///
 /// On the ray tier with `DirectQuality::Resampled` and no capture/explicit
 /// demand, returns `false` so no shadow atlas VRAM or passes are scheduled.
 pub fn shadow_atlas_needed(env: &mut BuildEnv<'_>) -> bool {
-    // The pin probe reads the atlas passes' declarations on any device.
-    if env.setting::<helio_feature_api::PinProbe>().is_some()
-        || !helio_feature_api::ray_queries_supported(env)
-    {
+    if !helio_feature_api::ray_queries_supported(env) {
         return true;
     }
     let direct = env.setting::<DirectSettings>().copied().unwrap_or_default();
@@ -77,31 +73,6 @@ pub fn shadow_atlas_needed(env: &mut BuildEnv<'_>) -> bool {
         return true;
     }
     false
-}
-
-/// SceneDB's buffer under `key`, or an empty stand-in of `fallback_size`
-/// bytes while the scene has none.
-fn scene_buffer_or_dummy(
-    scene_db: &pulsar_scenedb::gpu::GpuMirrorHandle,
-    device: &wgpu::Device,
-    key: pulsar_scenedb::gpu::BufferKey,
-    label: &str,
-    fallback_size: u64,
-) -> pulsar_scenedb::gpu::BufferHandle {
-    scene_db
-        .store()
-        .resolve_buffer_handle(key)
-        .unwrap_or_else(|| pulsar_scenedb::gpu::BufferHandle {
-            buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: fallback_size.max(4),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            epoch: 0,
-            row_bytes: 0,
-            content_generation: 0,
-        })
 }
 
 /// Shared holder between the `shadow_atlas` (opener) and `shadow_atlas_retire`
@@ -135,17 +106,13 @@ impl Feature for ShadowViewsFeature {
                     let device = build.env.device;
                     let (budget, atlas_size) = shadow_settings(build.env)
                         .atlas(device.limits().max_texture_dimension_2d)?;
-                    let scene_db = build
-                        .env
-                        .require::<pulsar_scenedb::gpu::GpuMirrorHandle>()?
-                        .clone();
-                    let lights = scene_buffer_or_dummy(
-                        &scene_db,
-                        device,
-                        pulsar_scenedb::gpu::BufferKey::of(helio_light_api::LIGHT_LIST),
-                        "SceneDB Lights",
-                        96,
-                    );
+                    // Bound until the scene's lights arrive (the pass's port).
+                    let lights = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Shadow Matrix: no lights yet"),
+                        size: std::mem::size_of::<helio_light_api::GpuLight>() as u64,
+                        usage: wgpu::BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    });
                     let matrices = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("Shadow Matrices"),
                         size: MAX_SHADOW_FACES as u64
@@ -172,7 +139,7 @@ impl Feature for ShadowViewsFeature {
                     build.graph.add_pass(Box::new(
                         ShadowMatrixPass::new(
                             device,
-                            &lights.buffer,
+                            &lights,
                             &matrices,
                             build.env.camera_buffer,
                             &dirty.0,
@@ -189,6 +156,7 @@ impl Feature for ShadowViewsFeature {
                     Ok(())
                 },
             )
+            .with_ports::<crate::ShadowMatrixPorts>()
             .once_per_frame()
             .before_phase(Phase::ShadowCasters, -100),
         );
@@ -226,6 +194,7 @@ impl Feature for ShadowViewsFeature {
                     Ok(())
                 },
             )
+            .with_ports::<crate::ShadowAtlasPorts>()
             .once_per_frame()
             .opens(Phase::ShadowCasters, 0),
         );
@@ -248,6 +217,7 @@ impl Feature for ShadowViewsFeature {
                     Ok(())
                 },
             )
+            .with_ports::<crate::ShadowAtlasRetirePorts>()
             .once_per_frame()
             .drawer(Phase::ShadowCasters, 100),
         );

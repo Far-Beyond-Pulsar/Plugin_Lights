@@ -11,14 +11,16 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Texture, Value};
+use helio_core::{
+    Demands, PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_frame_api::rays::light_samples;
-use helio_frame_api::rays::stream::{RayClass, Stream, Tracer, TracerId};
+use helio_frame_api::rays::stream::{RayClass, StreamPorts, Tracer, TracerId};
 use helio_light_api::{
-    shadow_matrices, ShadowMatricesFrameData, ShadowSettings, SunMode, LIGHT_LIST,
+    ShadowSettings, SunMode, SCENE_LIGHTS,
     LIGHT_LIST_SNIPPET, SHADOW_ATLAS, SHADOW_ATLAS_SNIPPET, SHADOW_LOOKUP_SNIPPET, SHADOW_MATRICES,
-    SHADOW_TRANSMITTANCE, STATIC_SHADOW_ATLAS,
+    SHADOW_TRANSMITTANCE, STATIC_SHADOW_ATLAS, SUN_SHADOW_MAPS,
 };
 
 pub const TRACER: &str = "lights_atlas_occlusion";
@@ -188,11 +190,22 @@ type AtlasBindKey = (
     wgpu::TextureView,
 );
 
+/// The tracer's pins beside its stream's.
+#[derive(Clone, Copy)]
+struct AtlasPorts {
+    lights: Port<Buffer>,
+    atlas: Opt<Texture>,
+    static_atlas: Opt<Texture>,
+    transmittance: Opt<Texture>,
+    matrices: Opt<Buffer>,
+    sun_maps: Port<Value<()>>,
+}
+
 struct AtlasOcclusionPass {
     name: &'static str,
-    stream: Stream,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
+    decls: Vec<PortDecl>,
+    stream: StreamPorts,
+    io: AtlasPorts,
     shared: Arc<SharedPipeline>,
     params_buf: wgpu::Buffer,
     lights_sampler_id: u32,
@@ -205,39 +218,8 @@ impl RenderPass for AtlasOcclusionPass {
         self.name
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        &[LIGHT_LIST]
-    }
-
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(self.stream.header);
-        builder.read(self.stream.rays);
-        builder.write_buffer(self.stream.hits);
-        for name in [
-            SHADOW_ATLAS,
-            STATIC_SHADOW_ATLAS,
-            SHADOW_TRANSMITTANCE,
-            SHADOW_MATRICES,
-        ] {
-            builder.read_optional(name);
-        }
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -252,45 +234,33 @@ impl RenderPass for AtlasOcclusionPass {
     fn declare_frame_demands(
         &mut self,
         _ctx: &PrepareContext,
-        demands: &mut helio_core::FrameDemands,
+        demands: &mut Demands<'_>,
     ) {
         // The atlas occlusion tracer answers infinite-light visibility rays
         // against the shadow atlas, so the primary sun's cascades must stay
         // resident whenever this tracer runs.
-        demands.demand(helio_light_api::SUN_SHADOW_MAPS);
+        demands.demand(self.io.sun_maps);
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let (Some(header), Some(rays), Some(hits)) = (
-            ctx.registry.buffer_binding(self.stream.header),
-            ctx.registry.buffer_binding(self.stream.rays),
-            ctx.registry.buffer_binding(self.stream.hits),
-        ) else {
-            return Ok(());
-        };
-        let Some(matrices) = ctx
-            .registry
-            .get::<ShadowMatricesFrameData<'_>>(shadow_matrices())
-            .map(|d| d.shadow_matrices)
-        else {
+        let header = ctx.buffer(self.stream.header);
+        let rays = ctx.buffer(self.stream.rays);
+        let hits = ctx.buffer(self.stream.hits);
+        let Some(matrices) = ctx.try_buffer(self.io.matrices) else {
             return Ok(());
         };
         let lights = ctx
-            .scene_buffers
-            .get(helio_core::BufferKey::of(LIGHT_LIST))
-            .map_or(&self.shared.no_lights, |h| &h.buffer);
+            .rows(self.io.lights)
+            .map_or_else(|| self.shared.no_lights.clone(), |h| h.buffer);
         let dyn_atlas = ctx
-            .registry
-            .get::<&wgpu::TextureView>(ResourceKey::new(SHADOW_ATLAS))
-            .unwrap_or(&self.shared.no_atlas);
+            .try_view(self.io.atlas)
+            .unwrap_or_else(|| self.shared.no_atlas.clone());
         let sta_atlas = ctx
-            .registry
-            .get::<&wgpu::TextureView>(ResourceKey::new(STATIC_SHADOW_ATLAS))
-            .unwrap_or(&self.shared.no_atlas);
+            .try_view(self.io.static_atlas)
+            .unwrap_or_else(|| self.shared.no_atlas.clone());
         let trans = ctx
-            .registry
-            .get::<&wgpu::TextureView>(ResourceKey::new(SHADOW_TRANSMITTANCE))
-            .unwrap_or(&self.shared.no_transmittance);
+            .try_view(self.io.transmittance)
+            .unwrap_or_else(|| self.shared.no_transmittance.clone());
 
         let key = (
             header.clone(),
@@ -330,15 +300,15 @@ impl RenderPass for AtlasOcclusionPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: wgpu::BindingResource::TextureView(dyn_atlas),
+                        resource: wgpu::BindingResource::TextureView(&dyn_atlas),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
-                        resource: wgpu::BindingResource::TextureView(sta_atlas),
+                        resource: wgpu::BindingResource::TextureView(&sta_atlas),
                     },
                     wgpu::BindGroupEntry {
                         binding: 7,
-                        resource: wgpu::BindingResource::TextureView(trans),
+                        resource: wgpu::BindingResource::TextureView(&trans),
                     },
                     wgpu::BindGroupEntry {
                         binding: 8,
@@ -362,7 +332,7 @@ impl RenderPass for AtlasOcclusionPass {
             });
             pass.set_pipeline(&self.shared.pipeline);
             pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
-            pass.dispatch_workgroups_indirect(header, 0);
+            pass.dispatch_workgroups_indirect(&header, 0);
         }
         ctx.end_gpu_scope(&mut cmds, self.name);
         let _ = &self.shared.no_matrices;
@@ -405,13 +375,21 @@ pub fn tracer() -> Tracer {
                 mapped_at_creation: false,
             });
             let name = helio_frame_api::static_name(&format!("AtlasOcclusion {}", stream.name));
-            let reads = helio_frame_api::static_names(&[stream.header, stream.rays]);
-            let writes = helio_frame_api::static_names(&[stream.hits]);
+            let mut io = Io::default();
+            let stream_ports = stream.declare_tracer(&mut io);
+            let ports = AtlasPorts {
+                lights: io.scene(SCENE_LIGHTS),
+                atlas: io.maybe("shadow_atlas", SHADOW_ATLAS),
+                static_atlas: io.maybe("static_shadow_atlas", STATIC_SHADOW_ATLAS),
+                transmittance: io.maybe("shadow_transmittance", SHADOW_TRANSMITTANCE),
+                matrices: io.maybe("shadow_matrices", SHADOW_MATRICES),
+                sun_maps: io.optional("sun_shadow_maps", SUN_SHADOW_MAPS),
+            };
             build.graph.add_pass(Box::new(AtlasOcclusionPass {
                 name,
-                stream: *stream,
-                reads,
-                writes,
+                decls: io.into_ports(),
+                stream: stream_ports,
+                io: ports,
                 shared,
                 params_buf,
                 lights_sampler_id,

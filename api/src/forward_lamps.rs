@@ -5,10 +5,10 @@
 //! phases, so a surface there is lit as the deferred lighting lights one in
 //! the G-buffer. The sky's frame (the air) is the drawer's own binding.
 
-use helio_core::graph::ResourceBuilder;
-use helio_core::PassContext;
+use helio_core::graph::ports::{Buffer, Io, Port, Texture};
+use helio_core::{PassContext, PortReads};
 use helio_feature_api::BuildEnv;
-use helio_frame_api::lighting::sun_transmittance::{self, SunTransmittance};
+use helio_frame_api::lighting::sun_transmittance;
 
 use crate::{ies_sampler, ies_stand_in, ltc_table, ltc_table_layout_entry, IesProfiles};
 
@@ -54,17 +54,23 @@ impl ForwardLampModel {
 #[derive(Default)]
 pub struct ForwardLamps {
     ies: Option<wgpu::TextureView>,
-    sun: Option<SunTransmittance>,
-    /// The table, the sampler and what stands in for the rest, made at the
+    /// The table, the sampler and what stands in for the profiles, made at the
     /// first frame that draws.
     made: Option<Made>,
+}
+
+/// The ports [`ForwardLamps`] reads: the media's map over the scene, if any
+/// node makes one (without one the blank reads as fully lit).
+#[derive(Clone, Copy)]
+pub struct ForwardLampPorts {
+    sun_map: Port<Texture>,
+    sun_frame: Port<Buffer>,
 }
 
 struct Made {
     ies: wgpu::TextureView,
     sampler: wgpu::Sampler,
     ltc: wgpu::TextureView,
-    no_sun: (wgpu::TextureView, wgpu::Buffer),
 }
 
 /// What a frame binds of [`ForwardLamps`]: a bind group holding it is current
@@ -84,12 +90,10 @@ impl ForwardLamps {
     /// Sampled textures they add to a fragment stage.
     pub const SAMPLED_TEXTURES: u32 = 3;
 
-    /// The graph being built's profiles, and the media's map over the scene
-    /// that the nodes before this one publish.
+    /// The graph being built's profiles.
     pub fn of(env: &mut BuildEnv<'_>) -> Self {
         Self {
             ies: env.setting::<IesProfiles>().map(|ies| ies.0.clone()),
-            sun: sun_transmittance::current(env),
             made: None,
         }
     }
@@ -126,16 +130,16 @@ impl ForwardLamps {
         ]
     }
 
-    /// The graph resources [`Self::bound`] reads.
-    pub fn declare(&self, builder: &mut ResourceBuilder) {
-        if let Some(sun) = self.sun {
-            builder.read(sun.map);
-            builder.read(sun.frame);
+    /// The ports [`Self::bound`] reads.
+    pub fn declare(io: &mut Io) -> ForwardLampPorts {
+        ForwardLampPorts {
+            sun_map: io.optional("sun_transmittance_map", sun_transmittance::MAP),
+            sun_frame: io.optional("sun_transmittance_frame", sun_transmittance::FRAME),
         }
     }
 
     /// What this frame binds.
-    pub fn bound(&mut self, ctx: &PassContext) -> BoundLamps {
+    pub fn bound(&mut self, ctx: &PassContext, ports: &ForwardLampPorts) -> BoundLamps {
         let made = self.made.get_or_insert_with(|| Made {
             ies: self
                 .ies
@@ -143,15 +147,9 @@ impl ForwardLamps {
                 .unwrap_or_else(|| ies_stand_in(ctx.device, ctx.queue)),
             sampler: ies_sampler(ctx.device),
             ltc: ltc_table(ctx.device, ctx.queue),
-            no_sun: sun_transmittance::stand_in(ctx.device),
         });
-        // The medium's map and frame, both or neither.
-        let sun = self.sun.and_then(|sun| {
-            let map = ctx.registry.texture_binding(sun.map)?;
-            let frame = ctx.registry.buffer_binding(sun.frame)?;
-            Some((map.clone(), frame.clone()))
-        });
-        let (sun_map, sun_frame) = sun.unwrap_or_else(|| made.no_sun.clone());
+        let sun_map = ctx.view(ports.sun_map);
+        let sun_frame = ctx.buffer(ports.sun_frame);
         BoundLamps {
             ies: made.ies.clone(),
             sampler: made.sampler.clone(),

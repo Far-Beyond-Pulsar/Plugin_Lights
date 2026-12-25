@@ -143,13 +143,14 @@ impl ShadowConfig {
     }
 }
 
-/// Published by ShadowMatrixPass. Desired matrices are used for rendering;
-/// committed matrices and metadata are sampled by lighting after tile updates.
-#[derive(Clone, Copy)]
-pub struct ShadowMatricesFrameData<'a> {
-    pub shadow_matrices: &'a wgpu::Buffer,
-    pub desired_matrices: Option<&'a wgpu::Buffer>,
-    pub residency: Option<&'a crate::ResidencyTable>,
+/// Published by ShadowMatrixPass under [`crate::SHADOW_VIEWS`]. Desired
+/// matrices are used for rendering; committed matrices and metadata are
+/// sampled by lighting after tile updates.
+#[derive(Clone)]
+pub struct ShadowMatricesFrameData {
+    pub shadow_matrices: wgpu::Buffer,
+    pub desired_matrices: Option<wgpu::Buffer>,
+    pub residency: Option<std::sync::Arc<crate::ResidencyTable>>,
     pub budget: crate::ShadowBudget,
     /// Live shadow-face count this frame.
     pub shadow_count: u32,

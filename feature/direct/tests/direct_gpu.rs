@@ -30,14 +30,14 @@ use helio::{
     required_experimental_features, required_wgpu_features_with, required_wgpu_limits, Camera,
     RendererBuilder, RendererConfig,
 };
-use helio_frame_api::rays::stream::{RayClass, RegisterRayTracer, Stream, Tracer};
+use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
+use helio_core::PortReads;
+use helio_frame_api::rays::stream::{RayClass, RegisterRayTracer, Stream, StreamPorts, Tracer};
 use helio_light_api::{DirectSettings, GpuLight, LightRow};
 use helio_light_host::LightComponent;
 use helio_mats::host_rows::MaterialComponent;
 use helio_mesh_host::ray_tracing::SceneDbRayTracing;
 use helio_mesh_host::{MeshComponent, StaticObjectComponent};
-use helio_pass_light_direct::infinite::DirectInfinitePass;
-use helio_pass_light_direct::DirectPass;
 
 const SIZE: u32 = 64;
 const GUARD: Duration = Duration::from_secs(300);
@@ -247,6 +247,8 @@ struct Run {
     rays_held: bool,
     target_tex: wgpu::Texture,
     target: wgpu::TextureView,
+    /// The traced block the direct settings ask for (the signals' extent).
+    block: helio_frame_api::denoise::TraceBlock,
 }
 
 impl Run {
@@ -341,6 +343,13 @@ impl Run {
             renderer,
             rays,
             rays_held: !config.hardware_ray_queries,
+            block: config
+                .features
+                .get::<DirectSettings>()
+                .and_then(|settings| {
+                    helio_frame_api::denoise::TraceBlock::of_pixels(settings.block)
+                })
+                .unwrap_or_default(),
             target_tex,
             target,
         })
@@ -359,22 +368,48 @@ impl Run {
         self.renderer.render(cam, &self.target).unwrap();
     }
 
-    fn shade(&self) -> Option<&DirectPass> {
-        // Any stage: they share the buffers.
-        self.renderer.find_pass::<DirectPass>()
+    fn has_pass(&self, name: &str) -> Option<()> {
+        self.renderer
+            .graph_timeline()
+            .passes
+            .iter()
+            .any(|pass| pass.name == name)
+            .then_some(())
+    }
+
+    /// Present when the graph holds the direct passes (any stage: they share
+    /// the buffers).
+    fn shade(&self) -> Option<()> {
+        self.has_pass("DirectShade")
     }
 
     /// The four signal textures (diffuse 0, 1, specular 0, 1), four floats
     /// a texel.
     fn signals(&self) -> Option<[Vec<f32>; 4]> {
-        let textures = self.shade()?.signal_textures()?;
-        Some(textures.map(|t| read_texture(&self.device, &self.queue, &t)))
+        let diffuse = helio_pass_light_direct::diffuse_signal(self.block);
+        let specular = helio_pass_light_direct::specular_signal(self.block);
+        let columns = [
+            diffuse.input(0),
+            diffuse.input(1),
+            specular.input(0),
+            specular.input(1),
+        ];
+        let textures = columns.map(|column| self.renderer.view_of(column));
+        if textures.iter().any(Option::is_none) {
+            return None;
+        }
+        Some(textures.map(|view| {
+            read_texture(&self.device, &self.queue, view.unwrap().texture())
+        }))
     }
 
     /// This frame's reservoirs (9 words each).
     fn reservoirs(&self) -> Vec<u32> {
-        let buffer = self.shade().unwrap().reservoirs().unwrap();
-        read(&self.device, &self.queue, &buffer)
+        let buffer = self
+            .renderer
+            .buffer_of(helio_pass_light_direct::RESERVOIRS)
+            .expect("the reservoirs");
+        read(&self.device, &self.queue, buffer)
     }
 
     /// Renders until the signal is written and lit somewhere.
@@ -394,14 +429,21 @@ impl Run {
         }
     }
 
-    fn infinite(&self) -> Option<&DirectInfinitePass> {
-        self.renderer.find_pass::<DirectInfinitePass>()
+    fn infinite(&self) -> Option<()> {
+        self.has_pass("DirectInfiniteResolve")
     }
 
     fn directional_visibility(&self) -> Option<(Vec<u32>, Vec<Vec<f32>>)> {
-        let inf = self.infinite()?;
-        let tex = inf.visibility_texture()?;
-        let ids = read(&self.device, &self.queue, &inf.visibility_lights());
+        self.infinite()?;
+        let tex = self
+            .renderer
+            .view_of(helio_frame_api::lighting::DIRECTIONAL_VISIBILITY)?
+            .texture()
+            .clone();
+        let lights = self
+            .renderer
+            .buffer_of(helio_frame_api::lighting::DIRECTIONAL_VISIBILITY_LIGHTS)?;
+        let ids = read(&self.device, &self.queue, lights);
         let layers: Vec<Vec<f32>> = (0..tex.depth_or_array_layers())
             .map(|layer| read_texture_layer(&self.device, &self.queue, &tex, layer))
             .collect();
@@ -969,9 +1011,8 @@ impl helio_feature_api::Feature for SoftwareTracedKind {
 }
 
 struct SoftwareTracerPass {
-    stream: Stream,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
+    decls: Vec<PortDecl>,
+    ports: StreamPorts,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
 }
@@ -1018,10 +1059,11 @@ impl SoftwareTracerPass {
                 cache: None,
             },
         );
+        let mut io = Io::default();
+        let ports = stream.declare_tracer(&mut io);
         Self {
-            stream,
-            reads: helio_frame_api::static_names(&[stream.header, stream.rays]),
-            writes: helio_frame_api::static_names(&[stream.hits]),
+            decls: io.into_ports(),
+            ports,
             layout,
             pipeline,
         }
@@ -1033,36 +1075,14 @@ impl helio_core::RenderPass for SoftwareTracerPass {
         "SoftwareTracer"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read(self.stream.header);
-        builder.read(self.stream.rays);
-        builder.write_buffer(self.stream.hits);
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
-        let names = [self.stream.header, self.stream.rays, self.stream.hits];
-        let [Some(header), Some(rays), Some(hits)] =
-            names.map(|name| ctx.registry.buffer_binding(name))
-        else {
-            return Ok(());
-        };
+        let header = ctx.buffer(self.ports.header);
+        let rays = ctx.buffer(self.ports.rays);
+        let hits = ctx.buffer(self.ports.hits);
         let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Software tracer"),
             layout: &self.layout,
@@ -1088,7 +1108,7 @@ impl helio_core::RenderPass for SoftwareTracerPass {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups_indirect(header, 0);
+        pass.dispatch_workgroups_indirect(&header, 0);
         Ok(())
     }
 }
@@ -1768,10 +1788,21 @@ fn fs() -> Extensions {
 }
 ";
 
-const LACQUERED: [&str; 2] = [
-    helio_frame_api::gbuffer::SSS,
-    helio_frame_api::gbuffer::EXTRA,
-];
+/// The surface extensions the coat draws over.
+#[derive(Clone, Copy)]
+struct LacquerPorts {
+    sss: Port<Texture>,
+    extra: Port<Texture>,
+}
+
+impl Ports for LacquerPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            sss: io.draw("sss", helio_frame_api::gbuffer::SSS),
+            extra: io.draw("extra", helio_frame_api::gbuffer::EXTRA),
+        }
+    }
+}
 
 impl helio_feature_api::Feature for Lacquer {
     fn id(&self) -> &'static str {
@@ -1786,12 +1817,15 @@ impl helio_feature_api::Feature for Lacquer {
                 build.graph.add_pass(Box::new(pass));
                 Ok(())
             })
-            .drawer(helio_frame_api::Phase::GBuffer, 1000),
+            .drawer(helio_frame_api::Phase::GBuffer, 1000)
+            .with_ports::<LacquerPorts>(),
         );
     }
 }
 
 struct LacquerPass {
+    decls: Vec<PortDecl>,
+    ports: LacquerPorts,
     pipeline: wgpu::RenderPipeline,
 }
 
@@ -1807,7 +1841,7 @@ impl LacquerPass {
             helio_frame_api::gbuffer::SSS_FORMAT,
             helio_frame_api::gbuffer::EXTRA_FORMAT,
         ]
-        .map(|format| Some(format.to_wgpu().into()));
+        .map(|format| Some(format.into()));
         #[allow(clippy::disallowed_methods)] // a test's one-off pipeline, not a pass's
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Lacquer"),
@@ -1833,7 +1867,12 @@ impl LacquerPass {
             multiview_mask: None,
             cache: None,
         });
-        Self { pipeline }
+        let (decls, ports) = LacquerPorts::declared(Vec::new());
+        Self {
+            decls,
+            ports,
+            pipeline,
+        }
     }
 }
 
@@ -1842,36 +1881,13 @@ impl helio_core::RenderPass for LacquerPass {
         "Lacquer"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &LACQUERED
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &LACQUERED
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        for name in LACQUERED {
-            builder.read(name);
-        }
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
-        let views = LACQUERED.map(|name| {
-            ctx.registry
-                .texture_view(helio_core::ResourceKey::new(name))
-                .expect("the G-buffer's extensions")
-        });
-        let attachments = views.map(|view| {
+        let views = [ctx.view(self.ports.sss), ctx.view(self.ports.extra)];
+        let attachments = views.each_ref().map(|view| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
                 resolve_target: None,

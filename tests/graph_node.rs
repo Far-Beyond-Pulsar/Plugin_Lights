@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use engine_backend::subsystems::render::helio_renderer::{pipelines, render_features};
 use helio::{DebugDrawState, PassBuildContext, RendererConfig};
-use helio_graph_asset::{NodeInstance, NodeRegistry, PinKind, validate};
+use helio_graph_asset::{NodeInstance, NodeRegistry, validate};
 use helio_light_api::{ShadowSettings, SunMode};
 use helio_presets::Preset;
 use pulsar_scenedb::gpu::{EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore};
@@ -176,8 +176,9 @@ fn plugin_passes(
     let graph = helio_graph_asset::compile(asset, &registry(), &mut env)
         .unwrap_or_else(|errors| panic!("the graph builds: {errors:?}"));
     Some(
-        (0..graph.pass_count())
-            .filter_map(|index| graph.pass_declaration(index))
+        graph
+        .pass_identities()
+        .into_iter()
             .filter_map(|pass| {
                 NODES
                     .iter()
@@ -198,10 +199,6 @@ fn the_plugin_registers_its_nodes_where_the_default_pipeline_ran_them() {
             .get(kind)
             .unwrap_or_else(|| panic!("`{kind}` is registered"));
         assert_eq!(registry.feature_of(kind), Some(*feature), "{kind}");
-        assert!(
-            node.generated,
-            "{kind}: pins come from what the pass declares"
-        );
         assert!(node.params.iter().any(|p| p.key == "enabled"), "{kind}");
         assert!(node.placement.is_some(), "{kind}: placed in the frame");
     }
@@ -271,37 +268,20 @@ fn the_graph_builds_the_passes_and_enabled_bypasses_them() {
 }
 
 #[test]
-fn the_probe_gives_each_node_the_pins_its_pass_declares() {
+fn each_node_has_the_ports_its_passes_declare() {
     let _serial = serial();
     pulsar_plugins::deactivate();
     let registry = pipelines::graph_node_registry();
-    if pipelines::graph_pin_probe().is_none() {
-        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: {PLUGIN} node pins");
-        return;
-    }
     for (kind, _, _, declares) in NODES {
         let node = registry
             .get(kind)
             .unwrap_or_else(|| panic!("`{kind}` is registered"));
-        let pins = node.pins(&Default::default());
-        assert!(
-            pins.inputs.iter().any(|p| p.ty.kind == PinKind::Flow),
-            "{kind}"
-        );
-        assert!(
-            pins.outputs.iter().any(|p| p.ty.kind == PinKind::Flow),
-            "{kind}"
-        );
-        let resources = pins
-            .inputs
-            .iter()
-            .chain(&pins.outputs)
-            .filter(|p| p.ty.kind != PinKind::Flow)
-            .count();
         if *declares {
-            assert!(resources > 0, "{kind} declares resources: {pins:?}");
+            assert!(
+                !node.ports(&Default::default()).is_empty(),
+                "{kind}: its passes declare ports"
+            );
         }
-        eprintln!("NODE_PINS {kind} {pins:?}");
     }
 }
 
@@ -313,12 +293,7 @@ fn a_disabled_plugin_has_no_nodes_and_a_graph_naming_them_says_so() {
     let mut asset = asset_of(&CASES[0], &with_plugin);
     asset.nodes.retain(|n| !is_ours(&n.kind));
     for (kind, ..) in NODES {
-        asset.nodes.push(NodeInstance {
-            id: format!("ours:{kind}"),
-            kind: (*kind).into(),
-            params: Default::default(),
-            position: [0.0; 2],
-        });
+        asset.nodes.push(NodeInstance::new(format!("ours:{kind}"), *kind));
     }
 
     pulsar_plugins::activate(&pulsar_plugins::resolve(

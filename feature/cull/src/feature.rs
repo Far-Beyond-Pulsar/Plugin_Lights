@@ -48,6 +48,7 @@ impl Feature for LightCullFeature {
                     Ok(())
                 },
             )
+            .with_ports::<crate::LightCullPorts>()
             // After a kind's culling against the pyramid.
             .in_slot(Slot::Visibility, 100),
         );
