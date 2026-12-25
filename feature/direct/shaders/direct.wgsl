@@ -135,6 +135,10 @@ const TEXEL_COMBINE_LAYERS: u32 = 4u;
 @group(0) @binding(18) var<storage, read_write> hits_1: array<SceneHit>;
 @group(0) @binding(19) var<storage, read_write> rays_2: array<SceneRay>;
 @group(0) @binding(20) var<storage, read_write> hits_2: array<SceneHit>;
+// `direct_combine` only reads these.
+@group(0) @binding(11) var<storage, read> current_read: array<DirectReservoir>;
+@group(0) @binding(14) var<storage, read> neighbours_read: array<u32>;
+@group(0) @binding(20) var<storage, read> hits_2_read: array<SceneHit>;
 @group(0) @binding(21) var diffuse0: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(22) var diffuse1: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(23) var specular0: texture_storage_2d<rgba16float, write>;
@@ -992,7 +996,7 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.y * traced.x + id.x;
     if ((bitcast<u32>(texels[i].w) & TEXEL_COMBINE_LAYERS) != 0u) != DIRECT_LAYERS { return; }
     let eye = direct.eye.xyz;
-    let own = res_unpack(current[i], eye);
+    let own = res_unpack(current_read[i], eye);
     if !own.surface {
         picks[i] = vec4<f32>(0.0);
         queries_exact[i] = no_query();
@@ -1007,9 +1011,9 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
     var count = 0u;
     var total = own.m;
     for (; count < DIRECT_MAX_NEIGHBOURS; count++) {
-        let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + count];
+        let q = neighbours_read[DIRECT_MAX_NEIGHBOURS * i + count];
         if q == DIRECT_NONE { break; }
-        total += res_unpack(current[q], eye).m;
+        total += res_unpack(current_read[q], eye).m;
     }
     let others = f32(count);
     var win_light = own.light;
@@ -1022,14 +1026,14 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
         let layers = layers_of(i, surface, wo);
         var own_m = 0.0;
         for (var k = 0u; k < count; k++) {
-            let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
-            let r = res_unpack(current[q], eye);
+            let q = neighbours_read[DIRECT_MAX_NEIGHBOURS * i + k];
+            let r = res_unpack(current_read[q], eye);
             let qp = vec2<i32>(traced_pixel(vec2<u32>(q % traced.x, q / traced.x)));
             let row = base + 2u * k + 1u;
             var pj = 0.0;
             if own.light != 0u {
                 let a_n = light_evaluate_at(at_query(r.x, block_width(r.x), r.n, behind, own.light, own.point), own.light, own.point);
-                pj = bsdf_luminance(reflected_draw(q, surface_at(qp), normalize(eye - r.x), a_n) * seen(a_n, hits_2[row]));
+                pj = bsdf_luminance(reflected_draw(q, surface_at(qp), normalize(eye - r.x), a_n) * seen(a_n, hits_2_read[row]));
             }
             let share = reservoir_pair_share(own.m, r.m, others, total);
             own_m += reservoir_pairwise(own.m / others, own.target_here, r.m, pj, share);
@@ -1037,14 +1041,14 @@ fn direct_combine(@builtin(global_invocation_id) id: vec3<u32>) {
         var comb = reservoir_combine();
         comb = reservoir_add(comb, 0u, own_m * own.target_here * own.weight, own.target_here, own.m, 0.0);
         for (var k = 0u; k < count; k++) {
-            let q = neighbours[DIRECT_MAX_NEIGHBOURS * i + k];
-            let r = res_unpack(current[q], eye);
+            let q = neighbours_read[DIRECT_MAX_NEIGHBOURS * i + k];
+            let r = res_unpack(current_read[q], eye);
             let row = base + 2u * k;
             var a = light_draw_none();
             if r.light != 0u {
                 a = light_evaluate_at(at_query(own.x, here.width, own.n, behind, r.light, r.point), r.light, r.point);
             }
-            let vis = seen(a, hits_2[row]);
+            let vis = seen(a, hits_2_read[row]);
             let reflects = with_layers(layers, surface, wo, base_draw(prepared, a), a.dir) * a.radiance;
             let pc = bsdf_luminance(reflects * vis);
             let share = reservoir_pair_share(own.m, r.m, others, total);
