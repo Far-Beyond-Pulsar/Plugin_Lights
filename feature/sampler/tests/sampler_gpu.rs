@@ -38,8 +38,8 @@ use helio_core::{
 };
 use helio_feature_api::{BuildEnv, FrameDesc, NodeBuild};
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightBatchBuffers, LightBatchPorts, LightQuery, LightSample,
-    QUERY_ANY_SIDE, QUERY_AT, QUERY_NO_DIRECT_INFINITE,
+    self, LightBatch, LightBatchBuffers, LightBatchPorts, LightQuery, LightSample, QUERY_ANY_SIDE,
+    QUERY_AT, QUERY_NO_DIRECT_INFINITE,
 };
 use helio_frame_api::rays::stream::{self, pack_unit, unpack_unit, StreamHeader};
 use helio_light_api::{DirectSettings, GpuLight};

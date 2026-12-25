@@ -202,9 +202,8 @@ impl ForwardShadows {
         ctx: &PassContext,
         ports: &ForwardShadowPorts,
     ) -> &wgpu::BindGroup {
-        let view = |port, absent: &wgpu::TextureView| {
-            ctx.try_view(port).unwrap_or_else(|| absent.clone())
-        };
+        let view =
+            |port, absent: &wgpu::TextureView| ctx.try_view(port).unwrap_or_else(|| absent.clone());
         let sampler = ctx.try_value(ports.sampler);
         let bound = Bound {
             matrices: ctx

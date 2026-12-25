@@ -233,7 +233,6 @@ impl RenderPass for LowMediaPass {
         }
         Ok(())
     }
-
 }
 
 #[cfg(test)]

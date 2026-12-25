@@ -60,9 +60,7 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
-use helio_core::graph::ports::{
-    Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Ports, Texture,
-};
+use helio_core::graph::ports::{Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Ports, Texture};
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
@@ -70,16 +68,16 @@ use helio_feature_api::{
     BuildEnv, Feature, FeatureRegistrar, NodeBuild, NodeDescriptor, ParamDesc,
 };
 use helio_frame_api::denoise::{self, Signal, TraceBlock};
+use helio_frame_api::gbuffer::{GBufferReads, DEPTH, EXTRA, SSS};
 use helio_frame_api::history::{self, Need};
-use helio_frame_api::lighting::{DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS};
 use helio_frame_api::lighting::traced_specular::{self, TracedSpecular};
+use helio_frame_api::lighting::{DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS};
+use helio_frame_api::rays::light_samples::LightBatchPorts;
 use helio_frame_api::rays::light_samples::{
     self, LightBatch, LightEvaluation, ShaderResourceCounts,
 };
-use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamHeader};
-use helio_frame_api::gbuffer::{GBufferReads, DEPTH, EXTRA, SSS};
-use helio_frame_api::rays::light_samples::LightBatchPorts;
 use helio_frame_api::rays::stream::StreamPorts;
+use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamHeader};
 use helio_frame_api::sampling::HASH_SNIPPET;
 use helio_frame_api::view::view_of;
 use helio_frame_api::{FrameNode, Slot};
@@ -315,10 +313,16 @@ const fn stage_buffer(name: &'static str, id: &'static str, stride: u64) -> Cont
 const PICKS: Contract<Buffer> = stage_buffer("direct_picks", "helio.direct_picks", 16);
 const TEXELS: Contract<Buffer> = stage_buffer("direct_state", "helio.direct_texels", 16);
 const NEIGHBOURS: Contract<Buffer> = stage_buffer("direct_neighbours", "helio.u32", 4);
-const TILE_SAMPLES: Contract<Buffer> =
-    stage_buffer("direct_tile_samples", "helio.direct_tile_samples", TILE_SAMPLE_BYTES);
-pub const RESERVOIRS: Contract<Buffer> =
-    stage_buffer("direct_reservoirs", "helio.direct_reservoirs", RESERVOIR_BYTES);
+const TILE_SAMPLES: Contract<Buffer> = stage_buffer(
+    "direct_tile_samples",
+    "helio.direct_tile_samples",
+    TILE_SAMPLE_BYTES,
+);
+pub const RESERVOIRS: Contract<Buffer> = stage_buffer(
+    "direct_reservoirs",
+    "helio.direct_reservoirs",
+    RESERVOIR_BYTES,
+);
 
 /// One stage's pins (the graph's `eval` pins are declared first, so their
 /// handles are the same for every stage that evaluates lights).
@@ -777,7 +781,9 @@ impl State {
         let depth = ctx.view(io.depth);
         let pixels = ctx.view(io.pixels);
         let face = ctx.view(io.face);
-        let sss = ctx.try_view(io.sss).unwrap_or_else(|| self.stand_in.clone());
+        let sss = ctx
+            .try_view(io.sss)
+            .unwrap_or_else(|| self.stand_in.clone());
         let extra = ctx
             .try_view(io.extra)
             .unwrap_or_else(|| self.stand_in.clone());

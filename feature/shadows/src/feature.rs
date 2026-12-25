@@ -20,7 +20,9 @@ use helio_light_api::{
     MAX_SHADOW_FACES,
 };
 
-use crate::{LowMediaPass, LowMediaPorts, ShadowAtlasPass, ShadowAtlasRetirePass, ShadowMatrixPass};
+use crate::{
+    LowMediaPass, LowMediaPorts, ShadowAtlasPass, ShadowAtlasRetirePass, ShadowMatrixPass,
+};
 
 /// The lights' shadow views and shadow atlas ([`crate`]).
 pub struct ShadowViewsFeature;
