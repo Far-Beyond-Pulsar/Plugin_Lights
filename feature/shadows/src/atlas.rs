@@ -921,7 +921,9 @@ impl RenderPass for ShadowAtlasPass {
             if let Some(generation) = self.face_static_gen.get_mut(face) {
                 *generation = u64::MAX;
             }
-            self.spread_active = self.spread_active.filter(|redraw| redraw.began.face != face);
+            self.spread_active = self
+                .spread_active
+                .filter(|redraw| redraw.began.face != face);
         }
 
         self.published_selected = Default::default();
