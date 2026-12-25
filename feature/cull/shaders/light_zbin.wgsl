@@ -1,7 +1,7 @@
 //!use helio_prelude
 //!use light_list
 
-/// Three-stage O(lights) GPU z-binned light culler with per-tile bitmasks:
+/// O(lights) GPU z-binned light culler with tile column and row bitmasks:
 ///
 /// 1. `zbin_prep` (O(light_rows)): filters live lights, records directional
 ///    lights into the header table, records all live local lights into the
@@ -13,20 +13,22 @@
 ///    into `zbin_data[0..16]`, and writes the indirect dispatch for stage 3.
 /// 3. `zbin_scatter` (indirect O(visible_lights)): scatters visible local lights
 ///    into sorted order by `min_bin`, updates `zbins[b]` `(min, max)` for every
-///    overlapped bin `b`, sets each light's bit in `tile_masks`, and increments
-///    per-16px-tile `tile_light_counts` for the perf overlay / cost view.
+///    overlapped bin `b`, and sets each light's bit in the masks of the tile
+///    columns and tile rows its screen rectangle spans.
+/// 4. `zbin_counts` (O(tiles)): each tile's light count (`tile_light_counts`),
+///    the directional lights and the bits its column and row share.
+///
+/// One invocation handles one light, so whatever it loops over runs in series:
+/// a rectangle is stamped as `columns + rows` words, never tile by tile.
 
 struct ZBinCullParams {
     num_tiles_x:      u32,
     num_tiles_y:      u32,
-    tile_shift:       u32,
     words_per_tile:   u32,
     num_lights:       u32,
     max_local:        u32,
     screen_width:     u32,
     screen_height:    u32,
-    counts_tiles_x:   u32,
-    counts_tiles_y:   u32,
     sorted_offset:    u32,
     masks_offset:     u32,
     remapped_offset:  u32,
@@ -36,7 +38,6 @@ struct ZBinCullParams {
     z_inv_log_span:   f32,
     _pad0:            u32,
     _pad1:            u32,
-    _pad2:            u32,
 }
 
 struct VisibleLight {
@@ -164,10 +165,10 @@ fn zbin_prep(@builtin(global_invocation_id) gid: vec3<u32>) {
         let px_min_y = u32(max(floor(uv_y_min * sh) - 1.0, 0.0));
         let px_max_y = u32(min(ceil(uv_y_max * sh) + 1.0, max(sh - 1.0, 0.0)));
 
-        tx_min = min(px_min_x >> params.tile_shift, params.num_tiles_x - 1u);
-        tx_max = min(px_max_x >> params.tile_shift, params.num_tiles_x - 1u);
-        ty_min = min(px_min_y >> params.tile_shift, params.num_tiles_y - 1u);
-        ty_max = min(px_max_y >> params.tile_shift, params.num_tiles_y - 1u);
+        tx_min = min(px_min_x / LIGHT_TILE_SIZE, params.num_tiles_x - 1u);
+        tx_max = min(px_max_x / LIGHT_TILE_SIZE, params.num_tiles_x - 1u);
+        ty_min = min(px_min_y / LIGHT_TILE_SIZE, params.num_tiles_y - 1u);
+        ty_max = min(px_max_y / LIGHT_TILE_SIZE, params.num_tiles_y - 1u);
     }
 
     let min_bin = view_z_to_bin(max(cz - radius, params.z_near));
@@ -221,7 +222,7 @@ fn zbin_prefix(@builtin(local_invocation_id) lid: vec3<u32>) {
 
         atomicStore(&zbin_data[0u], params.num_tiles_x);
         atomicStore(&zbin_data[1u], params.num_tiles_y);
-        atomicStore(&zbin_data[2u], params.tile_shift);
+        atomicStore(&zbin_data[2u], firstTrailingBit(LIGHT_TILE_SIZE));
         atomicStore(&zbin_data[3u], params.words_per_tile);
         atomicStore(&zbin_data[4u], dir_count);
         atomicStore(&zbin_data[5u], local_count);
@@ -242,17 +243,7 @@ fn zbin_prefix(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
 }
 
-// ── Stage 2b: seed per-16px-tile counts with dir_count ──────────────────────
-
-@compute @workgroup_size(64)
-fn zbin_seed_counts(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let total = params.counts_tiles_x * params.counts_tiles_y;
-    if gid.x >= total { return; }
-    let dir_count = atomicLoad(&zbin_data[4u]);
-    atomicStore(&tile_light_counts[gid.x], dir_count);
-}
-
-// ── Stage 3: indirect O(visible_lights) sort scatter & bitmask stamp ────────
+// ── Stage 3: indirect O(visible_lights) sort scatter & mask stamp ───────────
 
 @compute @workgroup_size(64)
 fn zbin_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -280,27 +271,30 @@ fn zbin_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let word = s >> 5u;
     let bit = 1u << (s & 31u);
-    let extra_shift = select(0u, params.tile_shift - 4u, params.tile_shift > 4u);
-    let scale = 1u << extra_shift;
-
-    for (var ty = ty_min; ty <= ty_max; ty++) {
-        let row_base = ty * params.num_tiles_x;
-        for (var tx = tx_min; tx <= tx_max; tx++) {
-            let tile = row_base + tx;
-            atomicOr(&zbin_data[params.masks_offset + tile * params.words_per_tile + word], bit);
-            if extra_shift == 0u {
-                atomicAdd(&tile_light_counts[tile], 1u);
-            } else {
-                let cy0 = ty * scale;
-                let cy1 = min(cy0 + scale, params.counts_tiles_y);
-                let cx0 = tx * scale;
-                let cx1 = min(cx0 + scale, params.counts_tiles_x);
-                for (var cy = cy0; cy < cy1; cy++) {
-                    for (var cx = cx0; cx < cx1; cx++) {
-                        atomicAdd(&tile_light_counts[cy * params.counts_tiles_x + cx], 1u);
-                    }
-                }
-            }
-        }
+    let columns = params.masks_offset + word;
+    for (var tx = tx_min; tx <= tx_max; tx++) {
+        atomicOr(&zbin_data[columns + tx * params.words_per_tile], bit);
     }
+    let rows = columns + params.num_tiles_x * params.words_per_tile;
+    for (var ty = ty_min; ty <= ty_max; ty++) {
+        atomicOr(&zbin_data[rows + ty * params.words_per_tile], bit);
+    }
+}
+
+// ── Stage 4: per-tile light counts ──────────────────────────────────────────
+
+@compute @workgroup_size(64)
+fn zbin_counts(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let tile = gid.x;
+    if tile >= params.num_tiles_x * params.num_tiles_y { return; }
+    let column = params.masks_offset + (tile % params.num_tiles_x) * params.words_per_tile;
+    let row = params.masks_offset
+        + (params.num_tiles_x + tile / params.num_tiles_x) * params.words_per_tile;
+
+    var count = atomicLoad(&zbin_data[4u]);
+    let words = min((atomicLoad(&zbin_data[5u]) + 31u) / 32u, params.words_per_tile);
+    for (var w = 0u; w < words; w++) {
+        count += countOneBits(atomicLoad(&zbin_data[column + w]) & atomicLoad(&zbin_data[row + w]));
+    }
+    atomicStore(&tile_light_counts[tile], count);
 }
