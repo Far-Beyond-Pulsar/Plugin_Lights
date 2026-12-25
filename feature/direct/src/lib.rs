@@ -539,12 +539,12 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
             // direct_combine
             entries.extend((3..9).map(|b| texture(b, float)));
             entries.extend([
-                storage(11, false),
+                storage(11, true),
                 storage(12, false),
                 storage(13, false),
-                storage(14, false),
+                storage(14, true),
                 storage(15, false),
-                storage(20, false),
+                storage(20, true),
             ]);
         }
         _ => {
