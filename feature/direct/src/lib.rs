@@ -17,8 +17,8 @@
 //!    3D AABB(s) with no normal culling (`light_tree_choose_box`), then draws
 //!    `C` distinct candidates per pixel from the tile's shared-memory table,
 //!    evaluates them inline (`light_evaluate_draw`) over
-//!    `//!use frame_light_evaluate`, resamples them into 1 kept candidate (by
-//!    `bsdf_weight`, cheaper than the BSDF, which the kept one alone takes),
+//!    `//!use frame_light_evaluate`, resamples them into 1 kept candidate by
+//!    what the surface reflects of each,
 //!    evaluates the previous reservoir's light at `x` (`light_evaluate_at`),
 //!    and writes visibility stream `direct_visibility` (2 rays/traced pixel).
 //! 2. [`Stage::Reuse`]: evaluates temporal "at" answers inline, combines
