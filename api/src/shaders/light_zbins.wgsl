@@ -2,7 +2,7 @@
 //
 // Readers bind `light_zbin_data: array<u32>` (one storage buffer). All header
 // offsets, directional indices, 64 logarithmic z-bins, sorted local indices,
-// per-tile bitmasks, and portal-remapped live local indices live in this one
+// tile bitmasks, and portal-remapped live local indices live in this one
 // buffer, supporting unlimited overlapping lights per tile with zero CPU
 // readback and O(lights) GPU culling.
 
@@ -56,10 +56,12 @@ fn light_zbin_dir_index(i: u32) -> u32 {
     return light_zbin_data[LIGHT_ZBIN_DIR_OFFSET + i];
 }
 
+// The tile of the pixel at `frag_xy`, for `light_zbin_tile_word`: its column in
+// the low 16 bits, its row in the high 16.
 fn light_zbin_tile(h: LightZBinHeader, frag_xy: vec2<f32>) -> u32 {
     let tx = min(u32(max(frag_xy.x, 0.0)) >> h.tile_shift, max(h.num_tiles_x, 1u) - 1u);
     let ty = min(u32(max(frag_xy.y, 0.0)) >> h.tile_shift, max(h.num_tiles_y, 1u) - 1u);
-    return ty * h.num_tiles_x + tx;
+    return tx | (ty << 16u);
 }
 
 // Positive camera-forward view depth `view_z` -> z-bin index `[0, z_bin_count - 1]`.
@@ -76,9 +78,13 @@ fn light_zbin_range(bin: u32) -> vec2<u32> {
     return vec2<u32>(light_zbin_data[base], light_zbin_data[base + 1u]);
 }
 
-// Bitmask word `word_idx` for `tile`, masked to `[min_sorted, max_sorted]`.
+// Bitmask word `word_idx` for `tile`, masked to `[min_sorted, max_sorted]`: the
+// lights whose screen rectangle spans both the tile's column and its row.
 fn light_zbin_tile_word(h: LightZBinHeader, tile: u32, word_idx: u32, min_sorted: u32, max_sorted: u32) -> u32 {
-    var mask = light_zbin_data[h.masks_offset + tile * h.words_per_tile + word_idx];
+    let column = tile & 0xffffu;
+    let row = h.num_tiles_x + (tile >> 16u);
+    var mask = light_zbin_data[h.masks_offset + column * h.words_per_tile + word_idx]
+        & light_zbin_data[h.masks_offset + row * h.words_per_tile + word_idx];
     let word_start = word_idx * 32u;
     if min_sorted > word_start {
         let lo = min_sorted - word_start;
