@@ -19,7 +19,7 @@ draw phases and api crates.
 
 | Crate | Path | What |
 |---|---|---|
-| `helio-light-api` | `api/` | The lights' public contract: the light list and its directional light, the screen-tile binning, the shadow views' matrices, budget, settings and dirty flags, the sun's occlusion pages, and their WGSL (the light row, the forward light function, the shadow atlas). The one crate another kind reads a light concept from. |
+| `helio-light-api` | `api/` | The lights' public contract: the light list and its directional light, the screen-tile binning, the shadow views' matrices, budget, settings and dirty flags, the sun's occlusion pages, the coarse sun map of casters left out of the shadow maps (`coarse_sun`; new, not yet verified by a build or run), and their WGSL (the light row, the forward light function, the shadow atlas). The one crate another kind reads a light concept from. |
 | `lights_plugin` | `./` (`src/`) | The plugin's root crate: the one place it registers everything it contributes (`src/runtime.rs`; `src/editor.rs` with the `editor` feature). Its integration tests are in `tests/`. |
 | `lights_component` | `component/` | Lights (pulsar.lights): the light and reflection capture components, the light's source row, its join, its editor icon and the plugin's Helio feature set (shadow views, light binning, the light sampler, deferred lighting) and settings. Its editor icon image is drawn by the viewport icons plugin |
 | `lights_editor` | `editor/` | Lights (pulsar.lights): the editor crate -- the level editor's light icon, Create menu lights, environment mixer entries and starter setups |
