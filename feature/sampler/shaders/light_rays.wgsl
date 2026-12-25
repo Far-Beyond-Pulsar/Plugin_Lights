@@ -168,10 +168,8 @@ fn seen_radiance(row: u32, o: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     let light = lights[row];
     var radiance = light_seen(light, o, dir, params.eye.xyz);
     if light.light_type == LIGHT_DIRECTIONAL {
-        // The clouds' transmittance on the sun, as the sampler takes it.
-        if dot(-sun_transmittance_frame.forward.xyz, normalize(-light.direction_outer.xyz)) > 0.99999 {
-            radiance *= sun_transmittance_at(o - params.eye.xyz);
-        }
+        // What the media take from the sun, as the sampler takes it.
+        radiance *= sun_transmittance_towards(normalize(-light.direction_outer.xyz), o - params.eye.xyz);
     }
     return radiance;
 }
