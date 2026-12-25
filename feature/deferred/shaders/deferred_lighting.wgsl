@@ -462,16 +462,16 @@ fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f
         // no capture reaches.
         let ambient = globals.ambient_color.rgb * globals.ambient_intensity;
         let bands = specular_lobe_bands(roughness);
-        let share = surface_sky_share(from_camera, N, bands, ambient, under_sky, bounced);
+        let reached = surface_sky_share(from_camera, N, bands, ambient, under_sky, bounced);
         var sky = vec3<f32>(0.0);
-        if share > 0.0 {
+        if reached.share > 0.0 {
             sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
             if !any(sky > vec3<f32>(0.0)) && sky_frame.planet.w > 0.5 {
                 // No skylight cube: the atmosphere's own sky about R.
                 sky = surface_sky(from_camera, R, bands, ambient, under_sky);
             }
         }
-        accum = accum + mix(bounced.rgb, sky, share) * (1.0 - accum_a);
+        accum = accum + (bounced.rgb * reached.around + sky * reached.share) * (1.0 - accum_a);
     }
     return accum;
 }
@@ -1355,10 +1355,10 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         let from_camera = world_pos - eye;
         let ambient = globals.ambient_color.rgb * globals.ambient_intensity;
         let bands = specular_lobe_bands(sqrt(bsdf_coat_alpha(layered).x));
-        let sky_share = surface_sky_share(from_camera, coat_n, bands, ambient, content_space == 0u, bounced);
-        var coat_light = bounced.rgb;
-        if sky_share > 0.0 {
-            coat_light = mix(bounced.rgb, surface_sky(from_camera, coat_r, bands, ambient, content_space == 0u), sky_share);
+        let reached = surface_sky_share(from_camera, coat_n, bands, ambient, content_space == 0u, bounced);
+        var coat_light = bounced.rgb * reached.around;
+        if reached.share > 0.0 {
+            coat_light += surface_sky(from_camera, coat_r, bands, ambient, content_space == 0u) * reached.share;
         }
         coat_extra = coat_light * bsdf_layers_albedo(layered, cos_coat) * occlusion.visibility;
     }
