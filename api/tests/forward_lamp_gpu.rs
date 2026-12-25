@@ -230,7 +230,10 @@ fn lit(cases: &[(GpuLight, Case)], cloud: bool) -> Option<Vec<Lit>> {
                 bytemuck::cast_slice(&[texel; 2]),
             )
             .create_view(&Default::default());
-        let mut frame = [[0.0f32; 4]; 10];
+        const VECS: usize = helio_frame_api::lighting::sun_transmittance::FRAME_BYTES as usize / 16;
+        let mut frame = [[0.0f32; 4]; VECS];
+        // The high media's sphere, which follows both parts: 10 km round the camera.
+        frame[VECS - 1] = [0.0, 0.0, 0.0, 10.0];
         frame[..5].copy_from_slice(&[
             [0.0, 0.0, 1.0, 1.0],
             [-SUN[1], SUN[0], 0.0, 0.0],
