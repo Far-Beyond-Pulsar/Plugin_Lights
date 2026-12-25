@@ -368,6 +368,7 @@ impl Run {
         self.renderer.render(cam, &self.target).unwrap();
     }
 
+    /// Whether the graph holds the pass, once a frame is drawn.
     fn has_pass(&self, name: &str) -> Option<()> {
         self.renderer
             .graph_timeline()
@@ -440,6 +441,10 @@ impl Run {
             .view_of(helio_frame_api::lighting::DIRECTIONAL_VISIBILITY)?
             .texture()
             .clone();
+        // Until a sun is traced the pass publishes a single texel, all lit.
+        if tex.width() == 1 {
+            return None;
+        }
         let lights = self
             .renderer
             .buffer_of(helio_frame_api::lighting::DIRECTIONAL_VISIBILITY_LIGHTS)?;
@@ -850,6 +855,7 @@ fn deferred_composite_combines_direct_and_respects_view_gating() {
     }) else {
         return;
     };
+    run.frame();
     assert!(
         run.shade().is_some(),
         "primary view must build DirectPass (pipeline_status={:?})",
@@ -890,6 +896,7 @@ fn deferred_composite_combines_direct_and_respects_view_gating() {
         light(world, directional_sun(sun_dir, 6.0, 0.01));
     })
     .unwrap();
+    capture.frame();
     assert!(
         capture.shade().is_none(),
         "capture view must not build DirectPass"
@@ -898,7 +905,6 @@ fn deferred_composite_combines_direct_and_respects_view_gating() {
         capture.infinite().is_none(),
         "capture view must not build DirectInfinitePass"
     );
-    capture.frame();
 }
 
 /// The mean luma (0 to 255) of `pixels`.
@@ -1150,11 +1156,11 @@ fn without_ray_queries_a_software_traced_kind_shadows_the_sun() {
     let Some(mut run) = new(&traced, false) else {
         return;
     };
+    let (left, right) = halves(&sunlit_image(&mut run));
     assert!(
         run.shade().is_none(),
         "the lights are resampled without ray queries"
     );
-    let (left, right) = halves(&sunlit_image(&mut run));
     drop(run);
     let (left_lamp, _) = halves(&sunlit_image(&mut new(&traced, true).unwrap()));
     eprintln!("software traced: left {left:.1}, right {right:.1}, left with a lamp {left_lamp:.1}");
@@ -1166,7 +1172,8 @@ fn without_ray_queries_a_software_traced_kind_shadows_the_sun() {
         left_lamp > 1.3 * left,
         "the lamp is not in the picture: {left_lamp:.1} against {left:.1}"
     );
-    let plain = new(&helio_feature_api::FeatureSet::new(), false).unwrap();
+    let mut plain = new(&helio_feature_api::FeatureSet::new(), false).unwrap();
+    plain.frame();
     assert!(
         plain.infinite().is_none(),
         "the atlas's casters are traced as well"
