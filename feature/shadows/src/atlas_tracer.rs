@@ -18,9 +18,9 @@ use helio_core::{
 use helio_frame_api::rays::light_samples;
 use helio_frame_api::rays::stream::{RayClass, StreamPorts, Tracer, TracerId};
 use helio_light_api::{
-    ShadowSettings, SunMode, SCENE_LIGHTS,
-    LIGHT_LIST_SNIPPET, SHADOW_ATLAS, SHADOW_ATLAS_SNIPPET, SHADOW_LOOKUP_SNIPPET, SHADOW_MATRICES,
-    SHADOW_TRANSMITTANCE, STATIC_SHADOW_ATLAS, SUN_SHADOW_MAPS,
+    ShadowSettings, SunMode, LIGHT_LIST_SNIPPET, SCENE_LIGHTS, SHADOW_ATLAS, SHADOW_ATLAS_SNIPPET,
+    SHADOW_LOOKUP_SNIPPET, SHADOW_MATRICES, SHADOW_TRANSMITTANCE, STATIC_SHADOW_ATLAS,
+    SUN_SHADOW_MAPS,
 };
 
 pub const TRACER: &str = "lights_atlas_occlusion";
@@ -231,11 +231,7 @@ impl RenderPass for AtlasOcclusionPass {
         Ok(())
     }
 
-    fn declare_frame_demands(
-        &mut self,
-        _ctx: &PrepareContext,
-        demands: &mut Demands<'_>,
-    ) {
+    fn declare_frame_demands(&mut self, _ctx: &PrepareContext, demands: &mut Demands<'_>) {
         // The atlas occlusion tracer answers infinite-light visibility rays
         // against the shadow atlas, so the primary sun's cascades must stay
         // resident whenever this tracer runs.

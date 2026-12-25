@@ -706,9 +706,7 @@ impl RenderPass for ShadowMatrixPass {
         }
         // Skipped only on positive evidence: the direct pass has the sun and the
         // frame's demands, which this graph collected, do not name its maps.
-        let skip = self.direct.get().is_some()
-            && sun.is_some()
-            && !ctx.demanded(self.io.sun_maps);
+        let skip = self.direct.get().is_some() && sun.is_some() && !ctx.demanded(self.io.sun_maps);
         if skip != self.sun_skipped {
             self.sun_skipped = skip;
             self.rebuild = true;
