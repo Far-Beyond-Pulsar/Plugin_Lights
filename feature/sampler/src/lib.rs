@@ -161,6 +161,11 @@ impl light_samples::SamplerBinder for LightsBinder {
         BUFFERS
     }
 
+    fn through_media(&mut self) {
+        // What the media take of the sun: the stand-in's nothing.
+        self.sun = None;
+    }
+
     fn bind<'a>(
         &'a mut self,
         ctx: &'a PassContext<'_>,

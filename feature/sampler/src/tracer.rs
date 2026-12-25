@@ -125,7 +125,9 @@ fn add(build: &mut NodeBuild<'_, '_>, mode: Mode, tracer: TracerId) -> Result<()
         return Ok(());
     };
     let hittable = hittable(build.env);
-    let sun = sun_transmittance::current(build.env);
+    // Rays that cross the media find what those take of the sun themselves.
+    let crosses = mode.stream().media;
+    let sun = sun_transmittance::current(build.env).filter(|_| !crosses);
     let ies = build
         .env
         .setting::<IesProfiles>()
