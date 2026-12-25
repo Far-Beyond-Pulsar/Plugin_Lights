@@ -17,7 +17,8 @@ struct DirectInfiniteFrame {
     size: vec4<u32>,
     // Block side, frame number, active slots, view coordinate space.
     info: vec4<u32>,
-    // x: infinite budget, y: lights sampler id, z..w: unused.
+    // x: infinite budget, y: lights sampler id, z: 1 once every tracer
+    // answered the frame's rays, w: unused.
     budget: vec4<u32>,
     // View forward axis, pixel_scale.
     forward: vec4<f32>,
@@ -52,14 +53,26 @@ struct InfiniteSelection {
 @group(0) @binding(9) var<storage, read> dir_lights: DirectionalLights;
 @group(0) @binding(10) var<storage, read_write> selection: InfiniteSelection;
 @group(0) @binding(11) var<storage, read_write> dir_vis_lights: array<u32>;
+// The rays that are traced, one after another: a pixel that faces away from a
+// light, or that it reaches whatever stands between, has none, and its signal
+// is written at once. `inf_pixels` says whose a row is (`pixel_row`).
 @group(0) @binding(12) var<storage, read_write> inf_rays: array<SceneRay>;
 @group(0) @binding(13) var<storage, read_write> inf_hits: array<SceneHit>;
+@group(0) @binding(14) var<storage, read_write> inf_pixels: array<u32>;
 @group(0) @binding(15) var vis_signals: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(16) var vis_scales: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(17) var frame_sampling_scalar: texture_2d_array<u32>;
 @group(0) @binding(18) var frame_sampling_vec2: texture_2d_array<u32>;
 // The drawn face (`history::FACE`): what a shadow ray leaves its surface along.
 @group(0) @binding(19) var guide_face: texture_2d<u32>;
+// The stream's header as `direct_infinite_prepare` counts it (the three groups,
+// the count), as the resolve reads it, and the frame's counters.
+@group(0) @binding(20) var<storage, read_write> rows_header: array<atomic<u32>, 4>;
+@group(0) @binding(21) var<storage, read> header: RayStreamHeader;
+@group(0) @binding(22) var<storage, read_write> stats: array<atomic<u32>>;
+override DIRECT_INFINITE_STAT: u32 = 0u;
+var<workgroup> wg_rows: atomic<u32>;
+var<workgroup> wg_rows_base: u32;
 
 fn position_at(q: vec2<i32>) -> vec4<f32> {
     let depth = textureLoad(gbuf_depth, q, 0);
@@ -87,15 +100,26 @@ fn surface_at(q: vec2<i32>) -> SurfaceData {
     ));
 }
 
-// What a row without a ray says in its hit's `c`, whose `a` names no origin (a
-// ray's names its surface): there is nothing to light, or the light reaches the
-// pixel whatever stands between. No tracer touches such a row.
-const UNLIT: u32 = 0u;
-const LIT: u32 = 1u;
+// Traced pixel `id.xy` under light slot `id.z`, among all of them.
+fn pixel_row(id: vec3<u32>) -> u32 {
+    return (id.z * inf.size.w + id.y) * inf.size.z + id.x;
+}
 
-fn no_ray(row: u32, says: u32) {
-    inf_rays[row] = SceneRay(vec3<f32>(0.0), 0.0, vec3<f32>(0.0, 1.0, 0.0), 0u);
-    inf_hits[row] = SceneHit(0.0, 0u, 0u, says);
+// What a pixel asks of a light: `says` in full where it is known without a
+// ray, else a ray leaving `origin` along `dir`.
+struct InfiniteAsk {
+    traced: bool,
+    says: vec4<f32>,
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    cone: u32,
+    light: u32,
+}
+
+// Nothing to light: no visibility, which the denoiser leaves out (a zero would
+// bleed into the neighbours' pool).
+fn unlit() -> InfiniteAsk {
+    return InfiniteAsk(false, DENOISE_VISIBILITY_NONE, vec3<f32>(0.0), vec3<f32>(0.0), 0u, 0u);
 }
 
 @compute @workgroup_size(1)
@@ -161,23 +185,16 @@ fn direct_infinite_select() {
     dir_vis_lights[3] = 0u;
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
-    let traced = inf.size.zw;
-    if any(id.xy >= traced) || id.z >= inf.info.z {
-        return;
-    }
+// Pixel `id.xy`'s ask of slot `id.z`'s light.
+fn ask_of(id: vec3<u32>) -> InfiniteAsk {
     let slot = id.z;
-    let row = slot * (traced.x * traced.y) + id.y * traced.x + id.x;
     if slot >= selection.count {
-        no_ray(row, UNLIT);
-        return;
+        return unlit();
     }
     let p = vec2<i32>(denoise_traced_pixel(id.xy, inf.info.y, inf.info.x, inf.size.xy));
     let at = position_at(p);
     if at.w <= 0.0 {
-        no_ray(row, UNLIT);
-        return;
+        return unlit();
     }
     let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
     let surface = surface_at(p);
@@ -187,11 +204,10 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     let alpha = sel.disk.x;
     let lid = bitcast<u32>(sel.disk.z);
     if !two_sided && dot(n, toward) <= -sin(alpha) {
-        no_ray(row, UNLIT);
-        return;
+        return unlit();
     }
     let width = block_width(at.xyz);
-    let seed = frame_hash((row ^ (inf.info.y * 0x27d4eb2fu)) + slot * 0x9e3779b9u);
+    let seed = frame_hash((pixel_row(id) ^ (inf.info.y * 0x27d4eb2fu)) + slot * 0x9e3779b9u);
     let u = frame_sample2(vec2<u32>(p), inf.info.y, 100u + slot);
     var wi = toward;
     var unshadowed = false;
@@ -204,14 +220,13 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if !two_sided && dot(n, wi) <= 0.0 {
-        // Resolved to no visibility, which the denoiser leaves out: a zero
-        // would bleed into the neighbours' pool.
-        no_ray(row, UNLIT);
-        return;
+        return unlit();
     }
     if unshadowed {
-        no_ray(row, LIT);
-        return;
+        // The light reaches the pixel whatever stands between.
+        var lit = unlit();
+        lit.says = vec4<f32>(vec3<f32>(1.0), DENOISE_VISIBILITY_MISS);
+        return lit;
     }
     let n_geo = history_face(textureLoad(guide_face, p, 0).r);
     let off = scene_surface_offset(at.xyz, width);
@@ -220,29 +235,55 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     // maps) must always offset strictly outward along `n_geo`.
     let face = select(n_geo, -n_geo, two_sided && dot(wi, n_geo) < 0.0);
     let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_SURFACES), inf.info.w);
-    inf_rays[row] = SceneRay(at.xyz + face * off, DIRECT_INF_FAR_REACH, wi, cone);
-    inf_hits[row] = scene_occlusion_ask(lid, SCENE_ORIGIN_SURFACE);
+    return InfiniteAsk(true, vec4<f32>(0.0), at.xyz + face * off, wi, cone, lid);
 }
 
 @compute @workgroup_size(8, 8, 1)
+fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let live = all(id.xy < inf.size.zw) && id.z < inf.info.z;
+    var ask = unlit();
+    if live { ask = ask_of(id); }
+    var row = 0u;
+    if ask.traced { row = atomicAdd(&wg_rows, 1u); }
+    workgroupBarrier();
+    if li == 0u {
+        let rows = atomicLoad(&wg_rows);
+        if rows > 0u {
+            wg_rows_base = atomicAdd(&rows_header[3], rows);
+            // The header the last workgroup's count makes, whichever is last.
+            let groups = ray_stream_groups(wg_rows_base + rows);
+            atomicMax(&rows_header[0], groups.x);
+            atomicMax(&rows_header[1], groups.y);
+            atomicAdd(&stats[DIRECT_INFINITE_STAT], rows);
+        }
+    }
+    workgroupBarrier();
+    if !live { return; }
+    if !ask.traced {
+        textureStore(vis_signals, vec2<i32>(id.xy), i32(id.z), ask.says);
+        return;
+    }
+    row += wg_rows_base;
+    inf_rays[row] = SceneRay(ask.origin, DIRECT_INF_FAR_REACH, ask.dir, ask.cone);
+    inf_hits[row] = scene_occlusion_ask(ask.light, SCENE_ORIGIN_SURFACE);
+    inf_pixels[row] = pixel_row(id);
+}
+
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn direct_infinite_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
+    let row = ray_stream_row(id);
+    if row >= header.count {
+        return;
+    }
+    let pixel = inf_pixels[row];
     let traced = inf.size.zw;
-    if any(id.xy >= traced) || id.z >= inf.info.z {
+    let slot = i32(pixel / (traced.x * traced.y));
+    let b = vec2<i32>(vec2<u32>(pixel % traced.x, (pixel / traced.x) % traced.y));
+    if inf.budget.z == 0u {
+        textureStore(vis_signals, b, slot, DENOISE_VISIBILITY_NONE);
         return;
     }
-    let slot = id.z;
-    let row = slot * (traced.x * traced.y) + id.y * traced.x + id.x;
     let hit = inf_hits[row];
-    let b = vec2<i32>(id.xy);
-    let traced_row = scene_hit_origin(hit) != 0u;
-    if inf.budget.z == 0u || (!traced_row && hit.c == UNLIT) {
-        textureStore(vis_signals, b, i32(slot), DENOISE_VISIBILITY_NONE);
-        return;
-    }
-    if !traced_row {
-        textureStore(vis_signals, b, i32(slot), vec4<f32>(vec3<f32>(1.0), DENOISE_VISIBILITY_MISS));
-        return;
-    }
     let tr = scene_occlusion_through(hit);
     let blocker_t = scene_occlusion_distance(hit);
     let dist = select(
@@ -254,5 +295,5 @@ fn direct_infinite_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
         blocker_t,
         blocker_t > 0.0,
     );
-    textureStore(vis_signals, b, i32(slot), vec4<f32>(tr, dist));
+    textureStore(vis_signals, b, slot, vec4<f32>(tr, dist));
 }
