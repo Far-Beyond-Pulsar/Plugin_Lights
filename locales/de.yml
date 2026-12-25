@@ -1,0 +1,13 @@
+# lights plugin translations - de
+
+# Property categories (keyed by the English text)
+"Advanced": "Erweitert"
+"Attenuation": "Dämpfung"
+"Color": "Farbe"
+"Emitter Disk": "Emitterscheibe"
+"General": "Allgemein"
+"Intensity": "Intensität"
+"Light Function": "Lichtfunktion"
+"Performance": "Leistung"
+"Shadows": "Schatten"
+"Volumetrics": "Volumetrik"

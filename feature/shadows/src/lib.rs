@@ -11,6 +11,7 @@ pub mod atlas_tracer;
 pub mod feature;
 pub mod low_media;
 mod material_refresh;
+pub mod sun_page_casters;
 pub mod sun_page_requests;
 pub use atlas::{ShadowAtlasPass, ShadowAtlasPorts, ShadowAtlasRetirePass, ShadowAtlasRetirePorts};
 pub use feature::{shadow_atlas_needed, ShadowViewsFeature};
