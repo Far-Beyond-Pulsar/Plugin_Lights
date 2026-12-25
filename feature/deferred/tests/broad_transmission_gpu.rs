@@ -138,7 +138,15 @@ fn a_crowns_light_through_its_leaves_is_a_broad_lobe() {
     }
     // One leaf whose light through follows its direction: brightest where the eye looks at the sun through it,
     // far less 60 degrees off, nothing with the sun in front.
-    assert!(v[12][0] > 2.0 * v[15][0] && v[15][0] > 0.0, "{:?} {:?}", v[12], v[15]);
-    assert!((v[12][0] * tint[1] - v[12][1] * tint[0]).abs() < 1e-4, "in the leaf's own colour");
+    assert!(
+        v[12][0] > 2.0 * v[15][0] && v[15][0] > 0.0,
+        "{:?} {:?}",
+        v[12],
+        v[15]
+    );
+    assert!(
+        (v[12][0] * tint[1] - v[12][1] * tint[0]).abs() < 1e-4,
+        "in the leaf's own colour"
+    );
     close(v[13], 0.0, "directional, in front");
 }

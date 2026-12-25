@@ -5,15 +5,14 @@ use helio_core::{
     DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, DescriptorContext, PassContext,
     PortReads, PrepareContext, RenderEnvironment, RenderPass, Result as HelioResult,
 };
-use helio_frame_api::lighting::sky::{
-    sky_radiance_sampler as make_sky_radiance_sampler, SKY_FRAME,
-    SKY_FRAME_BYTES, SKY_RADIANCE, SKY_RADIANCE_SNIPPET, SKY_SNIPPET, SKY_TABLE, SKY_TABLE_BYTES,
-    SKY_TABLE_SNIPPET,
-};
 use helio_frame_api::color::SCENE_COLOR;
 use helio_frame_api::denoise::TraceBlock;
 use helio_frame_api::diagnostics::TILE_COUNTS;
 use helio_frame_api::gbuffer::{GBufferReads, DEPTH, EXTRA, SSS, SURFACE};
+use helio_frame_api::lighting::sky::{
+    sky_radiance_sampler as make_sky_radiance_sampler, SKY_FRAME, SKY_FRAME_BYTES, SKY_RADIANCE,
+    SKY_RADIANCE_SNIPPET, SKY_SNIPPET, SKY_TABLE, SKY_TABLE_BYTES, SKY_TABLE_SNIPPET,
+};
 use helio_frame_api::lighting::{
     indirect_occlusion, DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS,
     DIRECTIONAL_VISIBILITY_LIGHTS_BYTES, ENVIRONMENT_CUBES, ENVIRONMENT_CUBES_SAMPLER,
@@ -1249,12 +1248,8 @@ impl RenderPass for DeferredLightPass {
             .unwrap_or(&self.fallback_ies_view);
 
         // The frame's indirect-specular layers, in composite order.
-        let layers: Vec<wgpu::TextureView> = ctx
-            .ports
-            .read()
-            .views(self.io.specular)
-            .cloned()
-            .collect();
+        let layers: Vec<wgpu::TextureView> =
+            ctx.ports.read().views(self.io.specular).cloned().collect();
         let ssr_view = layers
             .first()
             .cloned()
