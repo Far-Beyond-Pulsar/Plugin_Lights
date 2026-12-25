@@ -584,6 +584,8 @@ fn try_gbuffer_debug_before_geometry(
     return none;
 }
 
+// `face_read`: whether anything reads the drawn face's normal (`N_plane`), which
+// costs the depths around the pixel; the shading normal stands in otherwise.
 fn decode_deferred_geometry(
     pix: vec2<i32>,
     clip_xy: vec2<f32>,
@@ -593,6 +595,7 @@ fn decode_deferred_geometry(
     far: IndirectOcclusionFar,
     ao_returned: f32,
     ao_combined: f32,
+    face_read: bool,
 ) -> DeferredGeometry {
     let screen_size = vec2<f32>(textureDimensions(gbuf_albedo));
     let uv_01 = clip_xy / screen_size;
@@ -616,7 +619,7 @@ fn decode_deferred_geometry(
     }
 
     var N_plane = N;
-    if !remapped {
+    if face_read && !remapped {
         N_plane = surface_plane_normal(pix, world_pos, eye, N, screen_size);
     }
 
@@ -996,7 +999,7 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     let pre_dbg = try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined);
     if pre_dbg.hit { return pre_dbg.color; }
 
-    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined);
+    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, true);
     let world_pos = g.world_pos;
     let N = g.N;
     let remapped = g.remapped;
@@ -1152,7 +1155,8 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
     let pre_dbg = try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined);
     if pre_dbg.hit { return pre_dbg.color; }
 
-    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined);
+    // Traced lights take no contact shadows: only a coat follows the face.
+    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, bsdf_has_layers(surface));
     let surf_dbg = try_surface_debug(g);
     if surf_dbg.hit { return surf_dbg.color; }
 
@@ -1202,7 +1206,7 @@ fn fs_infinite(in: VSOut) -> @location(0) vec4<f32> {
     let ao_combined = ao_returned * far.visibility;
 
     if try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined).hit { discard; }
-    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined);
+    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, bsdf_has_layers(surface) || globals.infinite_separate == 2u);
     // `fs_main` keeps the remapped surfaces' lights.
     if try_surface_debug(g).hit || g.remapped || !ENABLE_LIGHTING { discard; }
 
