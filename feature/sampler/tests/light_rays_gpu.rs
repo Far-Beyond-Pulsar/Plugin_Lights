@@ -915,6 +915,7 @@ fn ground_tracer() -> stream::Tracer {
             Ok(())
         }),
         surface: Arc::new(|_, _, _| Ok(())),
+        way: helio_frame_api::rays::stream::no_way(),
     }
 }
 

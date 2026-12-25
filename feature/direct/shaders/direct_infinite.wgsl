@@ -8,7 +8,7 @@
 //!use frame_denoise_irradiance
 //!use frame_denoise_visibility
 //!use light_list
-//!use direct_face_normal
+//!use frame_history
 
 const DIRECT_INF_FAR_REACH: f32 = 1e6;
 
@@ -59,6 +59,8 @@ struct InfiniteSelection {
 @group(0) @binding(16) var vis_scales: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(17) var frame_sampling_scalar: texture_2d_array<u32>;
 @group(0) @binding(18) var frame_sampling_vec2: texture_2d_array<u32>;
+// The drawn face (`history::FACE`): what a shadow ray leaves its surface along.
+@group(0) @binding(19) var guide_face: texture_2d<u32>;
 
 fn position_at(q: vec2<i32>) -> vec4<f32> {
     let depth = textureLoad(gbuf_depth, q, 0);
@@ -84,10 +86,6 @@ fn surface_at(q: vec2<i32>) -> SurfaceData {
         textureLoad(gbuf_sss, q, 0),
         textureLoad(gbuf_extra, q, 0),
     ));
-}
-
-fn geometric_normal_at(p: vec2<i32>, center: vec3<f32>, shading: vec3<f32>) -> vec3<f32> {
-    return direct_face_normal(p, center, shading, inf.size.xy, inf.eye.xyz, inf.forward.xyz, block_width(center));
 }
 
 fn no_ray() -> SceneRay {
@@ -219,7 +217,7 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
         inf_meta[row] = vec4<f32>(1.0, 1.0, 0.0, 1.0);
         return;
     }
-    let n_geo = geometric_normal_at(p, at.xyz, n);
+    let n_geo = history_face(textureLoad(guide_face, p, 0).r);
     let off = scene_surface_offset(at.xyz, width);
     // Only flip onto the back face for thin two-sided surfaces (e.g. leaves);
     // opaque surfaces with tilted shading normals (sloped terrain steps, normal
