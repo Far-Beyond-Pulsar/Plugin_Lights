@@ -418,9 +418,7 @@ impl Run {
         if textures.iter().any(Option::is_none) {
             return None;
         }
-        Some(textures.map(|view| {
-            read_texture(&self.device, &self.queue, view.unwrap().texture())
-        }))
+        Some(textures.map(|view| read_texture(&self.device, &self.queue, view.unwrap().texture())))
     }
 
     /// This frame's reservoirs (9 words each).

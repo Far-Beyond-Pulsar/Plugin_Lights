@@ -7,11 +7,11 @@
 
 mod budget;
 mod gpu_types;
+pub use budget::*;
+pub use gpu_types::*;
 use helio_core::graph::ports::{
     Buffer, Contract, Extent, Layers, Layout, Texture, TextureType, Value,
 };
-pub use budget::*;
-pub use gpu_types::*;
 
 /// The atlas's shape: a `D2Array` the producer sizes (its budget decides
 /// the layers and tile size).
@@ -26,8 +26,10 @@ const fn atlas_type(format: wgpu::TextureFormat) -> TextureType {
 /// The dynamic casters' shadow atlas (`Depth32Float`, a `D2Array`): what casts
 /// into the views draws it, every reader samples it through the views' rows
 /// (`//!use shadow_atlas`).
-pub const SHADOW_ATLAS: Contract<Texture> =
-    Contract::texture("shadow_atlas", atlas_type(wgpu::TextureFormat::Depth32Float));
+pub const SHADOW_ATLAS: Contract<Texture> = Contract::texture(
+    "shadow_atlas",
+    atlas_type(wgpu::TextureFormat::Depth32Float),
+);
 /// The static casters' cached atlas (same form).
 pub const STATIC_SHADOW_ATLAS: Contract<Texture> = Contract::texture(
     "static_shadow_atlas",

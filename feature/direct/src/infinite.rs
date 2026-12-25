@@ -1158,41 +1158,39 @@ impl RenderPass for DirectInfinitePass {
                         .and_then(|port| ctx.try_view(*port))
                         .unwrap_or_else(|| state.stand_in_d2.clone());
                     let packed = state.packed.as_ref().unwrap();
-                    *slot_bg = Some(
-                        state.pack_cache.bind_group(
-                            ctx.device,
-                            &wgpu::BindGroupDescriptor {
-                                label: Some("Direct infinite pack"),
-                                layout: &state.pack_layout,
-                                entries: &[
-                                    wgpu::BindGroupEntry {
-                                        binding: 0,
-                                        resource: wgpu::BindingResource::TextureView(&src_view),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 1,
-                                        resource: wgpu::BindingResource::TextureView(
-                                            &packed.layer_views[k],
-                                        ),
-                                    },
-                                    entry(2, &state.pack_uniforms[k]),
-                                    entry(3, &state.selection),
-                                    wgpu::BindGroupEntry {
-                                        binding: 4,
-                                        resource: wgpu::BindingResource::TextureView(&earlier),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 5,
-                                        resource: wgpu::BindingResource::TextureView(&depth),
-                                    },
-                                    entry(6, ctx.camera),
-                                    entry(7, &cover),
-                                    entry(8, &lights),
-                                    entry(9, &earlier_lights),
-                                ],
-                            },
-                        ),
-                    );
+                    *slot_bg = Some(state.pack_cache.bind_group(
+                        ctx.device,
+                        &wgpu::BindGroupDescriptor {
+                            label: Some("Direct infinite pack"),
+                            layout: &state.pack_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(&src_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &packed.layer_views[k],
+                                    ),
+                                },
+                                entry(2, &state.pack_uniforms[k]),
+                                entry(3, &state.selection),
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::TextureView(&earlier),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 5,
+                                    resource: wgpu::BindingResource::TextureView(&depth),
+                                },
+                                entry(6, ctx.camera),
+                                entry(7, &cover),
+                                entry(8, &lights),
+                                entry(9, &earlier_lights),
+                            ],
+                        },
+                    ));
                 }
                 let mut cmds = ctx.graphics_cmds();
                 ctx.begin_gpu_scope(&mut cmds, "Direct infinite: pack");
@@ -1219,9 +1217,10 @@ impl RenderPass for DirectInfinitePass {
             InfinitePorts::Prepare { stream, .. } => {
                 // A tracer of an empty stream traces nothing.
                 let [header, rays, hits] = &state.idle;
-                let live = state.buffers.as_ref().and_then(|b| {
-                    Some((&b.header, b.rays.as_ref()?, b.hits.as_ref()?))
-                });
+                let live = state
+                    .buffers
+                    .as_ref()
+                    .and_then(|b| Some((&b.header, b.rays.as_ref()?, b.hits.as_ref()?)));
                 let (header, rays, hits) = live
                     .filter(|_| state.active_slots > 0)
                     .unwrap_or((header, rays, hits));
@@ -1234,10 +1233,8 @@ impl RenderPass for DirectInfinitePass {
                     return;
                 }
                 if let Some(buffers) = state.buffers.as_ref() {
-                    for (k, [visibility, scales]) in signals
-                        .iter()
-                        .enumerate()
-                        .take(state.active_slots as usize)
+                    for (k, [visibility, scales]) in
+                        signals.iter().enumerate().take(state.active_slots as usize)
                     {
                         ports.publish_view(*visibility, &buffers.vis_signal_layers[k]);
                         ports.publish_view(*scales, &state.vis_scales_layers[k]);
@@ -1307,9 +1304,7 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     let resolve_ports = InfinitePorts::Resolve {
         signals: signals
             .iter()
-            .map(|signal| {
-                [signal.input(0), signal.input(1)].map(|c| resolve_io.publish(c.name, c))
-            })
+            .map(|signal| [signal.input(0), signal.input(1)].map(|c| resolve_io.publish(c.name, c)))
             .collect(),
     };
     let state = Arc::new(Mutex::new(InfiniteState::new(
@@ -1416,12 +1411,8 @@ mod tests {
         let copies = helio_core::shader::value_array_copies(&text).unwrap();
         assert!(copies.is_empty(), "{copies:#?}");
         for (i, entry_name) in ENTRIES.into_iter().enumerate() {
-            helio_core::shader::verify_entry_layout(
-                &text,
-                entry_name,
-                &[(0, &layout_entries(i))],
-            )
-            .unwrap_or_else(|e| panic!("{entry_name}: {e}"));
+            helio_core::shader::verify_entry_layout(&text, entry_name, &[(0, &layout_entries(i))])
+                .unwrap_or_else(|e| panic!("{entry_name}: {e}"));
         }
 
         let pack_text = helio_core::shader::resolve_with(
