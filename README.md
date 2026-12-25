@@ -26,8 +26,10 @@ draw phases and api crates.
 | `lights-examples` | `examples/` | Lights (pulsar.lights): the examples whose subject is the lights (IES profiles, many lights, light icons), over Helio's presets with the meshes' and the lights' features |
 | `helio-pass-light-cull` | `feature/cull/` | Helio render pass: tiled light culling (Forward+ style) |
 | `helio-pass-light-sampler` | `feature/sampler/` | Helio pass: the lights' sampler behind the frame's direct-light contract (`rays::light_samples`): the lights' records for the frame's light tree (one a light-list row, written when the list or the frame's origin changes, the changed rows listed for the tree's refit), and the evaluation of the lights the tree chose for each point a consumer asks about (GI's probe hits, the reference path tracer's bounces) by `light_sample_evaluate` |
+| `helio-pass-light-direct` | `feature/direct/` | Helio pass: direct light at the pixels from every local light and emitter, by ReSTIR DI over the frame's light contract, and the infinite lights' visibility |
 | `helio-pass-deferred-light` | `feature/deferred/` | Helio pass: the deferred lighting model, over the frame's lighting inputs |
 | `helio-pass-shadow-matrix` | `feature/shadows/` | Helio passes: the shadow views' matrices, and the sun's view the media in the scene draw their shadow into |
+| `lights_ltc_gen` | `tools/ltc_gen/` | A tool: fits the table the closed form of area lights reads (`helio_light_api::ltc`) |
 | `helio-light-host` | `host/` | The lights' Helio features and row components for standalone Helio hosts (pulsar.lights): the plugins' examples, tests and demos. Engines register their own components and install the lights' join. |
 
 - **Root crate** `lights_plugin`: the only crate that registers anything
@@ -57,7 +59,10 @@ Every pass the plugin's feature adds to the default pipeline is a node of `.rend
 |---|---|---|
 | `helio.pass.shadow_matrix` | Shadows: Light Matrices | Scene Prep, before the shadow-caster phase |
 | `low_media` | Shadows: Media In The Scene | Scene Prep, only with a medium that casts |
+| `helio.pass.shadow_atlas` | Shadows: Atlas | opens the shadow-caster phase; builds something only where shadow maps are drawn (no ray queries, analytic direct light, a sun on shadow maps, forward lighting, captures, or a feature that asks) |
+| `helio.pass.shadow_atlas_retire` | Shadows: Retire Atlas | after the shadow-caster drawers |
 | `helio.pass.light_cull` | Lighting: Tile Light Binning | Visibility slot, order 100 |
+| `helio.pass.lights_direct` | Lights: Direct Light | Lighting Inputs slot, order 1; the primary view only |
 | `helio.pass.deferred_light` | Lighting: Deferred | the deferred model's point `lighting.model.deferred` |
 
 ## Building and testing
@@ -70,8 +75,8 @@ only inside a Pulsar-Native checkout:
 ```bash
 git clone --recursive https://github.com/Far-Beyond-Pulsar/Pulsar-Native
 cd Pulsar-Native
-cargo check -p helio-light-api -p lights_component -p lights_editor -p lights_plugin --features lights_plugin/editor -p lights-examples -p helio-pass-light-cull -p helio-pass-light-sampler -p helio-pass-deferred-light -p helio-pass-shadow-matrix -p helio-light-host --tests
-cargo test -p helio-light-api -p lights_component -p lights_plugin -p helio-pass-light-cull -p helio-pass-light-sampler -p helio-pass-deferred-light -p helio-pass-shadow-matrix
+cargo check -p helio-light-api -p lights_component -p lights_editor -p lights_plugin --features lights_plugin/editor -p lights-examples -p helio-pass-light-cull -p helio-pass-light-sampler -p helio-pass-light-direct -p helio-pass-deferred-light -p helio-pass-shadow-matrix -p lights_ltc_gen -p helio-light-host --tests
+cargo test -p helio-light-api -p lights_component -p lights_plugin -p helio-pass-light-cull -p helio-pass-light-sampler -p helio-pass-light-direct -p helio-pass-deferred-light -p helio-pass-shadow-matrix
 ```
 
 Suites that render real frames need a GPU; CI leaves them out by name
