@@ -34,7 +34,6 @@ impl Feature for DeferredLightingFeature {
             helio_frame_api::diagnostics::offer_tile_counter(
                 env,
                 helio_frame_api::diagnostics::TileCounter {
-                    resource: helio_light_api::TILE_LIGHT_COUNTS,
                     tile_px: helio_light_api::TILE_SIZE,
                 },
             );
@@ -88,6 +87,7 @@ impl Feature for DeferredLightingFeature {
                     Ok(())
                 },
             )
+            .with_ports::<crate::DeferredPorts>()
             .with_marker_after()
             .at(POINT, 0),
         );

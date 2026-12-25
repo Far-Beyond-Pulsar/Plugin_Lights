@@ -263,7 +263,8 @@ fn the_low_part_follows_the_brightest_light_while_a_medium_is_there() {
     let mut scene = Scene::new(device.clone(), queue.clone(), &lights);
     let maps = Maps::new(&device, vec![MEDIA]);
     let mut graph = helio_core::RenderGraph::new_with_external_device(&device, &queue);
-    graph.add_pass(Box::new(LowMediaPass::new(&device, (maps.clone(), true))));
+    graph.add_pass(Box::new(sun::MapsPass::new(maps.clone())));
+    graph.add_pass(Box::new(LowMediaPass::new(&device, maps.clone())));
     graph.lock(16, 16);
     let clouds = wgpu::Color {
         r: 0.25,

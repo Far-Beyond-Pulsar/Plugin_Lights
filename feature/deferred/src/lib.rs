@@ -1,22 +1,29 @@
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::{ResourceBuilder, ResourceSize};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::render_environment::ENVIRONMENT;
 use helio_core::{
-    DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, PassContext, PrepareContext,
-    RenderPass, Result as HelioResult,
+    DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, DescriptorContext, PassContext,
+    PortReads, PrepareContext, RenderEnvironment, RenderPass, Result as HelioResult,
 };
 use helio_frame_api::lighting::sky::{
-    sky_radiance_sampler as make_sky_radiance_sampler, sky_radiance_stand_in, SKY_FRAME,
+    sky_radiance_sampler as make_sky_radiance_sampler, SKY_FRAME,
     SKY_FRAME_BYTES, SKY_RADIANCE, SKY_RADIANCE_SNIPPET, SKY_SNIPPET, SKY_TABLE, SKY_TABLE_BYTES,
     SKY_TABLE_SNIPPET,
 };
+use helio_frame_api::color::SCENE_COLOR;
+use helio_frame_api::denoise::TraceBlock;
+use helio_frame_api::diagnostics::TILE_COUNTS;
+use helio_frame_api::gbuffer::{GBufferReads, DEPTH, EXTRA, SSS, SURFACE};
 use helio_frame_api::lighting::{
-    DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS, DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
-    ENVIRONMENT_CUBES, ENVIRONMENT_CUBES_SAMPLER, ENVIRONMENT_PROBES, INDIRECT_DIFFUSE,
-    INDIRECT_SPECULAR_LAYERS, SUN_VISIBILITY, TRANSMISSION, VIEW_REMAPS, VIEW_REMAPS_BYTES,
-    VIEW_REMAP_SPACES, VIEW_REMAP_SPACES_BYTES,
+    indirect_occlusion, DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS,
+    DIRECTIONAL_VISIBILITY_LIGHTS_BYTES, ENVIRONMENT_CUBES, ENVIRONMENT_CUBES_SAMPLER,
+    INDIRECT_DIFFUSE, INDIRECT_SPECULAR_LAYERS, SUN_VISIBILITY, TRANSMISSION, VIEW_REMAPS,
+    VIEW_REMAPS_BYTES, VIEW_REMAP_SPACES, VIEW_REMAP_SPACES_BYTES,
 };
-use helio_light_api::LIGHT_LIST;
-use pulsar_scenedb::gpu::BufferKey;
+use helio_light_api::{
+    diffuse_signal, specular_signal, SCENE_LIGHTS, SHADOW_ATLAS, SHADOW_CASTER_COUNTS,
+    SHADOW_MATRICES, SHADOW_SAMPLER, SHADOW_TRANSMITTANCE, STATIC_SHADOW_ATLAS,
+};
 
 mod components;
 pub mod feature;
@@ -121,7 +128,99 @@ struct DeferredGlobals {
     infinite_separate: u32,
 }
 
+/// The deferred lighting's pins.
+#[derive(Clone, Copy)]
+pub struct DeferredPorts {
+    pub gbuffer: GBufferReads,
+    pub depth: Port<Texture>,
+    pub surface: Opt<Texture>,
+    pub sss: Opt<Texture>,
+    pub extra: Opt<Texture>,
+    pub sun_visibility: Opt<Texture>,
+    pub directional_visibility: Opt<Texture>,
+    pub occlusion: Opt<Texture>,
+    pub far_occlusion: Opt<Texture>,
+    pub shadow_atlas: Opt<Texture>,
+    pub static_shadow_atlas: Opt<Texture>,
+    pub transmittance: Opt<Texture>,
+    pub shadow_sampler: Opt<Value<wgpu::Sampler>>,
+    pub environment_cubes: Opt<Texture>,
+    pub environment_sampler: Opt<Value<wgpu::Sampler>>,
+    pub sky_radiance: Port<Texture>,
+    pub transmission: Opt<Texture>,
+    pub specular: Port<Texture>,
+    /// The denoised direct diffuse (two) and specular signals.
+    pub direct: [Opt<Texture>; 3],
+    pub probes: Port<Buffer>,
+    pub lights: Port<Buffer>,
+    pub view_remaps: Opt<Buffer>,
+    pub view_remap_spaces: Opt<Buffer>,
+    pub directional_lights_list: Opt<Buffer>,
+    pub shadow_matrices: Opt<Buffer>,
+    pub zbin_data: Opt<Buffer>,
+    pub tile_counts: Opt<Buffer>,
+    pub indirect_diffuse: Opt<Buffer>,
+    pub caster_counts: Opt<Buffer>,
+    pub sky_frame: Opt<Buffer>,
+    pub sky_table: Opt<Buffer>,
+    pub environment: Opt<Value<RenderEnvironment>>,
+    pub sun_maps: Port<Value<()>>,
+    pub color: Port<Texture>,
+}
+
+impl Ports for DeferredPorts {
+    fn declare(io: &mut Io) -> Self {
+        let diffuse = diffuse_signal(TraceBlock::One);
+        let specular = specular_signal(TraceBlock::One);
+        Self {
+            gbuffer: GBufferReads::declare(io),
+            depth: io.read("depth", DEPTH),
+            surface: io.maybe("surface", SURFACE),
+            sss: io.maybe("sss", SSS),
+            extra: io.maybe("extra", EXTRA),
+            sun_visibility: io.maybe("sun_visibility", SUN_VISIBILITY),
+            directional_visibility: io.maybe("directional_visibility", DIRECTIONAL_VISIBILITY),
+            occlusion: io.maybe("indirect_occlusion", indirect_occlusion::TEXTURE),
+            far_occlusion: io.maybe("indirect_occlusion_far", indirect_occlusion::FAR),
+            shadow_atlas: io.maybe("shadow_atlas", SHADOW_ATLAS),
+            static_shadow_atlas: io.maybe("static_shadow_atlas", STATIC_SHADOW_ATLAS),
+            transmittance: io.maybe("shadow_transmittance", SHADOW_TRANSMITTANCE),
+            shadow_sampler: io.maybe("shadow_sampler", SHADOW_SAMPLER),
+            environment_cubes: io.maybe("environment_cubes", ENVIRONMENT_CUBES),
+            environment_sampler: io.maybe("environment_cubes_sampler", ENVIRONMENT_CUBES_SAMPLER),
+            sky_radiance: io.optional("sky_radiance", SKY_RADIANCE),
+            transmission: io.maybe("transmission", TRANSMISSION),
+            specular: io.list("indirect_specular", INDIRECT_SPECULAR_LAYERS),
+            direct: [
+                io.maybe("direct_diffuse_0", diffuse.output(0)),
+                io.maybe("direct_diffuse_1", diffuse.output(1)),
+                io.maybe("direct_specular_0", specular.output(0)),
+            ],
+            probes: io.scene(REFLECTION_CAPTURES),
+            lights: io.scene(SCENE_LIGHTS),
+            view_remaps: io.maybe("view_remaps", VIEW_REMAPS),
+            view_remap_spaces: io.maybe("view_remap_spaces", VIEW_REMAP_SPACES),
+            directional_lights_list: io.maybe(
+                "directional_visibility_lights",
+                DIRECTIONAL_VISIBILITY_LIGHTS,
+            ),
+            shadow_matrices: io.maybe("shadow_matrices", SHADOW_MATRICES),
+            zbin_data: io.maybe("light_zbin_data", helio_light_api::LIGHT_ZBIN_DATA),
+            tile_counts: io.maybe("tile_counts", TILE_COUNTS),
+            indirect_diffuse: io.maybe("indirect_diffuse", INDIRECT_DIFFUSE),
+            caster_counts: io.maybe("shadow_caster_counts", SHADOW_CASTER_COUNTS),
+            sky_frame: io.maybe("sky_frame", SKY_FRAME),
+            sky_table: io.maybe("sky_table", SKY_TABLE),
+            environment: io.host_maybe("render_environment", ENVIRONMENT),
+            sun_maps: io.optional("sun_shadow_maps", helio_light_api::SUN_SHADOW_MAPS),
+            color: io.draw("color", SCENE_COLOR),
+        }
+    }
+}
+
 pub struct DeferredLightPass {
+    decls: Vec<PortDecl>,
+    io: DeferredPorts,
     pipeline: helio_core::shader::DeferredRender,
     composite_pipeline: helio_core::shader::DeferredRender,
     /// `fs_remapped`, drawn over the composite while the frame has view remaps.
@@ -178,7 +277,6 @@ pub struct DeferredLightPass {
     fallback_tile_counts: wgpu::Buffer,
     /// One pixel's indirect diffuse (none held): nothing publishes it.
     fallback_indirect_diffuse: wgpu::Buffer,
-    pre_aa_format: wgpu::TextureFormat,
     fallback_shadow_view: wgpu::TextureView,
     fallback_static_shadow_view: wgpu::TextureView,
     /// Zeroed: no translucent casters filter any light.
@@ -187,7 +285,6 @@ pub struct DeferredLightPass {
     shadow_depth_sampler: wgpu::Sampler,
     fallback_env_view: wgpu::TextureView,
     fallback_env_sampler: wgpu::Sampler,
-    no_sky_radiance: wgpu::TextureView,
     sky_radiance_sampler: wgpu::Sampler,
     /// 1×1 black Rgba16Float: nothing adds transmission.
     fallback_transmission_view: wgpu::TextureView,
@@ -659,7 +756,6 @@ impl DeferredLightPass {
             compare: None, // No comparison - returns actual depth values for PCSS blocker search
             ..Default::default()
         });
-        let no_sky_radiance = sky_radiance_stand_in(device);
         let sky_radiance_sampler = make_sky_radiance_sampler(device);
         let (_fallback_env_texture, fallback_env_view) = black_cube_texture(device, queue);
         let fallback_env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -737,7 +833,10 @@ impl DeferredLightPass {
         );
         let fallback_surface_view = fallback_surface_tex.create_view(&Default::default());
 
+        let (decls, io) = DeferredPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             pipeline,
             composite_pipeline,
             remapped_pipeline,
@@ -776,7 +875,6 @@ impl DeferredLightPass {
             fallback_zbin_data,
             fallback_tile_counts,
             fallback_indirect_diffuse,
-            pre_aa_format,
             fallback_shadow_view,
             fallback_static_shadow_view,
             fallback_transmittance_view,
@@ -784,7 +882,6 @@ impl DeferredLightPass {
             shadow_depth_sampler,
             fallback_env_view,
             fallback_env_sampler,
-            no_sky_radiance,
             sky_radiance_sampler,
             fallback_transmission_view,
             fallback_reflection_captures,
@@ -873,17 +970,17 @@ impl DeferredLightPass {
 impl RenderPass for DeferredLightPass {
     fn declare_frame_demands(
         &mut self,
-        _ctx: &helio_core::PrepareContext,
-        demands: &mut helio_core::FrameDemands,
+        _ctx: &PrepareContext,
+        demands: &mut helio_core::Demands<'_>,
     ) {
         // A view whose sun is not traced is shadowed by the maps.
         if !self.sun_traced {
-            demands.demand(helio_light_api::SUN_SHADOW_MAPS);
+            demands.demand(self.io.sun_maps);
         }
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        &[ENVIRONMENT_PROBES, LIGHT_LIST]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn name(&self) -> &'static str {
@@ -900,58 +997,10 @@ impl RenderPass for DeferredLightPass {
         true
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::SURFACE,
-            helio_frame_api::gbuffer::SSS,
-            helio_frame_api::gbuffer::EXTRA,
-            helio_frame_api::gbuffer::DEPTH,
-            SKY_FRAME,
-            SKY_TABLE,
-            SUN_VISIBILITY,
-            helio_light_api::LIGHT_ZBIN_DATA,
-            helio_light_api::TILE_LIGHT_COUNTS,
-            INDIRECT_DIFFUSE,
-            helio_core::resource_keys::RENDER_ENVIRONMENT,
-            TRANSMISSION,
-            helio_frame_api::color::SCENE_COLOR,
-            INDIRECT_SPECULAR_LAYERS[0],
-            INDIRECT_SPECULAR_LAYERS[1],
-        ]
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read_optional(helio_light_api::SHADOW_ATLAS);
-        builder.read_optional(helio_light_api::STATIC_SHADOW_ATLAS);
-        builder.read_optional(helio_light_api::SHADOW_SAMPLER);
-        builder.read_optional(helio_light_api::SHADOW_TRANSMITTANCE);
-        builder.read_optional(helio_light_api::SHADOW_CASTER_COUNTS);
-        builder.read_optional(helio_light_api::SHADOW_MATRICES);
-        builder.read_optional(helio_light_api::LIGHT_ZBINS);
-        builder.read_optional(DIRECTIONAL_VISIBILITY);
-        builder.read_optional(DIRECTIONAL_VISIBILITY_LIGHTS);
-        builder.read_optional("direct_diffuse_denoised0");
-        builder.read_optional("direct_diffuse_denoised1");
-        builder.read_optional("direct_specular_denoised0");
-        builder.read_optional(SKY_RADIANCE);
-        builder.read_optional(helio_frame_api::lighting::indirect_occlusion::TEXTURE);
-        builder.read_optional(helio_frame_api::lighting::indirect_occlusion::FAR);
-        builder.write_color_raw(
-            helio_frame_api::color::SCENE_COLOR,
-            self.pre_aa_format,
-            ResourceSize::MatchSurface,
-        );
-    }
-
     fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::RenderSize) {}
 
-    fn publish<'a>(&self, _frame: &mut helio_core::ResourceRegistry<'a>) {}
-
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let environment = ctx
-            .registry
-            .get::<helio_core::RenderEnvironment>(helio_core::resource_keys::render_environment());
+        let environment = ctx.try_value(self.io.environment);
         let (ambient_color, ambient_intensity) = if let Some(environment) = environment {
             (environment.ambient_color, environment.ambient_intensity)
         } else {
@@ -963,8 +1012,7 @@ impl RenderPass for DeferredLightPass {
             // The buffer's live row count: it grows with the scene, so any
             // constant either reads past its end or drops lights.
             light_count: ctx
-                .scene_buffers
-                .get(BufferKey::of(helio_light_api::LIGHT_LIST))
+                .rows(self.io.lights)
                 .map_or(0, |lights| lights.row_capacity()),
             ambient_intensity,
             ambient_color: [ambient_color[0], ambient_color[1], ambient_color[2], 1.0],
@@ -972,10 +1020,7 @@ impl RenderPass for DeferredLightPass {
             num_tiles_x: ctx.width.div_ceil(16),
             // SceneDB is the only reflection-capture source: fixed capacity,
             // not a live count -- see `MAX_REFLECTION_CAPTURES`'s doc.
-            reflection_capture_count: if ctx
-                .scene_buffers
-                .contains(BufferKey::of(helio_frame_api::lighting::ENVIRONMENT_PROBES))
-            {
+            reflection_capture_count: if ctx.rows(self.io.probes).is_some() {
                 MAX_REFLECTION_CAPTURES
             } else {
                 0
@@ -994,17 +1039,12 @@ impl RenderPass for DeferredLightPass {
         Ok(())
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        let pre_aa_view = resources.read(
-            helio_core::ResourceKey::new(helio_frame_api::color::SCENE_COLOR),
-            "DeferredLight",
-        )?;
+        let pre_aa_view = ctx.ports.view(self.io.color);
         // Loaded: the graph's background pass has cleared `pre_aa`, and
         // reflections may have sampled it, before lighting covers it.
         let load_op = wgpu::LoadOp::Load;
@@ -1029,42 +1069,33 @@ impl RenderPass for DeferredLightPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let gbuffer_opt = ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-            "DeferredLight",
-        );
-        let gbuffer = gbuffer_opt.as_ref().ok_or_else(|| {
-            helio_core::Error::InvalidPassConfig(
-                "DeferredLight requires published gbuffer resources".to_string(),
-            )
-        })?;
+        let gbuffer = [
+            ctx.view(self.io.gbuffer.albedo),
+            ctx.view(self.io.gbuffer.normal),
+            ctx.view(self.io.gbuffer.orm),
+            ctx.view(self.io.gbuffer.emissive),
+        ];
+        let depth_view = ctx.view(self.io.depth);
 
         // The G-buffer's surface channel
         let surface_view = ctx
-            .registry
-            .get(helio_core::ResourceKey::new(
-                helio_frame_api::gbuffer::SURFACE,
-            ))
-            .unwrap_or(&self.fallback_surface_view);
+            .try_view(self.io.surface)
+            .unwrap_or_else(|| self.fallback_surface_view.clone());
 
         // SSS/Extra data from GBuffer
         let sss_view = ctx
-            .registry
-            .get(helio_core::ResourceKey::new(helio_frame_api::gbuffer::SSS))
-            .unwrap_or(&self.fallback_surface_view);
+            .try_view(self.io.sss)
+            .unwrap_or_else(|| self.fallback_surface_view.clone());
         let extra_view = ctx
-            .registry
-            .get(helio_core::ResourceKey::new(
-                helio_frame_api::gbuffer::EXTRA,
-            ))
-            .unwrap_or(&self.fallback_surface_view);
+            .try_view(self.io.extra)
+            .unwrap_or_else(|| self.fallback_surface_view.clone());
         // The sun's visibility: occluders' and media's together, or where no
         // sky combines them (`SUN_VISIBILITY`'s contract) the occluders' own.
         // With traced infinite lights the occluders' array is read beside
         // their list instead, and may be smaller than the frame.
-        let occluders = ctx.registry.texture_binding(DIRECTIONAL_VISIBILITY);
-        if self.occluded_sun.as_ref().map(|(array, _)| array) != occluders {
-            self.occluded_sun = occluders.map(|array| {
+        let occluders = ctx.try_view(self.io.directional_visibility);
+        if self.occluded_sun.as_ref().map(|(array, _)| array) != occluders.as_ref() {
+            self.occluded_sun = occluders.as_ref().map(|array| {
                 let sun = array.texture().create_view(&wgpu::TextureViewDescriptor {
                     label: Some("DeferredLight Occluded Sun"),
                     dimension: Some(wgpu::TextureViewDimension::D2),
@@ -1075,41 +1106,37 @@ impl RenderPass for DeferredLightPass {
             });
         }
         let sun_visibility_view = ctx
-            .registry
-            .texture_binding(SUN_VISIBILITY)
+            .try_view(self.io.sun_visibility)
             .or_else(|| {
                 let (_, sun) = self.occluded_sun.as_ref()?;
-                (!self.sun_traced).then_some(sun)
+                (!self.sun_traced).then(|| sun.clone())
             })
-            .unwrap_or(&self.fallback_ssr_view);
+            .unwrap_or_else(|| self.fallback_ssr_view.clone());
         // The budgeted infinite lights' visibility array (`directional_visibility`).
-        let directional_visibility_view = ctx
-            .registry
-            .texture_binding(DIRECTIONAL_VISIBILITY)
-            .unwrap_or(&self.fallback_dir_vis_view);
+        let directional_visibility_view = occluders
+            .clone()
+            .unwrap_or_else(|| self.fallback_dir_vis_view.clone());
         // The frame's indirect occlusion; the 1x1 stand-in reads as nothing occluded.
         let occlusion_view = ctx
-            .registry
-            .texture_binding(helio_frame_api::lighting::indirect_occlusion::TEXTURE)
-            .unwrap_or(&self.fallback_ssr_view);
+            .try_view(self.io.occlusion)
+            .unwrap_or_else(|| self.fallback_ssr_view.clone());
         // The far occlusion; the 1x1 stand-in reads as the sky open.
         let far_occlusion_view = ctx
-            .registry
-            .texture_binding(helio_frame_api::lighting::indirect_occlusion::FAR)
-            .unwrap_or(&self.fallback_ssr_view);
+            .try_view(self.io.far_occlusion)
+            .unwrap_or_else(|| self.fallback_ssr_view.clone());
 
         let gbuffer_key: Vec<wgpu::TextureView> = [
-            gbuffer.views[0],
-            gbuffer.views[1],
-            gbuffer.views[2],
-            gbuffer.views[3],
-            ctx.depth,
-            surface_view,
-            sss_view,
-            extra_view,
-            sun_visibility_view,
-            occlusion_view,
-            far_occlusion_view,
+            &gbuffer[0],
+            &gbuffer[1],
+            &gbuffer[2],
+            &gbuffer[3],
+            &depth_view,
+            &surface_view,
+            &sss_view,
+            &extra_view,
+            &sun_visibility_view,
+            &occlusion_view,
+            &far_occlusion_view,
         ]
         .into_iter()
         .cloned()
@@ -1119,38 +1146,38 @@ impl RenderPass for DeferredLightPass {
                 label: Some("DeferredLight BG1"),
                 layout: &self.bgl_1,
                 entries: &[
-                    texture_view_entry(0, gbuffer.views[0]),
-                    texture_view_entry(1, gbuffer.views[1]),
-                    texture_view_entry(2, gbuffer.views[2]),
-                    texture_view_entry(3, gbuffer.views[3]),
+                    texture_view_entry(0, &gbuffer[0]),
+                    texture_view_entry(1, &gbuffer[1]),
+                    texture_view_entry(2, &gbuffer[2]),
+                    texture_view_entry(3, &gbuffer[3]),
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: wgpu::BindingResource::TextureView(ctx.depth),
+                        resource: wgpu::BindingResource::TextureView(&depth_view),
                     },
                     // The G-buffer's surface channel (binding 7)
-                    texture_view_entry(7, surface_view),
+                    texture_view_entry(7, &surface_view),
                     // SSS data (binding 8)
-                    texture_view_entry(8, sss_view),
+                    texture_view_entry(8, &sss_view),
                     // Extra surface data (binding 9)
-                    texture_view_entry(9, extra_view),
-                    texture_view_entry(10, sun_visibility_view),
-                    texture_view_entry(11, occlusion_view),
-                    texture_view_entry(12, far_occlusion_view),
+                    texture_view_entry(9, &extra_view),
+                    texture_view_entry(10, &sun_visibility_view),
+                    texture_view_entry(11, &occlusion_view),
+                    texture_view_entry(12, &far_occlusion_view),
                 ],
             }));
             self.bind_group_1_key = Some(gbuffer_key);
         }
 
         let reflection_gbuffer_key: Vec<wgpu::TextureView> = [
-            gbuffer.views[1],
-            gbuffer.views[2],
-            gbuffer.views[3],
-            ctx.depth,
-            surface_view,
-            sss_view,
-            extra_view,
-            occlusion_view,
-            far_occlusion_view,
+            &gbuffer[1],
+            &gbuffer[2],
+            &gbuffer[3],
+            &depth_view,
+            &surface_view,
+            &sss_view,
+            &extra_view,
+            &occlusion_view,
+            &far_occlusion_view,
         ]
         .into_iter()
         .cloned()
@@ -1161,105 +1188,89 @@ impl RenderPass for DeferredLightPass {
                     label: Some("DeferredReflection BG1"),
                     layout: &self.reflection_bgl_1,
                     entries: &[
-                        texture_view_entry(1, gbuffer.views[1]),
-                        texture_view_entry(2, gbuffer.views[2]),
-                        texture_view_entry(3, gbuffer.views[3]),
+                        texture_view_entry(1, &gbuffer[1]),
+                        texture_view_entry(2, &gbuffer[2]),
+                        texture_view_entry(3, &gbuffer[3]),
                         wgpu::BindGroupEntry {
                             binding: 4,
-                            resource: wgpu::BindingResource::TextureView(ctx.depth),
+                            resource: wgpu::BindingResource::TextureView(&depth_view),
                         },
-                        texture_view_entry(7, surface_view),
-                        texture_view_entry(8, sss_view),
-                        texture_view_entry(9, extra_view),
-                        texture_view_entry(11, occlusion_view),
-                        texture_view_entry(12, far_occlusion_view),
+                        texture_view_entry(7, &surface_view),
+                        texture_view_entry(8, &sss_view),
+                        texture_view_entry(9, &extra_view),
+                        texture_view_entry(11, &occlusion_view),
+                        texture_view_entry(12, &far_occlusion_view),
                     ],
                 }));
             self.reflection_bind_group_1_key = Some(reflection_gbuffer_key);
         }
 
         let shadow_view = ctx
-            .registry
-            .get(helio_core::ResourceKey::new(helio_light_api::SHADOW_ATLAS))
-            .unwrap_or(&self.fallback_shadow_view);
+            .try_view(self.io.shadow_atlas)
+            .unwrap_or_else(|| self.fallback_shadow_view.clone());
         let static_shadow_view = ctx
-            .registry
-            .get(helio_core::ResourceKey::new(
-                helio_light_api::STATIC_SHADOW_ATLAS,
-            ))
-            .unwrap_or(&self.fallback_static_shadow_view);
+            .try_view(self.io.static_shadow_atlas)
+            .unwrap_or_else(|| self.fallback_static_shadow_view.clone());
         let transmittance_view = ctx
-            .registry
-            .get(helio_core::ResourceKey::new(
-                helio_light_api::SHADOW_TRANSMITTANCE,
-            ))
-            .unwrap_or(&self.fallback_transmittance_view);
+            .try_view(self.io.transmittance)
+            .unwrap_or_else(|| self.fallback_transmittance_view.clone());
         let shadow_sampler = ctx
-            .registry
-            .get(helio_core::ResourceKey::new(
-                helio_light_api::SHADOW_SAMPLER,
-            ))
-            .unwrap_or(&self.fallback_shadow_sampler);
+            .try_value(self.io.shadow_sampler)
+            .map_or_else(|| self.fallback_shadow_sampler.clone(), |s| (*s).clone());
         // Baked reflection cube array from the probe bake. Falls back to a 1×1
         // black cube array when nothing has been baked, which reads as "no
         // environment" rather than failing to bind.
         let env_view = ctx
-            .registry
-            .get(helio_core::ResourceKey::new(ENVIRONMENT_CUBES))
-            .unwrap_or(&self.fallback_env_view);
+            .try_view(self.io.environment_cubes)
+            .unwrap_or_else(|| self.fallback_env_view.clone());
         let env_sampler = ctx
-            .registry
-            .get(helio_core::ResourceKey::new(ENVIRONMENT_CUBES_SAMPLER))
-            .unwrap_or(&self.fallback_env_sampler);
+            .try_value(self.io.environment_sampler)
+            .map_or_else(|| self.fallback_env_sampler.clone(), |s| (*s).clone());
 
         // The sky's radiance table (the atmosphere's sky along a direction):
-        // one texel, and no atmosphere to read, while nothing publishes it.
-        let sky_view = ctx
-            .registry
-            .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(SKY_RADIANCE))
-            .unwrap_or(&self.no_sky_radiance);
+        // the port's blank while nothing publishes it.
+        let sky_view = ctx.view(self.io.sky_radiance).clone();
 
         // Radiance media add (the frame's `transmission`).
         let transmission_view = ctx
-            .registry
-            .get(helio_core::ResourceKey::new(TRANSMISSION))
-            .unwrap_or(&self.fallback_transmission_view);
-        // SceneDB is the only reflection-capture source, resolved fresh by
-        // key every frame -- see `ReflectionCaptureRow`'s doc.
+            .try_view(self.io.transmission)
+            .unwrap_or_else(|| self.fallback_transmission_view.clone());
+        // SceneDB is the only reflection-capture source -- see
+        // `ReflectionCaptureRow`'s doc.
         let reflection_captures_buf = ctx
-            .scene_buffers
-            .get(BufferKey::of(ENVIRONMENT_PROBES))
-            .map(|handle| &handle.buffer)
-            .unwrap_or(&self.fallback_reflection_captures);
+            .rows(self.io.probes)
+            .map(|handle| handle.buffer)
+            .unwrap_or_else(|| self.fallback_reflection_captures.clone());
         let ies_view = self
             .ies_profiles
             .as_ref()
             .unwrap_or(&self.fallback_ies_view);
 
         // The frame's indirect-specular layers, in composite order.
-        let ssr_view = ctx
-            .registry
-            .get(helio_core::ResourceKey::new(INDIRECT_SPECULAR_LAYERS[0]))
-            .unwrap_or(&self.fallback_ssr_view);
-        let planar_view = ctx
-            .registry
-            .get(helio_core::ResourceKey::new(INDIRECT_SPECULAR_LAYERS[1]))
-            .unwrap_or(&self.fallback_planar_view);
+        let layers: Vec<wgpu::TextureView> = ctx
+            .ports
+            .read()
+            .views(self.io.specular)
+            .cloned()
+            .collect();
+        let ssr_view = layers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.fallback_ssr_view.clone());
+        let planar_view = layers
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| self.fallback_planar_view.clone());
 
         // A view graph inherits its requester's resources, and the direct
         // signals are the requester's screen: only a view whose own graph
         // traces its lights (`sun_traced`) composites them, so a capture
         // shades every light itself.
-        let has_direct_signals = ctx
-            .registry
-            .texture_view(helio_core::ResourceKey::new("direct_diffuse_denoised0"))
-            .is_some();
+        let direct: [Option<wgpu::TextureView>; 3] = self.io.direct.map(|d| ctx.try_view(d));
+        let has_direct_signals = direct[0].is_some();
         let use_composite = self.sun_traced
             && (has_direct_signals || self.direct_resampled)
-            && ctx
-                .registry
-                .texture_view(helio_core::ResourceKey::new(DIRECTIONAL_VISIBILITY))
-                .is_some()
+            && occluders.is_some()
             && !matches!(self.debug_mode, 10 | 11 | 38 | 50 | 51 | 52);
         // Traced infinite lights without the composite (the closed-form
         // setting, traced sun rays): `fs_main` has no slot for their array,
@@ -1268,14 +1279,8 @@ impl RenderPass for DeferredLightPass {
             && self.sun_traced
             && !self.unlit_debug_view
             && matches!(self.debug_mode, 0 | 22 | 24)
-            && ctx
-                .registry
-                .texture_view(helio_core::ResourceKey::new(DIRECTIONAL_VISIBILITY))
-                .is_some()
-            && ctx
-                .registry
-                .buffer_binding(DIRECTIONAL_VISIBILITY_LIGHTS)
-                .is_some();
+            && occluders.is_some()
+            && ctx.try_buffer(self.io.directional_lights_list).is_some();
         // Through the graph's uploads, as `prepare` wrote the block: a queue
         // write would land before them, and the block's 0 over this word.
         let separate = match (draw_infinite, self.traced_contact) {
@@ -1289,24 +1294,19 @@ impl RenderPass for DeferredLightPass {
             bytemuck::bytes_of(&separate),
         );
 
-        let lights_handle = ctx.scene_buffers.get(BufferKey::of(LIGHT_LIST));
-        let lights_epoch = lights_handle.map_or(usize::MAX, |handle| handle.epoch as usize);
+        let lights_handle = ctx.rows(self.io.lights);
+        let lights_epoch = lights_handle
+            .as_ref()
+            .map_or(usize::MAX, |handle| handle.epoch as usize);
         let lights_buf = lights_handle
-            .map(|handle| &handle.buffer)
-            .unwrap_or(ctx.camera);
+            .as_ref()
+            .map_or_else(|| ctx.camera.clone(), |handle| handle.buffer.clone());
         if use_composite || draw_infinite {
-            let dd0_view = ctx
-                .registry
-                .texture_view(helio_core::ResourceKey::new("direct_diffuse_denoised0"))
-                .unwrap_or(&self.fallback_direct_view);
-            let dd1_view = ctx
-                .registry
-                .texture_view(helio_core::ResourceKey::new("direct_diffuse_denoised1"))
-                .unwrap_or(&self.fallback_direct_view);
-            let ds0_view = ctx
-                .registry
-                .texture_view(helio_core::ResourceKey::new("direct_specular_denoised0"))
-                .unwrap_or(&self.fallback_direct_view);
+            let [dd0_view, dd1_view, ds0_view] = std::array::from_fn(|i| {
+                direct[i]
+                    .clone()
+                    .unwrap_or_else(|| self.fallback_direct_view.clone())
+            });
             let composite_key = (
                 lights_epoch,
                 [
@@ -1326,10 +1326,10 @@ impl RenderPass for DeferredLightPass {
                                 binding: 0,
                                 resource: lights_buf.as_entire_binding(),
                             },
-                            texture_view_entry(24, dd0_view),
-                            texture_view_entry(25, dd1_view),
-                            texture_view_entry(26, ds0_view),
-                            texture_view_entry(27, directional_visibility_view),
+                            texture_view_entry(24, &dd0_view),
+                            texture_view_entry(25, &dd1_view),
+                            texture_view_entry(26, &ds0_view),
+                            texture_view_entry(27, &directional_visibility_view),
                         ],
                     }));
                 self.composite_bind_group_2_key = Some(composite_key);
@@ -1337,19 +1337,11 @@ impl RenderPass for DeferredLightPass {
         }
         // The sampled direct light knows no portal remap: remapped pixels are
         // lit again in closed form over the composite.
-        let draw_remapped = use_composite
-            && ctx
-                .registry
-                .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(VIEW_REMAPS))
-                .is_some();
+        let draw_remapped = use_composite && ctx.try_buffer(self.io.view_remaps).is_some();
         if !use_composite || draw_remapped {
             let shadow_matrices_buf = ctx
-                .registry
-                .get::<helio_light_api::ShadowMatricesFrameData<'_>>(
-                    helio_light_api::shadow_matrices(),
-                )
-                .map(|s| s.shadow_matrices)
-                .unwrap_or(ctx.camera);
+                .try_buffer(self.io.shadow_matrices)
+                .unwrap_or_else(|| ctx.camera.clone());
             let scene_key = (
                 // SceneDB epoch, not this frame's handle address: a reallocated
                 // lights buffer can land at the same address.
@@ -1379,11 +1371,11 @@ impl RenderPass for DeferredLightPass {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
-                                resource: wgpu::BindingResource::TextureView(shadow_view),
+                                resource: wgpu::BindingResource::TextureView(&shadow_view),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
-                                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+                                resource: wgpu::BindingResource::Sampler(&shadow_sampler),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 4,
@@ -1396,7 +1388,7 @@ impl RenderPass for DeferredLightPass {
                                 ),
                             },
                             // Static shadow atlas (binding 11) — cached, only changes with Static topology
-                            texture_view_entry(11, static_shadow_view),
+                            texture_view_entry(11, &static_shadow_view),
                             // IES textures (binding 18) — from frame resources, fallback to identity
                             wgpu::BindGroupEntry {
                                 binding: 18,
@@ -1407,7 +1399,7 @@ impl RenderPass for DeferredLightPass {
                                 binding: 19,
                                 resource: wgpu::BindingResource::Sampler(&self.ies_sampler),
                             },
-                            texture_view_entry(20, transmittance_view),
+                            texture_view_entry(20, &transmittance_view),
                             wgpu::BindGroupEntry {
                                 binding: 21,
                                 resource: wgpu::BindingResource::Sampler(
@@ -1438,19 +1430,19 @@ impl RenderPass for DeferredLightPass {
                     label: Some("DeferredReflection BG2"),
                     layout: &self.reflection_bgl_2,
                     entries: &[
-                        texture_view_entry(3, env_view),
+                        texture_view_entry(3, &env_view),
                         wgpu::BindGroupEntry {
                             binding: 6,
-                            resource: wgpu::BindingResource::Sampler(env_sampler),
+                            resource: wgpu::BindingResource::Sampler(&env_sampler),
                         },
-                        texture_view_entry(14, ssr_view),
+                        texture_view_entry(14, &ssr_view),
                         wgpu::BindGroupEntry {
                             binding: 15,
                             resource: reflection_captures_buf.as_entire_binding(),
                         },
-                        texture_view_entry(16, planar_view),
-                        texture_view_entry(8, transmission_view),
-                        texture_view_entry(22, sky_view),
+                        texture_view_entry(16, &planar_view),
+                        texture_view_entry(8, &transmission_view),
+                        texture_view_entry(22, &sky_view),
                         wgpu::BindGroupEntry {
                             binding: 23,
                             resource: wgpu::BindingResource::Sampler(&self.sky_radiance_sampler),
@@ -1462,20 +1454,15 @@ impl RenderPass for DeferredLightPass {
 
         // ── Bind group 3: Z-binned light culling + indirect diffuse ───────────
         let zbin_data = ctx
-            .registry
-            .buffer_binding(helio_light_api::LIGHT_ZBIN_DATA)
-            .unwrap_or(&self.fallback_zbin_data);
+            .try_buffer(self.io.zbin_data)
+            .unwrap_or_else(|| self.fallback_zbin_data.clone());
         let tile_counts = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
-                helio_light_api::TILE_LIGHT_COUNTS,
-            ))
-            .unwrap_or(&self.fallback_tile_counts);
+            .try_buffer(self.io.tile_counts)
+            .unwrap_or_else(|| self.fallback_tile_counts.clone());
         // Indirect diffuse a pixel (the frame's `indirect_diffuse`).
         let gi_irradiance = ctx
-            .registry
-            .buffer_binding(INDIRECT_DIFFUSE)
-            .unwrap_or(&self.fallback_indirect_diffuse);
+            .try_buffer(self.io.indirect_diffuse)
+            .unwrap_or_else(|| self.fallback_indirect_diffuse.clone());
         let tile_key = [
             zbin_data.clone(),
             tile_counts.clone(),
@@ -1506,36 +1493,25 @@ impl RenderPass for DeferredLightPass {
         // ── Bind group 0: camera, globals, shadow config, caster counts,
         //    atmosphere ─────────────────────────────────────────────────────
         let caster_counts = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
-                helio_light_api::SHADOW_CASTER_COUNTS,
-            ))
-            .unwrap_or(&self.fallback_shadow_caster_counts);
+            .try_buffer(self.io.caster_counts)
+            .unwrap_or_else(|| self.fallback_shadow_caster_counts.clone());
         let atmosphere = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(SKY_FRAME))
-            .unwrap_or(&self.fallback_atmosphere);
+            .try_buffer(self.io.sky_frame)
+            .unwrap_or_else(|| self.fallback_atmosphere.clone());
         let sky_table = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(SKY_TABLE))
-            .unwrap_or(&self.fallback_sky_table);
+            .try_buffer(self.io.sky_table)
+            .unwrap_or_else(|| self.fallback_sky_table.clone());
         // The frame's view table: inline views' pixels are lit in their
         // content's space.
         let view_remaps = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(VIEW_REMAPS))
-            .map_or_else(
-                || self.fallback_view_remaps.clone(),
-                |buffer| buffer.clone(),
-            );
+            .try_buffer(self.io.view_remaps)
+            .unwrap_or_else(|| self.fallback_view_remaps.clone());
         let remap_spaces = ctx
-            .registry
-            .buffer_binding(VIEW_REMAP_SPACES)
-            .unwrap_or(&self.fallback_view_remaps);
+            .try_buffer(self.io.view_remap_spaces)
+            .unwrap_or_else(|| self.fallback_view_remaps.clone());
         let dir_vis_lights = ctx
-            .registry
-            .buffer_binding(DIRECTIONAL_VISIBILITY_LIGHTS)
-            .unwrap_or(&self.fallback_dir_vis_lights);
+            .try_buffer(self.io.directional_lights_list)
+            .unwrap_or_else(|| self.fallback_dir_vis_lights.clone());
         let key_0 = [
             ctx.camera.clone(),
             caster_counts.clone(),

@@ -10,7 +10,7 @@
 //!   indirect scatter dispatch.
 //! - Stage 3 (`zbin_scatter`, indirect O(visible_lights)): scatters visible
 //!   local lights in sorted `min_bin` order, updates z-bin ranges, stamps
-//!   per-tile bitmasks, and updates per-16px-tile `TILE_LIGHT_COUNTS`.
+//!   per-tile bitmasks, and updates per-16px-tile `TILE_COUNTS`.
 //!
 //! Zero 64-light cap, zero CPU readback, and one compact `LIGHT_ZBIN_DATA`
 //! storage buffer binding for every closed-form reader.
@@ -22,10 +22,12 @@ pub use directional::{DirectionalLightsDerivation, DirectionalLightsPick};
 pub use feature::LightCullFeature;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports, Value};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
+use helio_frame_api::diagnostics::TILE_COUNTS;
 use helio_light_api::*;
-use pulsar_scenedb::gpu::BufferKey;
 
 #[cfg(test)]
 mod tests;
@@ -158,6 +160,8 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
 }
 
 pub struct LightCullPass {
+    decls: Vec<PortDecl>,
+    io: LightCullPorts,
     prep_pipeline: helio_core::shader::DeferredCompute,
     prefix_pipeline: helio_core::shader::DeferredCompute,
     seed_counts_pipeline: helio_core::shader::DeferredCompute,
@@ -167,7 +171,7 @@ pub struct LightCullPass {
     params_buf: wgpu::Buffer,
     /// Packed `LIGHT_ZBIN_DATA` buffer (`array<u32>`).
     pub zbin_data: wgpu::Buffer,
-    /// Per-16px-tile light counts (`TILE_LIGHT_COUNTS`), for perf overlay / cost view.
+    /// Per-16px-tile light counts (`TILE_COUNTS`), for perf overlay / cost view.
     pub tile_light_counts: wgpu::Buffer,
     visible_lights: wgpu::Buffer,
     bin_counts: wgpu::Buffer,
@@ -182,6 +186,27 @@ pub struct LightCullPass {
     height: u32,
     counts_tiles_x: u32,
     counts_tiles_y: u32,
+}
+
+/// The culler's pins: the light list in, the binned grid, its buffer and the
+/// per-tile counts out.
+#[derive(Clone, Copy)]
+pub struct LightCullPorts {
+    pub lights: Port<Buffer>,
+    pub zbins: Port<Value<LightZBinGrid>>,
+    pub zbin_data: Port<Buffer>,
+    pub tile_counts: Port<Buffer>,
+}
+
+impl Ports for LightCullPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            lights: io.scene(SCENE_LIGHTS),
+            zbins: io.publish("light_zbins", LIGHT_ZBINS),
+            zbin_data: io.publish("light_zbin_data", LIGHT_ZBIN_DATA),
+            tile_counts: io.publish("tile_counts", TILE_COUNTS),
+        }
+    }
 }
 
 impl LightCullPass {
@@ -270,7 +295,10 @@ impl LightCullPass {
             }],
         });
 
+        let (decls, io) = LightCullPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             prep_pipeline: make_pipe("zbin_prep", &pl),
             prefix_pipeline: make_pipe("zbin_prefix", &prefix_pl),
             seed_counts_pipeline: make_pipe("zbin_seed_counts", &pl),
@@ -386,26 +414,12 @@ impl LightCullPass {
 }
 
 impl RenderPass for LightCullPass {
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        &[helio_light_api::LIGHT_LIST]
-    }
-
     fn name(&self) -> &'static str {
         "LightCull"
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        &[
-            helio_light_api::LIGHT_ZBINS,
-            helio_light_api::LIGHT_ZBIN_DATA,
-            helio_light_api::TILE_LIGHT_COUNTS,
-        ]
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.write_buffer(helio_light_api::LIGHT_ZBINS);
-        builder.write_buffer(helio_light_api::LIGHT_ZBIN_DATA);
-        builder.write_buffer(helio_light_api::TILE_LIGHT_COUNTS);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {
@@ -429,57 +443,25 @@ impl RenderPass for LightCullPass {
         self.cull_cache_key = None;
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        // SAFETY: `self` is owned by the RenderGraph, which outlives the per-frame registry.
-        let zbin_data: &'a wgpu::Buffer = unsafe { std::mem::transmute(&self.zbin_data) };
-        let counts: &'a wgpu::Buffer = unsafe { std::mem::transmute(&self.tile_light_counts) };
-        frame.write(
-            helio_core::ResourceKey::new(helio_light_api::LIGHT_ZBIN_DATA),
-            zbin_data,
-            self.name(),
-        );
-        frame.write_buffer_binding(
-            helio_light_api::LIGHT_ZBIN_DATA,
-            &self.zbin_data,
-            self.name(),
-        );
-        frame.write(
-            helio_core::ResourceKey::new(helio_light_api::TILE_LIGHT_COUNTS),
-            counts,
-            self.name(),
-        );
-        frame.write_buffer_binding(
-            helio_light_api::TILE_LIGHT_COUNTS,
-            &self.tile_light_counts,
-            self.name(),
-        );
-        frame.write(
-            helio_core::ResourceKey::new(helio_light_api::LIGHT_ZBINS),
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish_buffer(self.io.zbin_data, &self.zbin_data);
+        ports.publish_buffer(self.io.tile_counts, &self.tile_light_counts);
+        ports.publish(
+            self.io.zbins,
             LightZBinGrid {
-                data: zbin_data,
-                tile_light_counts: counts,
+                data: self.zbin_data.clone(),
+                tile_light_counts: self.tile_light_counts.clone(),
                 num_tiles_x: self.layout.num_tiles_x,
                 num_tiles_y: self.layout.num_tiles_y,
                 tile_shift: self.layout.tile_shift,
             },
-            self.name(),
         );
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         helio_core::cpu_scope!("LightCull: prepare");
         let num_lights = ctx
-            .scene_buffers
-            .get(BufferKey::of(helio_light_api::LIGHT_LIST))
+            .rows(self.io.lights)
             .map_or(0, |h| h.row_capacity());
         self.ensure_layout(ctx.device, num_lights);
 
@@ -514,10 +496,8 @@ impl RenderPass for LightCullPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         helio_core::cpu_scope!("LightCull: execute");
-        let scene_lights_handle = ctx
-            .scene_buffers
-            .get(BufferKey::of(helio_light_api::LIGHT_LIST));
-        let num_lights = scene_lights_handle.map_or(0, |h| h.row_capacity());
+        let scene_lights_handle = ctx.rows(self.io.lights);
+        let num_lights = scene_lights_handle.as_ref().map_or(0, |h| h.row_capacity());
         if num_lights == 0 {
             let mut cmds = ctx.graphics_cmds();
             cmds.clear_buffer(

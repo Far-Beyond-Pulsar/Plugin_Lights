@@ -159,9 +159,9 @@ fn budgeted_shadows_render_hundreds_of_requests_across_frames() {
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }
     let residency = renderer
-        .find_pass::<helio_pass_shadow_matrix::ShadowMatrixPass>()
-        .expect("the lights' shadow views are in the preset")
-        .residency();
+        .offered(helio_light_api::SHADOW_VIEWS)
+        .and_then(|views| views.residency.clone())
+        .expect("the lights' shadow views are in the preset");
     assert!(
         residency
             .residents
@@ -245,7 +245,7 @@ fn tsr_renders_when_no_plugin_writes_the_reactive_mask() {
                 config.height,
                 config.surface_format,
             );
-    assert!(renderer.find_pass::<helio_pass_tsr::TsrPass>().is_some());
+    assert!(renderer.offered(helio_pass_tsr::CONTROL).is_some());
     for frame in 0..4 {
         scene.world.flush_gpu_mirror(&queue);
         renderer

@@ -16,14 +16,32 @@
 //! footprint they resolve, or the nearest coarser one resident.
 
 use bytemuck::{Pod, Zeroable};
+use helio_core::graph::ports::{Buffer, Contract, Extent, Layout, Texture, TextureType};
 
-/// Graph key of the atlas of physical pages (`R32Float` 2D texture).
-pub const SUN_OCCLUSION_MAPS: &str = "sun_occlusion_maps";
-/// Graph key of the page tables and near planes (storage buffer of words:
+/// The atlas of physical pages (`R32Float` 2D texture).
+pub const SUN_OCCLUSION_MAPS: Contract<Texture> = {
+    let mut ty = TextureType::internal(SUN_OCCLUSION_FORMAT);
+    ty.extent = Extent::Owned("sun_occlusion_maps");
+    Contract::texture("sun_occlusion_maps", ty)
+};
+/// The page tables and near planes (storage buffer of words:
 /// [`SUN_OCCLUSION_TABLE_WORDS`] entries, then a near plane a physical page).
-pub const SUN_OCCLUSION_PAGES: &str = "sun_occlusion_pages";
-/// Graph key of the frame (uniform buffer, [`SunOcclusionFrame`]).
-pub const SUN_OCCLUSION_FRAME: &str = "sun_occlusion_frame";
+pub const SUN_OCCLUSION_PAGES: Contract<Buffer> = Contract::buffer(
+    "sun_occlusion_pages",
+    Layout {
+        id: "helio.u32",
+        stride: 4,
+    },
+);
+/// The frame (uniform buffer, [`SunOcclusionFrame`]). A blank (zeroed) frame
+/// makes `sun_occlusion()` return 1.0.
+pub const SUN_OCCLUSION_FRAME: Contract<Buffer> = Contract::buffer(
+    "sun_occlusion_frame",
+    Layout {
+        id: "helio.sun_occlusion_frame",
+        stride: std::mem::size_of::<SunOcclusionFrame>() as u64,
+    },
+);
 /// Levels of the clipmap: from the finest texel up 2^19 times.
 pub const SUN_OCCLUSION_LEVELS: usize = 20;
 /// Epochs read at once: the current sun's, and the last one's until the

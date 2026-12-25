@@ -1,4 +1,5 @@
 use super::*;
+use helio_core::StandalonePorts;
 
 fn validate(label: &str, source: &str) {
     let module = naga::front::wgsl::parse_str(source)
@@ -782,34 +783,14 @@ fn gpu_a_traced_sun_nobody_samples_takes_no_faces() {
     assert_eq!(owners(&gpu.run(&rows, &skipped)), [0, 1, 2]);
 }
 
-/// Calls `with` with the context of a frame that has a sun, whose graph collected
-/// `demands` (`None`: a host that collects none).
+/// Calls `with` with the context of a frame that has `ports`' contents.
 fn frame<R>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    demands: Option<&helio_core::FrameDemands>,
+    ports: &StandalonePorts,
     with: impl FnOnce(&PrepareContext) -> R,
 ) -> R {
     let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-    let sun = buffer(device, "sun", 16, usage);
-    let mut scene_buffers = helio_core::SceneBufferProjection::empty();
-    scene_buffers.insert(
-        helio_core::BufferKey::of(helio_light_api::DIRECTIONAL_LIGHTS),
-        helio_core::BufferHandle {
-            buffer: sun,
-            epoch: 1,
-            row_bytes: 16,
-            content_generation: 1,
-        },
-    );
-    let mut registry = helio_core::ResourceRegistry::empty();
-    if let Some(demands) = demands {
-        registry.write(
-            helio_core::ResourceKey::new(helio_core::FRAME_DEMANDS),
-            demands,
-            "graph",
-        );
-    }
     let camera_data: helio_core::GpuCameraUniforms = bytemuck::Zeroable::zeroed();
     let camera = buffer(device, "camera", 16, usage);
     with(&PrepareContext {
@@ -819,8 +800,8 @@ fn frame<R>(
         camera: &camera,
         camera_data: &camera_data,
         camera_generation: 0,
-        scene_buffers: &scene_buffers,
-        registry: &registry,
+        scene_signature: 0,
+        ports: ports.read(),
         resize: false,
         width: 64,
         height: 64,
@@ -833,9 +814,9 @@ fn frame<R>(
     })
 }
 
-/// The sun's maps are skipped only on positive evidence: the direct pass has the sun, and the
-/// frame's demands were collected and do not name its maps. With them the cascades, so
-/// the nearest pyramid that places them, are not asked for.
+/// The sun's maps are skipped only on positive evidence: the direct pass has the sun, and
+/// nothing demanded its maps this frame. With them the cascades, so the nearest pyramid
+/// that places them, are not asked for.
 #[test]
 fn gpu_the_suns_maps_follow_the_frames_demands_only_with_the_direct_pass() {
     let Gpu {
@@ -844,48 +825,46 @@ fn gpu_the_suns_maps_follow_the_frames_demands_only_with_the_direct_pass() {
         mut pass,
         ..
     } = Gpu::new(64, 8);
-    let nobody = helio_core::FrameDemands::default();
-    let mut other = helio_core::FrameDemands::default();
-    other.demand(helio_light_api::SHADOW_ATLAS);
-    let mut fog = helio_core::FrameDemands::default();
-    fog.demand(helio_light_api::SUN_SHADOW_MAPS);
-    for (built, demands, drawn, why) in [
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+    let sun = helio_core::BufferHandle {
+        buffer: buffer(&device, "sun", 16, usage),
+        epoch: 1,
+        row_bytes: 16,
+        content_generation: 1,
+    };
+    for (built, demanded, drawn, why) in [
+        (false, false, true, "no direct pass: maps shadow the sun"),
         (
+            true,
             false,
-            Some(&nobody),
-            true,
-            "no direct pass: maps shadow the sun",
-        ),
-        (
-            true,
-            Some(&nobody),
             false,
             "its visibility does, and nobody samples the maps",
         ),
-        (
-            true,
-            Some(&other),
-            false,
-            "another resource is not a demand for them",
-        ),
-        (true, Some(&fog), true, "a consumer asks for them"),
-        (true, Some(&nobody), false, "it stopped asking"),
-        (true, None, true, "no demands were collected"),
-        (false, Some(&nobody), true, "no direct pass again"),
+        (true, true, true, "a consumer asks for them"),
+        (true, false, false, "it stopped asking"),
+        (false, false, true, "no direct pass again"),
     ] {
         pass.direct = DirectBuilt::default();
         if built {
             pass.direct.set(helio_light_api::DirectQuality::Resampled);
         }
-        let asked = frame(&device, &queue, demands, |ctx| {
-            pass.prepare(ctx).unwrap();
-            let mut asked = helio_core::FrameDemands::default();
-            pass.declare_frame_demands(ctx, &mut asked);
-            asked
+        let mut ports = StandalonePorts::new(RenderPass::ports(&pass))
+            .with_rows(helio_light_api::DIRECTIONAL_LIGHTS, &sun);
+        if demanded {
+            ports = ports.with_demanded("sun_shadow_maps");
+        }
+        frame(&device, &queue, &ports, |ctx| pass.prepare(ctx).unwrap());
+        let asked = ports.demands(|demands| {
+            frame(&device, &queue, &ports, |ctx| {
+                pass.declare_frame_demands(ctx, demands)
+            })
         });
         assert_eq!(!pass.sun_skipped, drawn, "{why}");
-        let pyramid = asked.contains(helio_frame_api::depth::HIZ_NEAREST);
-        assert_eq!(pyramid, drawn, "the cascades' pyramid: {why}");
+        assert_eq!(
+            asked.contains(&"hiz_nearest"),
+            drawn,
+            "the cascades' pyramid: {why}"
+        );
     }
 }
 
@@ -899,14 +878,13 @@ fn gpu_the_atlas_asks_for_the_suns_maps_only_for_transmissive_casters() {
         ShadowAtlasPass::new_pair(&device, 256, dirty, Default::default(), false);
     for transmissive in [false, true, false] {
         atlas.has_transmissive = transmissive;
-        let mut asked = helio_core::FrameDemands::default();
-        frame(&device, &queue, None, |ctx| {
-            atlas.declare_frame_demands(ctx, &mut asked)
+        let ports = StandalonePorts::new(RenderPass::ports(&atlas));
+        let asked = ports.demands(|demands| {
+            frame(&device, &queue, &ports, |ctx| {
+                atlas.declare_frame_demands(ctx, demands)
+            })
         });
-        assert_eq!(
-            asked.contains(helio_light_api::SUN_SHADOW_MAPS),
-            transmissive
-        );
+        assert_eq!(asked.contains(&"sun_shadow_maps"), transmissive);
     }
 }
 
