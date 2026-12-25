@@ -1,8 +1,10 @@
 //! Infinite (directional) light visibility for the direct pass (`helio-pass-light-direct`):
 //! selects the top `infinite_budget` live `DIRECTIONAL_LIGHTS` by irradiance
 //! bound descending (`light_luminance`, tie-break ascending light-list row),
-//! traces 1 disc sample + 1 occlusion ray per pixel (`RayClass::Occlusion`,
-//! carrying blocker distance), denoises each active slot via
+//! draws 1 disc sample per pixel and traces its occlusion ray
+//! (`RayClass::Occlusion`, carrying blocker distance), of the pixels the light
+//! can reach alone: the rays are compacted, counted on the GPU, so what a pixel
+//! facing away costs is its signal's 8 bytes. Denoises each active slot via
 //! `SignalKind::Visibility`, and packs [`DIRECTIONAL_VISIBILITY`]
 //! (`texture_2d_array<f32>`) and [`DIRECTIONAL_VISIBILITY_LIGHTS`] before
 //! `CloudTracePass`. A term an earlier occluder published for the same
@@ -17,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::gpu_cache::{PooledBuffer, ReadbackPool};
-use helio_core::graph::ports::{Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Texture};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Texture};
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
@@ -69,6 +71,13 @@ struct GpuInfiniteFrame {
     eye: [f32; 4],
 }
 
+/// The entry points of `direct_infinite.wgsl`.
+const ENTRIES: [&str; 3] = [
+    "direct_infinite_select",
+    "direct_infinite_prepare",
+    "direct_infinite_resolve",
+];
+
 const INF_FRAME_BYTES: u64 = std::mem::size_of::<GpuInfiniteFrame>() as u64;
 
 #[repr(C)]
@@ -105,6 +114,13 @@ fn storage_buffer(device: &wgpu::Device, label: &str, bytes: u64) -> wgpu::Buffe
             | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     })
+}
+
+fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    }
 }
 
 /// A texel that says nothing of its light (`DENOISE_VISIBILITY_NONE`; as a
@@ -165,15 +181,7 @@ fn create_d2_array(
     (tex, array_view, layer_views)
 }
 
-/// One record a traced ray keeps for its resolve.
-const META: Contract<Buffer> = Contract::buffer(
-    "direct_infinite_meta",
-    Layout {
-        id: "helio.direct_infinite_meta",
-        stride: 16,
-    },
-);
-/// What the select, prepare and resolve entries bind.
+/// What the select and prepare entries bind.
 struct MainPorts {
     gbuffer: GBufferReads,
     depth: Port<Texture>,
@@ -215,10 +223,8 @@ enum InfinitePorts {
     Prepare {
         main: MainPorts,
         stream: StreamPorts,
-        meta: Port<Buffer>,
     },
     Resolve {
-        main: MainPorts,
         signals: Vec<[Port<Texture>; 2]>,
     },
     Pack {
@@ -262,7 +268,8 @@ struct InfiniteBuffers {
     header: wgpu::Buffer,
     rays: Option<wgpu::Buffer>,
     hits: Option<wgpu::Buffer>,
-    meta: Option<wgpu::Buffer>,
+    /// The pixel each row serves.
+    pixels: wgpu::Buffer,
     vis_signal_layers: Vec<wgpu::TextureView>,
     vis_signal_array: wgpu::TextureView,
 }
@@ -293,7 +300,11 @@ impl InfiniteBuffers {
             header,
             rays: None,
             hits: None,
-            meta: None,
+            pixels: storage_buffer(
+                device,
+                "Direct infinite ray pixels",
+                u64::from(traced[0].max(1) * traced[1].max(1) * layers) * 4,
+            ),
             vis_signal_layers,
             vis_signal_array,
         }
@@ -320,15 +331,14 @@ struct InfiniteState {
     /// `GpuPackParams::cover_from`.
     cover_from: f32,
     lights_sampler_id: u32,
-    signals: Vec<Signal>,
     filtered: Vec<Filtered>,
     buffers: Option<InfiniteBuffers>,
     packed: Option<PackedOutput>,
     frame_buf: wgpu::Buffer,
     resolve_frame_buf: wgpu::Buffer,
     frame_data: GpuInfiniteFrame,
-    /// An empty stream and record, published while no sun is traced.
-    idle: [wgpu::Buffer; 4],
+    /// An empty stream, published while no sun is traced.
+    idle: [wgpu::Buffer; 3],
     answers: Arc<stream::Answers>,
     selection: wgpu::Buffer,
     dir_vis_lights: wgpu::Buffer,
@@ -340,7 +350,8 @@ struct InfiniteState {
     stand_in_d2: wgpu::TextureView,
     stand_in_array: wgpu::TextureView,
     pack_uniforms: Vec<wgpu::Buffer>,
-    layout: wgpu::BindGroupLayout,
+    /// The select's, the prepare's and the resolve's.
+    layouts: [wgpu::BindGroupLayout; 3],
     pack_layout: wgpu::BindGroupLayout,
     evaluation: LightEvaluation,
     select_pipeline: helio_core::shader::DeferredCompute,
@@ -361,12 +372,11 @@ struct InfiniteState {
     readbacks: ReadbackPool,
     pending_readback: Option<(PooledBuffer, bool, Arc<AtomicBool>)>,
     internal_size: [u32; 2],
-    /// Stats slot for `direct_infinite` ray stream.
-    stat: helio_core::StatSlot,
     stats: helio_core::FrameStats,
 }
 
-fn main_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+/// The bindings of `ENTRIES[i]` in `direct_infinite.wgsl`.
+fn layout_entries(i: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
     let compute = wgpu::ShaderStages::COMPUTE;
     let buf = |binding, ty| wgpu::BindGroupLayoutEntry {
         binding,
@@ -379,17 +389,18 @@ fn main_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         count: None,
     };
     let storage = |binding, read_only| buf(binding, wgpu::BufferBindingType::Storage { read_only });
-    let tex_2d = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+    let texture = |binding, sample_type, view_dimension| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: compute,
         ty: wgpu::BindingType::Texture {
             sample_type,
-            view_dimension: wgpu::TextureViewDimension::D2,
+            view_dimension,
             multisampled: false,
         },
         count: None,
     };
-    let storage_array = |binding| wgpu::BindGroupLayoutEntry {
+    let tex_2d = |binding, ty| texture(binding, ty, wgpu::TextureViewDimension::D2);
+    let written = |binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: compute,
         ty: wgpu::BindingType::StorageTexture {
@@ -399,35 +410,44 @@ fn main_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         },
         count: None,
     };
-    let float = wgpu::TextureSampleType::Float { filterable: false };
-    let mut entries = vec![
-        buf(0, wgpu::BufferBindingType::Uniform),
-        storage(1, true),
-        tex_2d(2, wgpu::TextureSampleType::Depth),
-    ];
-    entries.extend((3..=8).map(|b| tex_2d(b, float)));
-    entries.push(storage(9, true));
-    entries.push(storage(10, false));
-    entries.push(storage(11, false));
-    entries.push(storage(12, false));
-    entries.push(storage(13, false));
-    entries.push(storage(14, false));
-    entries.push(storage_array(15));
-    entries.push(storage_array(16));
-    let uint_array = |binding| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: compute,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Uint,
-            view_dimension: wgpu::TextureViewDimension::D2Array,
-            multisampled: false,
-        },
-        count: None,
-    };
-    entries.push(uint_array(17));
-    entries.push(uint_array(18));
-    entries.push(tex_2d(19, wgpu::TextureSampleType::Uint));
-    entries
+    let frame = buf(0, wgpu::BufferBindingType::Uniform);
+    match i {
+        0 => vec![
+            frame,
+            storage(9, true),
+            storage(10, false),
+            storage(11, false),
+            written(16),
+        ],
+        1 => {
+            let float = wgpu::TextureSampleType::Float { filterable: false };
+            let uint = wgpu::TextureSampleType::Uint;
+            let array = wgpu::TextureViewDimension::D2Array;
+            let mut entries = vec![
+                frame,
+                storage(1, true),
+                tex_2d(2, wgpu::TextureSampleType::Depth),
+            ];
+            entries.extend((3..=8).map(|b| tex_2d(b, float)));
+            entries.extend([10, 12, 13, 14].map(|b| storage(b, false)));
+            entries.extend([
+                written(15),
+                texture(17, uint, array),
+                texture(18, uint, array),
+                tex_2d(19, uint),
+                storage(20, false),
+                storage(22, false),
+            ]);
+            entries
+        }
+        _ => vec![
+            frame,
+            storage(13, false),
+            storage(14, false),
+            written(15),
+            storage(21, true),
+        ],
+    }
 }
 
 fn pack_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
@@ -514,7 +534,6 @@ impl InfiniteState {
     fn new(
         env: &mut BuildEnv<'_>,
         config: &DirectConfig,
-        signals: Vec<Signal>,
         stream: Stream,
         answers: Arc<stream::Answers>,
         evaluation: LightEvaluation,
@@ -537,9 +556,11 @@ impl InfiniteState {
             },
         )?;
         let device = env.device;
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Direct infinite"),
-            entries: &main_layout_entries(),
+        let layouts = std::array::from_fn(|i| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(ENTRIES[i]),
+                entries: &layout_entries(i),
+            })
         });
         let pack_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Direct infinite pack"),
@@ -551,29 +572,33 @@ impl InfiniteState {
         );
         let resolved = evaluation.resolve(&source, &INFINITE_SNIPPETS);
         let module = helio_core::shader::module(device, "Direct infinite", resolved.as_str());
-        let no_eval_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Direct infinite"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let eval_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Direct infinite eval"),
-            bind_group_layouts: &[Some(&layout), Some(evaluation.layout())],
-            immediate_size: 0,
-        });
-        let make_compute = |entry_name: &str, pl: &wgpu::PipelineLayout| {
+        let stat = stream.stat(env.stats);
+        let constants = [("DIRECT_INFINITE_STAT", f64::from(stat.index()))];
+        // Only the prepare evaluates a light, and counts its rays.
+        let make_compute = |i: usize| {
+            let prepares = ENTRIES[i] == "direct_infinite_prepare";
+            let groups = [Some(&layouts[i]), Some(evaluation.layout())];
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(ENTRIES[i]),
+                bind_group_layouts: &groups[..1 + usize::from(prepares)],
+                immediate_size: 0,
+            });
             helio_core::shader::create_compute_pipeline_deferred(
                 device,
                 wgpu::ComputePipelineDescriptor {
-                    label: Some(entry_name),
-                    layout: Some(pl),
+                    label: Some(ENTRIES[i]),
+                    layout: Some(&layout),
                     module: &module,
-                    entry_point: Some(entry_name),
-                    compilation_options: Default::default(),
+                    entry_point: Some(ENTRIES[i]),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &constants[..usize::from(prepares)],
+                        ..Default::default()
+                    },
                     cache: None,
                 },
             )
         };
+        let [select_pipeline, prepare_pipeline, resolve_pipeline] = [0, 1, 2].map(make_compute);
         let pack_module = helio_core::shader::module_with(
             device,
             "Direct infinite pack",
@@ -624,7 +649,6 @@ impl InfiniteState {
                 })
             })
             .collect();
-        let stat = stream.stat(env.stats);
         Ok(Self {
             budget,
             block: config.sun_block,
@@ -635,7 +659,6 @@ impl InfiniteState {
                 -1.0
             },
             lights_sampler_id,
-            signals,
             filtered: Vec::new(),
             buffers: None,
             packed: None,
@@ -671,7 +694,6 @@ impl InfiniteState {
                     header,
                     storage_buffer(device, "Direct infinite idle rays", stream::SceneRay::BYTES),
                     storage_buffer(device, "Direct infinite idle hits", stream::SceneHit::BYTES),
-                    storage_buffer(device, "Direct infinite idle meta", 16),
                 ]
             },
             answers,
@@ -700,12 +722,12 @@ impl InfiniteState {
             stand_in_d2,
             stand_in_array,
             pack_uniforms,
-            layout,
+            layouts,
             pack_layout,
             evaluation,
-            select_pipeline: make_compute("direct_infinite_select", &no_eval_layout),
-            prepare_pipeline: make_compute("direct_infinite_prepare", &eval_layout),
-            resolve_pipeline: make_compute("direct_infinite_resolve", &no_eval_layout),
+            select_pipeline,
+            prepare_pipeline,
+            resolve_pipeline,
             pack_pipeline,
             cache: helio_core::gpu_cache::GpuCache::new(),
             pack_cache: helio_core::gpu_cache::GpuCache::new(),
@@ -717,7 +739,6 @@ impl InfiniteState {
             readbacks: ReadbackPool::new("Direct directional count"),
             pending_readback: None,
             internal_size: [1, 1],
-            stat,
             stats: env.stats.clone(),
         })
     }
@@ -784,14 +805,13 @@ impl InfiniteState {
             self.buffers = Some(InfiniteBuffers::new(ctx.device, traced, self.active_slots));
         }
         if let Some(buffers) = self.buffers.as_ref() {
-            let ray_count = traced[0] * traced[1] * self.active_slots;
+            // `direct_infinite_prepare` counts the rays as it writes them.
             helio_core::upload::write_buffer(
                 ctx.queue,
                 &buffers.header,
                 0,
-                bytemuck::bytes_of(&StreamHeader::of(ray_count)),
+                bytemuck::bytes_of(&StreamHeader::of(0)),
             );
-            self.stats.add(self.stat, u64::from(ray_count));
         }
         let p = ctx.camera_data.proj;
         let forward = ctx.camera_data.forward_far;
@@ -817,17 +837,11 @@ impl InfiniteState {
         helio_core::upload::write_buffer(ctx.queue, &self.frame_buf, 0, bytemuck::bytes_of(&frame));
     }
 
-    fn bind_main(
-        &mut self,
-        ctx: &PassContext,
-        io: &MainPorts,
-        with_eval: bool,
-        frame_buf: &wgpu::Buffer,
-    ) -> Option<(wgpu::BindGroup, Option<wgpu::BindGroup>)> {
+    /// The select's and the prepare's groups, and the light evaluation's.
+    fn bind_main(&mut self, ctx: &PassContext, io: &MainPorts) -> Option<[wgpu::BindGroup; 3]> {
         let buffers = self.buffers.as_ref()?;
         let rays = buffers.rays.as_ref()?;
         let hits = buffers.hits.as_ref()?;
-        let meta = buffers.meta.as_ref()?;
         let sampling_scalar = ctx.view(io.scalar);
         let sampling_vec2 = ctx.view(io.vector);
         let gbuffer = [
@@ -847,42 +861,67 @@ impl InfiniteState {
         let dir_lights = ctx
             .rows(io.directional)
             .map_or_else(|| self.no_dir_lights.clone(), |h| h.buffer);
-        let tex_entry = |binding, view| wgpu::BindGroupEntry {
-            binding,
-            resource: wgpu::BindingResource::TextureView(view),
-        };
-        let entries = [
-            entry(0, frame_buf),
-            entry(1, ctx.camera),
-            tex_entry(2, &depth),
-            tex_entry(3, &gbuffer[0]),
-            tex_entry(4, &gbuffer[1]),
-            tex_entry(5, &gbuffer[2]),
-            tex_entry(6, &gbuffer[3]),
-            tex_entry(7, &sss),
-            tex_entry(8, &extra),
-            entry(9, &dir_lights),
-            entry(10, &self.selection),
-            entry(11, &self.dir_vis_lights),
-            entry(12, rays),
-            entry(13, hits),
-            entry(14, meta),
-            tex_entry(15, &buffers.vis_signal_array),
-            tex_entry(16, &self.vis_scales_array),
-            tex_entry(17, &sampling_scalar),
-            tex_entry(18, &sampling_vec2),
-            tex_entry(19, &face),
-        ];
-        let g0 = self.cache.bind_group(
+        let select = self.cache.bind_group(
             ctx.device,
             &wgpu::BindGroupDescriptor {
-                label: Some("Direct infinite"),
-                layout: &self.layout,
-                entries: &entries,
+                label: Some(ENTRIES[0]),
+                layout: &self.layouts[0],
+                entries: &[
+                    entry(0, &self.frame_buf),
+                    entry(9, &dir_lights),
+                    entry(10, &self.selection),
+                    entry(11, &self.dir_vis_lights),
+                    view_entry(16, &self.vis_scales_array),
+                ],
             },
         );
-        let g1 = with_eval.then(|| self.evaluation.bind_group(ctx));
-        Some((g0, g1))
+        let prepare = self.cache.bind_group(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some(ENTRIES[1]),
+                layout: &self.layouts[1],
+                entries: &[
+                    entry(0, &self.frame_buf),
+                    entry(1, ctx.camera),
+                    view_entry(2, &depth),
+                    view_entry(3, &gbuffer[0]),
+                    view_entry(4, &gbuffer[1]),
+                    view_entry(5, &gbuffer[2]),
+                    view_entry(6, &gbuffer[3]),
+                    view_entry(7, &sss),
+                    view_entry(8, &extra),
+                    entry(10, &self.selection),
+                    entry(12, rays),
+                    entry(13, hits),
+                    entry(14, &buffers.pixels),
+                    view_entry(15, &buffers.vis_signal_array),
+                    view_entry(17, &sampling_scalar),
+                    view_entry(18, &sampling_vec2),
+                    view_entry(19, &face),
+                    entry(20, &buffers.header),
+                    entry(22, self.stats.buffer()),
+                ],
+            },
+        );
+        Some([select, prepare, self.evaluation.bind_group(ctx)])
+    }
+
+    fn bind_resolve(&mut self, ctx: &PassContext) -> Option<wgpu::BindGroup> {
+        let buffers = self.buffers.as_ref()?;
+        Some(self.cache.bind_group(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some(ENTRIES[2]),
+                layout: &self.layouts[2],
+                entries: &[
+                    entry(0, &self.resolve_frame_buf),
+                    entry(13, buffers.hits.as_ref()?),
+                    entry(14, &buffers.pixels),
+                    view_entry(15, &buffers.vis_signal_array),
+                    entry(21, &buffers.header),
+                ],
+            },
+        ))
     }
 }
 
@@ -954,7 +993,7 @@ impl RenderPass for DirectInfinitePass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let mut state = self.state.lock().unwrap();
         match &self.io {
-            InfinitePorts::Prepare { main, stream, meta } => {
+            InfinitePorts::Prepare { main, stream } => {
                 state.answers.begin();
                 state.cache.end_frame();
                 if state.need_readback && state.pending_readback.is_none() {
@@ -992,13 +1031,7 @@ impl RenderPass for DirectInfinitePass {
                     "Direct infinite hits",
                     (cap * stream::SceneHit::BYTES).max(16),
                 ));
-                buffers.meta = Some(ctx.lease_buffer(
-                    *meta,
-                    "Direct infinite meta",
-                    (cap * 16).max(16),
-                ));
-                let frame_buf = state.frame_buf.clone();
-                let Some((g0, g1)) = state.bind_main(ctx, main, true, &frame_buf) else {
+                let Some([select, prepare, lights]) = state.bind_main(ctx, main) else {
                     return Ok(());
                 };
                 let mut cmds = ctx.graphics_cmds();
@@ -1008,7 +1041,7 @@ impl RenderPass for DirectInfinitePass {
                         label: Some("Direct infinite: select"),
                         timestamp_writes: None,
                     });
-                    pass.set_bind_group(0, Some(&g0), &[]);
+                    pass.set_bind_group(0, Some(&select), &[]);
                     pass.set_pipeline(&state.select_pipeline);
                     pass.dispatch_workgroups(1, 1, 1);
                 }
@@ -1017,18 +1050,15 @@ impl RenderPass for DirectInfinitePass {
                         label: Some("Direct infinite: prepare"),
                         timestamp_writes: None,
                     });
-                    pass.set_bind_group(0, Some(&g0), &[]);
-                    if let Some(g1) = g1.as_ref() {
-                        pass.set_bind_group(1, Some(g1), &[]);
-                    }
+                    pass.set_bind_group(0, Some(&prepare), &[]);
+                    pass.set_bind_group(1, Some(&lights), &[]);
                     pass.set_pipeline(&state.prepare_pipeline);
                     pass.dispatch_workgroups(traced[0].div_ceil(8), traced[1].div_ceil(8), active);
                 }
                 ctx.end_gpu_scope(&mut cmds, "Direct infinite: select & prepare");
             }
-            InfinitePorts::Resolve { main, .. } => {
-                let active = state.active_slots;
-                if active == 0 {
+            InfinitePorts::Resolve { .. } => {
+                if state.active_slots == 0 {
                     return Ok(());
                 }
                 let mut resolve_frame = state.frame_data;
@@ -1039,14 +1069,12 @@ impl RenderPass for DirectInfinitePass {
                     0,
                     bytemuck::bytes_of(&resolve_frame),
                 );
-                let frame_buf = state.resolve_frame_buf.clone();
-                let Some((g0, _)) = state.bind_main(ctx, main, false, &frame_buf) else {
+                let Some(group) = state.bind_resolve(ctx) else {
                     return Ok(());
                 };
                 let Some(buffers) = state.buffers.as_ref() else {
                     return Ok(());
                 };
-                let traced = buffers.traced;
                 let mut cmds = ctx.graphics_cmds();
                 ctx.begin_gpu_scope(&mut cmds, "Direct infinite: resolve");
                 {
@@ -1054,9 +1082,9 @@ impl RenderPass for DirectInfinitePass {
                         label: Some("Direct infinite: resolve"),
                         timestamp_writes: None,
                     });
-                    pass.set_bind_group(0, Some(&g0), &[]);
+                    pass.set_bind_group(0, Some(&group), &[]);
                     pass.set_pipeline(&state.resolve_pipeline);
-                    pass.dispatch_workgroups(traced[0].div_ceil(8), traced[1].div_ceil(8), active);
+                    pass.dispatch_workgroups_indirect(&buffers.header, 0);
                 }
                 ctx.end_gpu_scope(&mut cmds, "Direct infinite: resolve");
             }
@@ -1188,19 +1216,18 @@ impl RenderPass for DirectInfinitePass {
     fn publish(&self, ports: &mut PassIo<'_>) {
         let state = self.state.lock().unwrap();
         match &self.io {
-            InfinitePorts::Prepare { stream, meta, .. } => {
+            InfinitePorts::Prepare { stream, .. } => {
                 // A tracer of an empty stream traces nothing.
-                let [header, rays, hits, records] = &state.idle;
+                let [header, rays, hits] = &state.idle;
                 let live = state.buffers.as_ref().and_then(|b| {
-                    Some((&b.header, b.rays.as_ref()?, b.hits.as_ref()?, b.meta.as_ref()?))
+                    Some((&b.header, b.rays.as_ref()?, b.hits.as_ref()?))
                 });
-                let (header, rays, hits, records) = live
+                let (header, rays, hits) = live
                     .filter(|_| state.active_slots > 0)
-                    .unwrap_or((header, rays, hits, records));
+                    .unwrap_or((header, rays, hits));
                 ports.publish_buffer(stream.header, header);
                 ports.publish_buffer(stream.rays, rays);
                 ports.publish_buffer(stream.hits, hits);
-                ports.publish_buffer(*meta, records);
             }
             InfinitePorts::Resolve { signals, .. } => {
                 if state.active_slots == 0 {
@@ -1274,14 +1301,10 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     let prepare_ports = InfinitePorts::Prepare {
         main: MainPorts::declare(&mut prepare_io),
         stream: stream.declare_owner(&mut prepare_io),
-        meta: prepare_io.publish("meta", META),
     };
     let mut resolve_io = Io::default();
-    let resolve_main = MainPorts::declare(&mut resolve_io);
     stream.declare_reader(&mut resolve_io);
-    resolve_io.read("meta", META);
     let resolve_ports = InfinitePorts::Resolve {
-        main: resolve_main,
         signals: signals
             .iter()
             .map(|signal| {
@@ -1292,7 +1315,6 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     let state = Arc::new(Mutex::new(InfiniteState::new(
         build.env,
         config,
-        signals.clone(),
         stream,
         answers,
         evaluation,
@@ -1369,6 +1391,7 @@ mod tests {
     fn the_infinite_shaders_validate() {
         let noop_eval = light_samples::SamplerEvaluation {
             prefix: "noop",
+            parts: false,
             source: "fn noop_draw(q: LightQuery, light: u32) -> LightDraw { return light_draw_none(); }\n\
                      fn noop_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\n\
                      fn noop_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n",
@@ -1392,15 +1415,11 @@ mod tests {
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
         let copies = helio_core::shader::value_array_copies(&text).unwrap();
         assert!(copies.is_empty(), "{copies:#?}");
-        for entry_name in [
-            "direct_infinite_select",
-            "direct_infinite_prepare",
-            "direct_infinite_resolve",
-        ] {
+        for (i, entry_name) in ENTRIES.into_iter().enumerate() {
             helio_core::shader::verify_entry_layout(
                 &text,
                 entry_name,
-                &[(0, &main_layout_entries())],
+                &[(0, &layout_entries(i))],
             )
             .unwrap_or_else(|e| panic!("{entry_name}: {e}"));
         }

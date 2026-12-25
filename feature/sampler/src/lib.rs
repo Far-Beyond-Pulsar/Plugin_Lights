@@ -293,6 +293,7 @@ pub fn sampler() -> LightSampler {
         ),
         evaluation: SamplerEvaluation {
             prefix: "lights",
+            parts: false,
             source: include_str!("../shaders/sampler_eval_snippet.wgsl"),
             snippets: &EVAL_SNIPPETS,
             bindings: &EVAL_BINDINGS,
