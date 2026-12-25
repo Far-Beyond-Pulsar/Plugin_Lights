@@ -39,8 +39,8 @@
 //! `2 + 2k` occlusion rays and 1 `"at"` row (`direct_exact`: 64 bytes/texel)
 //! regardless of `C` (`4, 8, 16`); candidates and resampling work stay in
 //! registers over `//!use frame_light_evaluate`. Memory: two 36-byte
-//! reservoirs, picks (32 B), texels (48 B), neighbours (16 B), 6 visibility
-//! rays at `k = 2` (288 B), and 1 `direct_exact` row (64 B) = 520 bytes per
+//! reservoirs, picks (16 B), texels (16 B), neighbours (16 B), 6 visibility
+//! rays at `k = 2` (288 B), and 1 `direct_exact` row (64 B) = 472 bytes per
 //! traced texel, plus signals.
 //!
 //! **Membership.** The node builds where a sampler answers light batches
@@ -104,7 +104,8 @@ pub const SPATIAL_RADIUS: f32 = 3.0;
 /// Traced texels per screen tile side for presampled candidate sets (`DIRECT_TILE_SIDE`).
 pub const TILE_SIDE: u32 = 8;
 /// `vec2<u32>` entries per screen tile in `tile_samples` (`DIRECT_TILE_STRIDE`:
-/// 1 header + 64 presampled `(light, probability)` entries).
+/// 1 header, the tile's depth split and the change of its light, + 64
+/// presampled `(light, probability)` entries).
 pub const TILE_STRIDE: u64 = 65;
 
 pub use helio_light_api::{diffuse_signal, specular_signal};
@@ -305,8 +306,8 @@ impl Buffers {
 const fn stage_buffer(name: &'static str, id: &'static str, stride: u64) -> Contract<Buffer> {
     Contract::buffer(name, Layout { id, stride })
 }
-const PICKS: Contract<Buffer> = stage_buffer("direct_picks", "helio.direct_picks", 32);
-const TEXELS: Contract<Buffer> = stage_buffer("direct_state", "helio.direct_texels", 48);
+const PICKS: Contract<Buffer> = stage_buffer("direct_picks", "helio.direct_picks", 16);
+const TEXELS: Contract<Buffer> = stage_buffer("direct_state", "helio.direct_texels", 16);
 const NEIGHBOURS: Contract<Buffer> = stage_buffer("direct_neighbours", "helio.u32", 4);
 const TILE_SAMPLES: Contract<Buffer> =
     stage_buffer("direct_tile_samples", "helio.direct_tile_samples", 8);
@@ -362,6 +363,7 @@ impl StageIo {
                 ports.streams[0] = Some(v1.declare_owner(io));
             }
             Stage::Reuse => {
+                ports.tile_samples = Some(io.read("tile_samples", TILE_SAMPLES));
                 ports.picks = Some(io.read("picks", PICKS));
                 ports.texels = Some(io.read("texels", TEXELS));
                 ports.streams[0] = Some(v1.declare_reader(io));
@@ -378,6 +380,7 @@ impl StageIo {
                 ports.exact = Some(names.exact.declare_owner(io));
             }
             Stage::Shade => {
+                ports.tile_samples = Some(io.read("tile_samples", TILE_SAMPLES));
                 ports.picks = Some(io.read("picks", PICKS));
                 ports.texels = Some(io.read("texels", TEXELS));
                 ports.reservoirs = Some(io.read("reservoirs", RESERVOIRS));
@@ -503,8 +506,8 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
                 storage(11, false),
                 storage(12, false),
                 storage(13, false),
-                storage(17, false),
                 storage(18, false),
+                storage(25, false),
             ]);
         }
         3 => {
@@ -527,7 +530,6 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
                 storage(13, false),
                 storage(14, false),
                 storage(15, false),
-                storage(19, false),
                 storage(20, false),
             ]);
         }
@@ -539,6 +541,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
                 storage(12, false),
                 storage(13, false),
                 storage(16, true),
+                storage(25, false),
             ]);
             entries.extend((21..25).map(stex));
         }
@@ -832,8 +835,8 @@ impl State {
                     entry(11, &buffers.reservoirs[buffers.latest]),
                     entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),
-                    entry(17, buffers.v1_rays.as_ref()?),
                     entry(18, buffers.v1_hits.as_ref()?),
+                    entry(25, buffers.tile_samples.as_ref()?),
                 ];
                 self.cache.bind_group(
                     ctx.device,
@@ -886,7 +889,6 @@ impl State {
                     entry(13, buffers.texels.as_ref()?),
                     entry(14, buffers.neighbours.as_ref()?),
                     entry(15, buffers.exact_queries.as_ref()?),
-                    entry(19, buffers.v2_rays.as_ref()?),
                     entry(20, buffers.v2_hits.as_ref()?),
                 ];
                 self.cache.bind_group(
@@ -913,6 +915,7 @@ impl State {
                     entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),
                     entry(16, buffers.exact_samples.as_ref()?),
+                    entry(25, buffers.tile_samples.as_ref()?),
                     view(21, &buffers.views[0]),
                     view(22, &buffers.views[1]),
                     view(23, &buffers.views[2]),
@@ -1060,8 +1063,8 @@ impl RenderPass for DirectPass {
                     "Direct tile samples",
                     tiles * TILE_STRIDE * 8,
                 );
-                buffers.picks = lease(io.picks, "Direct picks", n * 32);
-                buffers.texels = lease(io.texels, "Direct texels", n * 48);
+                buffers.picks = lease(io.picks, "Direct picks", n * 16);
+                buffers.texels = lease(io.texels, "Direct texels", n * 16);
                 buffers.v1_rays = lease(
                     v1.as_ref().map(|s| s.rays),
                     "Direct v1 rays",

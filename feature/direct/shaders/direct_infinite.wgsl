@@ -54,7 +54,6 @@ struct InfiniteSelection {
 @group(0) @binding(11) var<storage, read_write> dir_vis_lights: array<u32>;
 @group(0) @binding(12) var<storage, read_write> inf_rays: array<SceneRay>;
 @group(0) @binding(13) var<storage, read_write> inf_hits: array<SceneHit>;
-@group(0) @binding(14) var<storage, read_write> inf_meta: array<vec4<f32>>;
 @group(0) @binding(15) var vis_signals: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(16) var vis_scales: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(17) var frame_sampling_scalar: texture_2d_array<u32>;
@@ -88,8 +87,15 @@ fn surface_at(q: vec2<i32>) -> SurfaceData {
     ));
 }
 
-fn no_ray() -> SceneRay {
-    return SceneRay(vec3<f32>(0.0), 0.0, vec3<f32>(0.0, 1.0, 0.0), 0u);
+// What a row without a ray says in its hit's `c`, whose `a` names no origin (a
+// ray's names its surface): there is nothing to light, or the light reaches the
+// pixel whatever stands between. No tracer touches such a row.
+const UNLIT: u32 = 0u;
+const LIT: u32 = 1u;
+
+fn no_ray(row: u32, says: u32) {
+    inf_rays[row] = SceneRay(vec3<f32>(0.0), 0.0, vec3<f32>(0.0, 1.0, 0.0), 0u);
+    inf_hits[row] = SceneHit(0.0, 0u, 0u, says);
 }
 
 @compute @workgroup_size(1)
@@ -164,17 +170,13 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     let slot = id.z;
     let row = slot * (traced.x * traced.y) + id.y * traced.x + id.x;
     if slot >= selection.count {
-        inf_rays[row] = no_ray();
-        inf_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
-        inf_meta[row] = vec4<f32>(0.0);
+        no_ray(row, UNLIT);
         return;
     }
     let p = vec2<i32>(denoise_traced_pixel(id.xy, inf.info.y, inf.info.x, inf.size.xy));
     let at = position_at(p);
     if at.w <= 0.0 {
-        inf_rays[row] = no_ray();
-        inf_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
-        inf_meta[row] = vec4<f32>(0.0);
+        no_ray(row, UNLIT);
         return;
     }
     let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
@@ -185,9 +187,7 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     let alpha = sel.disk.x;
     let lid = bitcast<u32>(sel.disk.z);
     if !two_sided && dot(n, toward) <= -sin(alpha) {
-        inf_rays[row] = no_ray();
-        inf_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
-        inf_meta[row] = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        no_ray(row, UNLIT);
         return;
     }
     let width = block_width(at.xyz);
@@ -204,17 +204,13 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if !two_sided && dot(n, wi) <= 0.0 {
-        inf_rays[row] = no_ray();
-        inf_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
         // Resolved to no visibility, which the denoiser leaves out: a zero
         // would bleed into the neighbours' pool.
-        inf_meta[row] = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        no_ray(row, UNLIT);
         return;
     }
     if unshadowed {
-        inf_rays[row] = no_ray();
-        inf_hits[row] = SceneHit(0.0, 0u, 0u, 0u);
-        inf_meta[row] = vec4<f32>(1.0, 1.0, 0.0, 1.0);
+        no_ray(row, LIT);
         return;
     }
     let n_geo = history_face(textureLoad(guide_face, p, 0).r);
@@ -226,7 +222,6 @@ fn direct_infinite_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_SURFACES), inf.info.w);
     inf_rays[row] = SceneRay(at.xyz + face * off, DIRECT_INF_FAR_REACH, wi, cone);
     inf_hits[row] = scene_occlusion_ask(lid, SCENE_ORIGIN_SURFACE);
-    inf_meta[row] = vec4<f32>(1.0, 1.0, 0.0, 2.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -237,20 +232,18 @@ fn direct_infinite_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let slot = id.z;
     let row = slot * (traced.x * traced.y) + id.y * traced.x + id.x;
-    let light_meta = inf_meta[row];
+    let hit = inf_hits[row];
     let b = vec2<i32>(id.xy);
-    if inf.budget.z == 0u || light_meta.w < 0.5 {
+    let traced_row = scene_hit_origin(hit) != 0u;
+    if inf.budget.z == 0u || (!traced_row && hit.c == UNLIT) {
         textureStore(vis_signals, b, i32(slot), DENOISE_VISIBILITY_NONE);
         return;
     }
-    if light_meta.w < 1.5 {
-        let unoccluded = vec4<f32>(vec3<f32>(1.0), DENOISE_VISIBILITY_MISS);
-        textureStore(vis_signals, b, i32(slot), select(DENOISE_VISIBILITY_NONE, unoccluded, light_meta.x > 0.0));
+    if !traced_row {
+        textureStore(vis_signals, b, i32(slot), vec4<f32>(vec3<f32>(1.0), DENOISE_VISIBILITY_MISS));
         return;
     }
-    let ray = inf_rays[row];
-    let hit = inf_hits[row];
-    let tr = select(vec3<f32>(0.0), scene_occlusion_through(hit), ray.t_max > 0.0);
+    let tr = scene_occlusion_through(hit);
     let blocker_t = scene_occlusion_distance(hit);
     let dist = select(
         select(

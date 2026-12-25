@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::gpu_cache::{PooledBuffer, ReadbackPool};
-use helio_core::graph::ports::{Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Texture};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Texture};
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
@@ -165,14 +165,6 @@ fn create_d2_array(
     (tex, array_view, layer_views)
 }
 
-/// One record a traced ray keeps for its resolve.
-const META: Contract<Buffer> = Contract::buffer(
-    "direct_infinite_meta",
-    Layout {
-        id: "helio.direct_infinite_meta",
-        stride: 16,
-    },
-);
 /// What the select, prepare and resolve entries bind.
 struct MainPorts {
     gbuffer: GBufferReads,
@@ -215,7 +207,6 @@ enum InfinitePorts {
     Prepare {
         main: MainPorts,
         stream: StreamPorts,
-        meta: Port<Buffer>,
     },
     Resolve {
         main: MainPorts,
@@ -262,7 +253,6 @@ struct InfiniteBuffers {
     header: wgpu::Buffer,
     rays: Option<wgpu::Buffer>,
     hits: Option<wgpu::Buffer>,
-    meta: Option<wgpu::Buffer>,
     vis_signal_layers: Vec<wgpu::TextureView>,
     vis_signal_array: wgpu::TextureView,
 }
@@ -293,7 +283,6 @@ impl InfiniteBuffers {
             header,
             rays: None,
             hits: None,
-            meta: None,
             vis_signal_layers,
             vis_signal_array,
         }
@@ -327,8 +316,8 @@ struct InfiniteState {
     frame_buf: wgpu::Buffer,
     resolve_frame_buf: wgpu::Buffer,
     frame_data: GpuInfiniteFrame,
-    /// An empty stream and record, published while no sun is traced.
-    idle: [wgpu::Buffer; 4],
+    /// An empty stream, published while no sun is traced.
+    idle: [wgpu::Buffer; 3],
     answers: Arc<stream::Answers>,
     selection: wgpu::Buffer,
     dir_vis_lights: wgpu::Buffer,
@@ -411,7 +400,6 @@ fn main_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     entries.push(storage(11, false));
     entries.push(storage(12, false));
     entries.push(storage(13, false));
-    entries.push(storage(14, false));
     entries.push(storage_array(15));
     entries.push(storage_array(16));
     let uint_array = |binding| wgpu::BindGroupLayoutEntry {
@@ -671,7 +659,6 @@ impl InfiniteState {
                     header,
                     storage_buffer(device, "Direct infinite idle rays", stream::SceneRay::BYTES),
                     storage_buffer(device, "Direct infinite idle hits", stream::SceneHit::BYTES),
-                    storage_buffer(device, "Direct infinite idle meta", 16),
                 ]
             },
             answers,
@@ -827,7 +814,6 @@ impl InfiniteState {
         let buffers = self.buffers.as_ref()?;
         let rays = buffers.rays.as_ref()?;
         let hits = buffers.hits.as_ref()?;
-        let meta = buffers.meta.as_ref()?;
         let sampling_scalar = ctx.view(io.scalar);
         let sampling_vec2 = ctx.view(io.vector);
         let gbuffer = [
@@ -866,7 +852,6 @@ impl InfiniteState {
             entry(11, &self.dir_vis_lights),
             entry(12, rays),
             entry(13, hits),
-            entry(14, meta),
             tex_entry(15, &buffers.vis_signal_array),
             tex_entry(16, &self.vis_scales_array),
             tex_entry(17, &sampling_scalar),
@@ -954,7 +939,7 @@ impl RenderPass for DirectInfinitePass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let mut state = self.state.lock().unwrap();
         match &self.io {
-            InfinitePorts::Prepare { main, stream, meta } => {
+            InfinitePorts::Prepare { main, stream } => {
                 state.answers.begin();
                 state.cache.end_frame();
                 if state.need_readback && state.pending_readback.is_none() {
@@ -991,11 +976,6 @@ impl RenderPass for DirectInfinitePass {
                     stream.hits,
                     "Direct infinite hits",
                     (cap * stream::SceneHit::BYTES).max(16),
-                ));
-                buffers.meta = Some(ctx.lease_buffer(
-                    *meta,
-                    "Direct infinite meta",
-                    (cap * 16).max(16),
                 ));
                 let frame_buf = state.frame_buf.clone();
                 let Some((g0, g1)) = state.bind_main(ctx, main, true, &frame_buf) else {
@@ -1188,19 +1168,18 @@ impl RenderPass for DirectInfinitePass {
     fn publish(&self, ports: &mut PassIo<'_>) {
         let state = self.state.lock().unwrap();
         match &self.io {
-            InfinitePorts::Prepare { stream, meta, .. } => {
+            InfinitePorts::Prepare { stream, .. } => {
                 // A tracer of an empty stream traces nothing.
-                let [header, rays, hits, records] = &state.idle;
+                let [header, rays, hits] = &state.idle;
                 let live = state.buffers.as_ref().and_then(|b| {
-                    Some((&b.header, b.rays.as_ref()?, b.hits.as_ref()?, b.meta.as_ref()?))
+                    Some((&b.header, b.rays.as_ref()?, b.hits.as_ref()?))
                 });
-                let (header, rays, hits, records) = live
+                let (header, rays, hits) = live
                     .filter(|_| state.active_slots > 0)
-                    .unwrap_or((header, rays, hits, records));
+                    .unwrap_or((header, rays, hits));
                 ports.publish_buffer(stream.header, header);
                 ports.publish_buffer(stream.rays, rays);
                 ports.publish_buffer(stream.hits, hits);
-                ports.publish_buffer(*meta, records);
             }
             InfinitePorts::Resolve { signals, .. } => {
                 if state.active_slots == 0 {
@@ -1274,12 +1253,10 @@ pub fn build(build: &mut NodeBuild<'_, '_>, config: &DirectConfig) -> Result<(),
     let prepare_ports = InfinitePorts::Prepare {
         main: MainPorts::declare(&mut prepare_io),
         stream: stream.declare_owner(&mut prepare_io),
-        meta: prepare_io.publish("meta", META),
     };
     let mut resolve_io = Io::default();
     let resolve_main = MainPorts::declare(&mut resolve_io);
     stream.declare_reader(&mut resolve_io);
-    resolve_io.read("meta", META);
     let resolve_ports = InfinitePorts::Resolve {
         main: resolve_main,
         signals: signals
