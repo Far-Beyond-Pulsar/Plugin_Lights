@@ -278,7 +278,7 @@ producers = []
 consumers = ["helio-pass-light-cull", "helio-pass-light-sampler"]
 owner = "helio_light_api (LIGHTS_TO_SAMPLE)"
 disposition = "keep: one row derived with the directional lights, non-zero while the light list holds what only sampled lighting can shade"
-target_contract = "Phase 3; .agents/PLUGIN_API_REFACTOR_PLAN.md section 14"
+target_contract = "Phase 3; .agents/PLUGIN_SYSTEM.md"
 test = "none: no named test covers this row yet"
 status = "unverified"
 
