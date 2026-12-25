@@ -14,7 +14,7 @@ mod material_refresh;
 pub mod sun_page_requests;
 pub use atlas::{ShadowAtlasPass, ShadowAtlasPorts, ShadowAtlasRetirePass, ShadowAtlasRetirePorts};
 pub use feature::{shadow_atlas_needed, ShadowViewsFeature};
-pub use low_media::LowMediaPass;
+pub use low_media::{LowMediaPass, LowMediaPorts};
 // The lights' contract (matrices, budget, settings, flags) is the api's.
 use helio_light_api::*;
 
