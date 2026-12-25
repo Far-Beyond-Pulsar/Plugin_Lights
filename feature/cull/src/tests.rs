@@ -154,7 +154,7 @@ fn dispatch_zbin(
 fn the_most_lights_fit_a_baseline_binding_at_8k() {
     let layout = BufferLayout::compute(7680, 4320, u32::MAX);
     assert_eq!(layout.max_local, LIGHT_ZBIN_MAX_LOCAL);
-    let baseline = u64::from(wgpu::Limits::default().max_storage_buffer_binding_size);
+    let baseline = wgpu::Limits::default().max_storage_buffer_binding_size;
     assert!(u64::from(layout.total_words) * 4 <= baseline);
 }
 
