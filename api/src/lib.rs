@@ -9,6 +9,8 @@
 //!   per-caster dirty flags what casts into them reads;
 //! - the sun's occlusion by terrain that does not draw into the shadow maps
 //!   ([`sun_occlusion`]), which such a terrain publishes and media read;
+//! - the coarse sun map of casters left out of the shadow maps
+//!   ([`COARSE_SUN_FRAME`], [`COARSE_SUN_MAP`]), which media read;
 //! - the IES profiles and light functions ([`IesProfiles`], the stand-in
 //!   [`ies_stand_in`]);
 //! - the closed form's table ([`ltc_table`]: linearly transformed cosines
@@ -42,6 +44,8 @@ pub use kind::*;
 #[cfg(feature = "gpu")]
 pub mod binning;
 #[cfg(feature = "gpu")]
+mod coarse_sun;
+#[cfg(feature = "gpu")]
 mod direct;
 #[cfg(feature = "gpu")]
 mod ies;
@@ -60,6 +64,8 @@ pub mod sun_occlusion;
 
 #[cfg(feature = "gpu")]
 pub use binning::*;
+#[cfg(feature = "gpu")]
+pub use coarse_sun::*;
 #[cfg(feature = "gpu")]
 pub use direct::{DirectBuilt, DirectQuality, DirectSettings, DIRECT};
 

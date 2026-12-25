@@ -1,0 +1,13 @@
+# lights plugin translations - zh-CN
+
+# Property categories (keyed by the English text)
+"Advanced": "高级"
+"Attenuation": "衰减"
+"Color": "颜色"
+"Emitter Disk": "发光圆盘"
+"General": "常规"
+"Intensity": "强度"
+"Light Function": "光照函数"
+"Performance": "性能"
+"Shadows": "阴影"
+"Volumetrics": "体积光"

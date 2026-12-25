@@ -47,3 +47,7 @@ path = "billboard_demo.rs"
 [[bin]]
 name = "sun_penumbra"
 path = "sun_penumbra.rs"
+
+[[bin]]
+name = "surface_terms"
+path = "surface_terms.rs"

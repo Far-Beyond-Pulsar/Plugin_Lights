@@ -180,6 +180,9 @@ struct Pipelines {
     /// Bindings for what a kernel does not read (three: one bound read-only,
     /// two read-write, never the same buffer twice in a dispatch).
     unused: [wgpu::Buffer; 3],
+    /// For rays that cross the media, which find what those take of the sun
+    /// themselves.
+    no_media: wgpu::Buffer,
 }
 
 impl Pipelines {
@@ -269,6 +272,7 @@ impl Pipelines {
                     mapped_at_creation: false,
                 })
             }),
+            no_media: crate::no_media(device),
             layout,
         }
     }
@@ -455,7 +459,11 @@ impl RenderPass for LightRayPass {
             };
         let sky = ctx.buffer(io.sky);
         let sun_map = ctx.view(io.sun_map);
-        let sun_frame = ctx.buffer(io.sun_frame);
+        let sun_frame = if self.mode.stream().media {
+            self.pipelines.no_media.clone()
+        } else {
+            ctx.buffer(io.sun_frame)
+        };
         let group = self.cache.bind_group(
             ctx.device,
             &wgpu::BindGroupDescriptor {
