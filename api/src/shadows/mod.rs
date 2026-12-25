@@ -7,31 +7,104 @@
 
 mod budget;
 mod gpu_types;
+use helio_core::graph::ports::{
+    Buffer, Contract, Extent, Layers, Layout, Texture, TextureType, Value,
+};
 pub use budget::*;
 pub use gpu_types::*;
 
-/// Graph key of the dynamic casters' shadow atlas (`Depth32Float`, a
-/// `D2Array`): what casts into the views draws it, every reader samples it
-/// through the views' rows (`//!use shadow_atlas`).
-pub const SHADOW_ATLAS: &str = "shadow_atlas";
-/// Graph key of the static casters' cached atlas (same form).
-pub const STATIC_SHADOW_ATLAS: &str = "static_shadow_atlas";
-/// Graph key of the casters' coloured transmittance (`Rgba16Float`
-/// `D2Array`). Layer 0: rgb the surfaces' absorption, a the depth of the
-/// nearest translucent caster. With [`ShadowSettings::glass_thickness`] a
-/// second layer holds rgb the signed optical depth of the casters' volumes
-/// (`|rgb|` is the absorption per metre times the metres crossed).
-pub const SHADOW_TRANSMITTANCE: &str = "shadow_transmittance";
-/// Graph key of the atlas's comparison sampler.
-pub const SHADOW_SAMPLER: &str = "shadow_sampler";
-/// Graph key of the casters' per-face counts.
-pub const SHADOW_CASTER_COUNTS: &str = "shadow_caster_counts";
-/// Graph key of the frame's shadow atlas render targets and face schedule
+/// The atlas's shape: a `D2Array` the producer sizes (its budget decides
+/// the layers and tile size).
+const fn atlas_type(format: wgpu::TextureFormat) -> TextureType {
+    let mut ty = TextureType::internal(format);
+    ty.dim = wgpu::TextureViewDimension::D2Array;
+    ty.layers = Layers::Setting("shadow_atlas");
+    ty.extent = Extent::Owned("shadow_atlas");
+    ty
+}
+
+/// The dynamic casters' shadow atlas (`Depth32Float`, a `D2Array`): what casts
+/// into the views draws it, every reader samples it through the views' rows
+/// (`//!use shadow_atlas`).
+pub const SHADOW_ATLAS: Contract<Texture> =
+    Contract::texture("shadow_atlas", atlas_type(wgpu::TextureFormat::Depth32Float));
+/// The static casters' cached atlas (same form).
+pub const STATIC_SHADOW_ATLAS: Contract<Texture> = Contract::texture(
+    "static_shadow_atlas",
+    atlas_type(wgpu::TextureFormat::Depth32Float),
+);
+/// The casters' coloured transmittance (`Rgba16Float` `D2Array`). Layer 0:
+/// rgb the surfaces' absorption, a the depth of the nearest translucent
+/// caster. With [`ShadowSettings::glass_thickness`] a second layer holds rgb
+/// the signed optical depth of the casters' volumes (`|rgb|` is the
+/// absorption per metre times the metres crossed).
+pub const SHADOW_TRANSMITTANCE: Contract<Texture> = Contract::texture(
+    "shadow_transmittance",
+    atlas_type(SHADOW_TRANSMITTANCE_FORMAT),
+);
+/// The atlas's comparison sampler.
+pub const SHADOW_SAMPLER: Contract<Value<wgpu::Sampler>> =
+    Contract::value("shadow_sampler", "helio.shadow_sampler");
+/// The casters' per-face counts (`array<u32>`), published by whatever culls
+/// the casters.
+pub const SHADOW_CASTER_COUNTS: Contract<Buffer> = Contract::buffer(
+    "shadow_caster_counts",
+    Layout {
+        id: "helio.u32",
+        stride: 4,
+    },
+);
+/// The frame's per-face dirty words (`array<u32, MAX_SHADOW_FACES>`), written
+/// by caster invalidation and read by the atlas and the casters' drawers.
+pub const SHADOW_DIRTY: Contract<Buffer> = Contract::buffer(
+    "shadow_dirty",
+    Layout {
+        id: "helio.shadow_face_dirty",
+        stride: 4,
+    },
+);
+/// The frame's shadow atlas render targets and face schedule
 /// ([`ShadowAtlasFrameData`]), published by `ShadowAtlasPass` for shadow
 /// caster drawers in `Phase::ShadowCasters`.
-pub const SHADOW_ATLAS_TARGET: &str = "shadow_atlas_target";
+pub const SHADOW_ATLAS_TARGET: Contract<Value<ShadowAtlasFrameData>> =
+    Contract::value("shadow_atlas_target", "helio.shadow_atlas_target");
 /// Format of [`SHADOW_TRANSMITTANCE`].
 pub const SHADOW_TRANSMITTANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// The shadow views' dirty flags buffer the matrix pass offers (the handle a
+/// host or a test reaches).
+pub const LIGHT_DIRTY_FLAGS: Contract<Value<LightDirtyFlags>> =
+    Contract::value("light_dirty_flags", "helio.light_dirty_flags");
+/// The per-face dirty tracking buffers the atlas pass offers.
+pub const SHADOW_DIRTY_BUFFERS: Contract<Value<ShadowDirtyBuffers>> =
+    Contract::value("shadow_dirty_buffers", "helio.shadow_dirty_buffers");
+/// The atlas's control channel the atlas pass offers.
+pub const SHADOW_ATLAS_CONTROL: Contract<Value<ShadowAtlasControl>> =
+    Contract::value("shadow_atlas_control", "helio.shadow_atlas_control");
+
+/// What the shadow atlas redrew in its last frame: face updates and the texels
+/// they covered.
+#[derive(Clone, Debug, Default)]
+pub struct ShadowAtlasWork(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl ShadowAtlasWork {
+    pub fn set(&self, updates: u32, texels: u32) {
+        self.0.store(
+            (u64::from(updates) << 32) | u64::from(texels),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// `(face updates, texels)` of the last frame.
+    pub fn last(&self) -> (u32, u32) {
+        let packed = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        ((packed >> 32) as u32, packed as u32)
+    }
+}
+
+/// The atlas pass's work count, for budget tests and tools.
+pub const SHADOW_ATLAS_WORK: Contract<Value<ShadowAtlasWork>> =
+    Contract::value("shadow_atlas_work", "helio.shadow_atlas_work");
 
 /// Regions of [`ShadowDirtyBuffers::face_geom_count`], each
 /// [`MAX_SHADOW_FACES`] `u32`s: movable, static, and transmissive casters.
@@ -40,27 +113,27 @@ pub const MOVABLE_COUNTS_REGION: usize = 0;
 pub const STATIC_COUNTS_REGION: usize = 1;
 pub const TRANSMISSIVE_COUNTS_REGION: usize = 2;
 
-/// [`SHADOW_ATLAS_TARGET`] as a typed key.
-#[inline]
-pub const fn shadow_atlas_target<T>() -> helio_core::ResourceKey<T> {
-    helio_core::ResourceKey::new(SHADOW_ATLAS_TARGET)
-}
+/// The demand on the sun's shadow maps: a pass that samples a directional
+/// light's maps declares it (`Io::optional`) and demands it in
+/// `declare_frame_demands`; the matrix pass publishes it. While rays shadow
+/// the sun and nobody demands it, the sun is given no map faces.
+pub const SUN_SHADOW_MAPS: Contract<Value<()>> =
+    Contract::<Value<()>>::value("sun_shadow_maps", "helio.sun_shadow_maps").with_blank();
 
-/// Frame demand (`helio_core::FrameDemands`): some pass samples the sun's
-/// shadow maps this frame. While rays shadow the sun and nobody demands this,
-/// the sun is given no map faces, so **every pass that samples a directional
-/// light's maps must declare it** in `declare_frame_demands`.
-pub const SUN_SHADOW_MAPS: &str = "sun_shadow_maps";
+/// The shadow views' matrices as the shaders read them: the committed rows
+/// ([`GpuShadowMatrix`], six a caster).
+pub const SHADOW_MATRICES: Contract<Buffer> = Contract::buffer(
+    "shadow_matrices",
+    Layout {
+        id: "helio.shadow_matrix",
+        stride: std::mem::size_of::<GpuShadowMatrix>() as u64,
+    },
+);
 
-/// Graph key of the shadow views' matrices
-/// ([`ShadowMatricesFrameData`]).
-pub const SHADOW_MATRICES: &str = "shadow_matrices";
-
-/// [`SHADOW_MATRICES`] as a typed key.
-#[inline]
-pub const fn shadow_matrices<T>() -> helio_core::ResourceKey<T> {
-    helio_core::ResourceKey::new(SHADOW_MATRICES)
-}
+/// The shadow views' frame for CPU readers ([`ShadowMatricesFrameData`]):
+/// the atlas and the casters' drawers.
+pub const SHADOW_VIEWS: Contract<Value<ShadowMatricesFrameData>> =
+    Contract::value("shadow_views", "helio.shadow_views");
 
 /// Opt-in demand for the shadow atlas at graph build time (either supplied as a
 /// renderer feature setting or shared via `BuildEnv::shared` by a feature
@@ -164,7 +237,8 @@ pub fn shadows_traced(env: &mut helio_feature_api::BuildEnv<'_>) -> bool {
 /// the shadow casters reads them to know which faces to redraw (the meshes'
 /// caster invalidation, which also dirties faces its own moved casters
 /// touch). One per graph: the node that builds the matrix pass shares it
-/// (`BuildEnv::shared`), the casters' nodes take it from there.
+/// (`BuildEnv::shared`), the casters' nodes take it from there; hosts
+/// reach it through [`LIGHT_DIRTY_FLAGS`].
 pub struct LightDirtyFlags(pub std::sync::Arc<wgpu::Buffer>);
 
 impl LightDirtyFlags {
@@ -263,21 +337,21 @@ pub struct ShadowSpreadJob {
 
 /// Frame-scoped targets and schedule published by `ShadowAtlasPass` under
 /// [`SHADOW_ATLAS_TARGET`] for shadow caster drawers in `Phase::ShadowCasters`.
-#[derive(Clone, Copy)]
-pub struct ShadowAtlasFrameData<'a> {
+#[derive(Clone)]
+pub struct ShadowAtlasFrameData {
     pub atlas_size: u32,
-    pub dynamic_face_view: &'a wgpu::TextureView,
-    pub static_face_view: &'a wgpu::TextureView,
-    pub static_array_view: &'a wgpu::TextureView,
-    pub transmittance_face_view: &'a wgpu::TextureView,
+    pub dynamic_face_view: wgpu::TextureView,
+    pub static_face_view: wgpu::TextureView,
+    pub static_array_view: wgpu::TextureView,
+    pub transmittance_face_view: wgpu::TextureView,
     /// The optical depth layer (same size as [`Self::transmittance_face_view`],
     /// cleared with it); `None` while [`ShadowSettings::glass_thickness`] is off.
-    pub transmittance_thickness_view: Option<&'a wgpu::TextureView>,
-    pub spread_back_view: Option<&'a wgpu::TextureView>,
-    pub spread_matrices: Option<&'a wgpu::Buffer>,
+    pub transmittance_thickness_view: Option<wgpu::TextureView>,
+    pub spread_back_view: Option<wgpu::TextureView>,
+    pub spread_matrices: Option<wgpu::Buffer>,
     pub spread: Option<ShadowSpreadJob>,
-    pub selected: &'a [ShadowFaceService],
-    pub pending_bits: &'a [u32],
+    pub selected: std::sync::Arc<[ShadowFaceService]>,
+    pub pending_bits: std::sync::Arc<[u32]>,
     pub static_work: bool,
     pub static_jobs: u32,
     pub has_transmissive: bool,

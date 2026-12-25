@@ -54,6 +54,8 @@ mod settings;
 #[cfg(feature = "gpu")]
 pub mod shadows;
 #[cfg(feature = "gpu")]
+mod signals;
+#[cfg(feature = "gpu")]
 pub mod sun_occlusion;
 
 #[cfg(feature = "gpu")]
@@ -75,6 +77,8 @@ pub use settings::SHADOWS;
 #[cfg(feature = "gpu")]
 pub use shadows::*;
 #[cfg(feature = "gpu")]
+pub use signals::{diffuse_signal, specular_signal};
+#[cfg(feature = "gpu")]
 pub use sun_occlusion::*;
 
 #[cfg(feature = "host-rows")]
@@ -83,7 +87,7 @@ pub mod host_rows;
 #[cfg(feature = "gpu")]
 mod forward_lamps;
 #[cfg(feature = "gpu")]
-pub use forward_lamps::{BoundLamps, ForwardLampModel, ForwardLamps};
+pub use forward_lamps::{BoundLamps, ForwardLampModel, ForwardLampPorts, ForwardLamps};
 #[cfg(feature = "gpu")]
 mod forward_shadows;
 #[cfg(feature = "gpu")]

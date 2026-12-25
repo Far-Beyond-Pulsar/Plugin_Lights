@@ -23,18 +23,19 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::Zeroable;
 use glam::{DVec3, Vec3};
+use helio_core::graph::ports::{Io, PortDecl};
 use helio_core::{
-    BufferHandle, GpuCameraUniforms, PassContext, PrepareContext, RenderGraph, RenderPass,
-    Result as HelioResult, SceneBufferProjection, SceneInput,
+    BufferHandle, GpuCameraUniforms, PassContext, PassIo, PortReads, PrepareContext, RenderGraph, RenderPass,
+    Result as HelioResult, RunState, SceneBufferProjection, SceneInput,
 };
 use helio_feature_api::{BuildEnv, FrameDesc, NodeBuild};
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers, LightPdfQuery,
-    LightQuery, LightSample,
+    self, LightBatch, LightBatchBuffers, LightBatchPorts, LightPdfBatch, LightPdfBatchBuffers,
+    LightPdfBatchPorts, LightPdfQuery, LightQuery, LightSample,
 };
 use helio_frame_api::rays::stream::{
     self, pack_unit, unpack_radiance, unpack_unit, RayClass, SceneHit, SceneRay, SceneSurface,
-    Stream, StreamBuffers, StreamHeader, MASK_ALL,
+    Stream, StreamBuffers, StreamHeader, StreamPorts, MASK_ALL,
 };
 use helio_frame_api::sampling::hash;
 use helio_light_api::GpuLight;
@@ -92,14 +93,14 @@ struct Rows {
 /// The test's consumer: a light batch, a stream that meets lights and a
 /// density batch about it.
 struct Probe {
-    batch: LightBatch,
     lights: LightBatchBuffers,
-    stream: Stream,
     rays: StreamBuffers,
-    pdf_batch: LightPdfBatch,
     pdfs: LightPdfBatchBuffers,
     rows: Arc<Mutex<Rows>>,
-    writes: &'static [&'static str],
+    decls: Vec<PortDecl>,
+    light_ports: LightBatchPorts,
+    stream_ports: StreamPorts,
+    pdf_ports: LightPdfBatchPorts,
 }
 
 impl RenderPass for Probe {
@@ -107,8 +108,8 @@ impl RenderPass for Probe {
         "TestProbe"
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -149,10 +150,10 @@ impl RenderPass for Probe {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        self.lights.publish(&self.batch, frame, "TestProbe");
-        self.rays.publish(&self.stream, frame, "TestProbe");
-        self.pdfs.publish(&self.pdf_batch, frame, "TestProbe");
+    fn publish(&self, io: &mut PassIo<'_>) {
+        self.lights.publish(&self.light_ports, io);
+        self.rays.publish(&self.stream_ports, io);
+        self.pdfs.publish(&self.pdf_ports, io);
     }
 }
 
@@ -254,25 +255,20 @@ fn harness(gpu: &'static Gpu, lights: &[GpuLight], capacity: u32, meets_lights: 
     light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
     stream::offer_light_tracer(&mut env, helio_pass_light_sampler::tracer::tracer());
     let rows = Arc::new(Mutex::new(Rows::default()));
-    let mut writes = vec![batch.header, batch.queries, batch.samples];
-    writes.extend([stream.header, stream.rays, stream.hits]);
-    writes.extend(stream.surfaces);
-    writes.extend([
-        pdf_batch.header,
-        pdf_batch.queries,
-        pdf_batch.densities,
-        pdf_batch.radiances,
-    ]);
+    let mut io = Io::default();
+    let light_ports = batch.declare_owner(&mut io);
+    let stream_ports = stream.declare_owner(&mut io);
+    let pdf_ports = pdf_batch.declare_owner(&mut io);
     let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
     graph.add_pass(Box::new(Probe {
-        batch,
         lights: lights_buffers,
-        stream,
         rays,
-        pdf_batch,
         pdfs,
         rows: rows.clone(),
-        writes: helio_frame_api::static_names(&writes),
+        decls: io.into_ports(),
+        light_ports,
+        stream_ports,
+        pdf_ports,
     }));
     let params = helio_feature_api::Params::default();
     let mut build = NodeBuild {
@@ -349,9 +345,8 @@ fn harness(gpu: &'static Gpu, lights: &[GpuLight], capacity: u32, meets_lights: 
 
 impl Harness {
     fn frame(&mut self) {
-        let mut registry = helio_core::ResourceRegistry::empty();
         self.graph
-            .execute_with_registry(&self.scene, &self.target.0, &self.target.1, &mut registry)
+            .execute(&self.scene, &self.target.0, &self.target.1)
             .expect("the frame renders");
         self.scene
             .gpu
@@ -366,10 +361,10 @@ impl Harness {
     fn tracer_scheduled(&self) -> Option<bool> {
         let tracer: Vec<bool> = self
             .graph
-            .build_order_declarations()
+            .pass_states()
             .into_iter()
-            .filter(|(pass, _)| pass.pass.starts_with("LightRay"))
-            .map(|(_, member)| member)
+            .filter(|state| state.pass.starts_with("LightRay"))
+            .map(|state| !matches!(state.state, RunState::NotMember))
             .collect();
         if tracer.is_empty() {
             return None;
@@ -820,9 +815,8 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
 struct GroundPass {
     pipeline: wgpu::ComputePipeline,
     info: wgpu::Buffer,
-    names: Vec<&'static str>,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
+    decls: Vec<PortDecl>,
+    ports: StreamPorts,
 }
 
 impl GroundPass {
@@ -846,14 +840,8 @@ impl GroundPass {
             compilation_options: Default::default(),
             cache: None,
         });
-        let names = vec![
-            stream.header,
-            stream.rays,
-            stream.hits,
-            stream.surfaces.unwrap_or(stream.hits),
-        ];
-        let mut writes = vec![stream.hits];
-        writes.extend(stream.surfaces);
+        let mut io = Io::default();
+        let ports = stream.declare_tracer(&mut io);
         let info = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("GroundTracerInfo"),
             contents: bytemuck::cast_slice(&[id.0, u32::from(occlusion), 0, 0]),
@@ -862,9 +850,8 @@ impl GroundPass {
         Self {
             pipeline,
             info,
-            reads: helio_frame_api::static_names(&names),
-            writes: helio_frame_api::static_names(&writes),
-            names,
+            decls: io.into_ports(),
+            ports,
         }
     }
 }
@@ -873,20 +860,21 @@ impl RenderPass for GroundPass {
     fn name(&self) -> &'static str {
         "GroundTracer"
     }
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let mut bufs = Vec::with_capacity(self.names.len());
-        for name in &self.names {
-            let Some(b) = ctx.registry.buffer_binding(name) else {
-                return Ok(());
-            };
-            bufs.push(b.clone());
-        }
+        let hits = ctx.buffer(self.ports.hits);
+        let surfaces = self
+            .ports
+            .surfaces
+            .map_or_else(|| hits.clone(), |port| ctx.buffer(port));
+        let bufs = [
+            ctx.buffer(self.ports.header),
+            ctx.buffer(self.ports.rays),
+            hits,
+            surfaces,
+        ];
         let mut entries: Vec<wgpu::BindGroupEntry<'_>> = bufs
             .iter()
             .enumerate()
@@ -1011,7 +999,7 @@ fn render_reference_scene(
     use helio_feature_api::{FeatureSet, NodeRegistry};
     use helio_frame_api::lighting::LightingSettings;
     use helio_pass_reference::{
-        ReferenceDisplay, ReferenceFeature, ReferenceSettings, REFERENCE_VIEW,
+        ReferenceFeature, ReferenceSettings, REFERENCE_HANDLE, REFERENCE_VIEW,
     };
     use wgpu::util::DeviceExt;
 
@@ -1129,9 +1117,8 @@ fn render_reference_scene(
     // then reset accumulation via `cam_gen = 1` so every measurement frame
     // traces the lights' own surfaces.
     for _ in 0..6 {
-        let mut res = helio_core::ResourceRegistry::empty();
         graph
-            .execute_with_registry(&input, &target, &depth_view, &mut res)
+            .execute(&input, &target, &depth_view)
             .expect("warmup frame");
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
@@ -1140,9 +1127,8 @@ fn render_reference_scene(
     }
     input.cam_gen = 1;
     for _ in 0..frames {
-        let mut res = helio_core::ResourceRegistry::empty();
         graph
-            .execute_with_registry(&input, &target, &depth_view, &mut res)
+            .execute(&input, &target, &depth_view)
             .expect("measurement frame");
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
@@ -1150,8 +1136,8 @@ fn render_reference_scene(
         input.frame += 1;
     }
     let image = graph
-        .find_pass::<ReferenceDisplay>()
-        .and_then(ReferenceDisplay::image)
+        .offered(REFERENCE_HANDLE)
+        .and_then(|reference| reference.image())
         .expect("reference image");
     assert_eq!(image.frames, frames);
     let sums: Vec<[f32; 4]> = read(gpu, &image.image);

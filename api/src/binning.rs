@@ -1,7 +1,7 @@
 //! Z-binned light list + screen-tile bitmasks (`LIGHT_ZBINS`): what the light
 //! culling pass publishes for every closed-form lighting consumer (analytic
 //! deferred lighting, captures, forward-lit meshes, transparent meshes, water)
-//! and diagnostics (`TILE_LIGHT_COUNTS` for the perf overlay and cost view).
+//! and diagnostics (the frame's per-tile light counts, `TILE_COUNTS`).
 //!
 //! Layout of [`LIGHT_ZBIN_DATA`] (`array<u32>`):
 //! - words `0..16`: header (`num_tiles_x`, `num_tiles_y`, `tile_shift`,
@@ -16,6 +16,8 @@
 //!   words (bit `s` set iff sorted local light `s` overlaps the tile).
 //! - `remapped_offset..`: `remapped_count` live local light row indices for
 //!   portal-remapped pixels whose world position lies in another space.
+
+use helio_core::graph::ports::{Buffer, Contract, Layout, Value};
 
 /// Base screen-tile side in pixels (shift 4 = 16 px).
 pub const TILE_SIZE: u32 = 16;
@@ -35,20 +37,26 @@ pub const LIGHT_ZBIN_BINS_OFFSET: u32 = LIGHT_ZBIN_DIR_OFFSET + LIGHT_ZBIN_DIR_C
 /// Total fixed prefix words before the dynamic sorted/mask/remapped sections.
 pub const LIGHT_ZBIN_PREFIX_WORDS: u32 = LIGHT_ZBIN_BINS_OFFSET + LIGHT_ZBINS_COUNT * 2;
 
-/// Graph key of the z-binned light grid frame data ([`LightZBinGrid`]).
-pub const LIGHT_ZBINS: &str = "light_zbins";
-/// Graph key of the packed z-bin + tile bitmask storage buffer (`array<u32>`).
-pub const LIGHT_ZBIN_DATA: &str = "light_zbin_data";
-/// Graph key of per-16px-tile light counts (`array<u32>`, for diagnostics / perf overlay).
-pub const TILE_LIGHT_COUNTS: &str = "tile_light_counts";
+/// The z-binned light grid frame data ([`LightZBinGrid`]).
+pub const LIGHT_ZBINS: Contract<Value<LightZBinGrid>> =
+    Contract::value("light_zbins", "helio.light_zbins");
+/// The packed z-bin + tile bitmask storage buffer (`array<u32>`). Per-tile
+/// light counts are the frame's `diagnostics::TILE_COUNTS`.
+pub const LIGHT_ZBIN_DATA: Contract<Buffer> = Contract::buffer(
+    "light_zbin_data",
+    Layout {
+        id: "helio.u32",
+        stride: 4,
+    },
+);
 
 /// Frame data published under [`LIGHT_ZBINS`].
-#[derive(Clone, Copy)]
-pub struct LightZBinGrid<'a> {
+#[derive(Clone)]
+pub struct LightZBinGrid {
     /// Packed `array<u32>` storage buffer matching `//!use light_zbins`.
-    pub data: &'a wgpu::Buffer,
+    pub data: wgpu::Buffer,
     /// Per-16px-tile light counts (`array<u32>`), for perf overlay & cost view.
-    pub tile_light_counts: &'a wgpu::Buffer,
+    pub tile_light_counts: wgpu::Buffer,
     pub num_tiles_x: u32,
     pub num_tiles_y: u32,
     pub tile_shift: u32,

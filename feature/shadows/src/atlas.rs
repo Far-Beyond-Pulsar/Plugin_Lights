@@ -12,14 +12,16 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, PrepareContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::{
+    Demands, PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_light_api::{
-    shadow_atlas_target, shadow_matrices, ShadowAtlasControl, ShadowAtlasFrameData,
-    ShadowDirtyBuffers, ShadowFaceMode, ShadowFaceService, ShadowMatricesFrameData,
-    ShadowSpreadJob, ShadowTile, FACE_GEOM_COUNT_REGIONS, MAX_SHADOW_FACES, SHADOW_ATLAS,
-    SHADOW_ATLAS_TARGET, SHADOW_MATRICES, SHADOW_SAMPLER, SHADOW_TRANSMITTANCE,
-    SHADOW_TRANSMITTANCE_FORMAT, STATIC_SHADOW_ATLAS, SUN_SHADOW_MAPS,
+    ShadowAtlasControl, ShadowAtlasFrameData, ShadowDirtyBuffers, ShadowFaceMode,
+    ShadowFaceService, ShadowSpreadJob, ShadowTile, FACE_GEOM_COUNT_REGIONS, MAX_SHADOW_FACES,
+    SHADOW_ATLAS, SHADOW_ATLAS_CONTROL, SHADOW_ATLAS_TARGET, SHADOW_ATLAS_WORK, SHADOW_DIRTY, SHADOW_DIRTY_BUFFERS,
+    SHADOW_SAMPLER, SHADOW_TRANSMITTANCE, SHADOW_TRANSMITTANCE_FORMAT, SHADOW_VIEWS,
+    STATIC_SHADOW_ATLAS, SUN_SHADOW_MAPS,
 };
 
 use crate::material_refresh::MaterialRefresh;
@@ -129,7 +131,44 @@ impl Default for RetireHandoff {
 /// Opens `Phase::ShadowCasters`, owning all shadow atlas textures, the
 /// comparison sampler, page-masked clears, spread back-tile allocation, and
 /// face scheduling.
+/// The shadow atlas pass's pins.
+#[derive(Clone, Copy)]
+pub struct ShadowAtlasPorts {
+    pub views: Opt<Value<helio_light_api::ShadowMatricesFrameData>>,
+    /// Ordering only: whatever writes the frame's dirty words runs first.
+    pub dirty: Opt<Buffer>,
+    pub atlas: Port<Texture>,
+    pub static_atlas: Port<Texture>,
+    pub transmittance: Port<Texture>,
+    pub sampler: Port<Value<wgpu::Sampler>>,
+    pub target: Port<Value<ShadowAtlasFrameData>>,
+    pub sun_maps: Port<Value<()>>,
+    pub dirty_buffers: Port<Value<ShadowDirtyBuffers>>,
+    pub control: Port<Value<ShadowAtlasControl>>,
+    pub work: Port<Value<helio_light_api::ShadowAtlasWork>>,
+}
+
+impl Ports for ShadowAtlasPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            views: io.maybe("shadow_views", SHADOW_VIEWS),
+            dirty: io.maybe("shadow_dirty", SHADOW_DIRTY),
+            atlas: io.publish("shadow_atlas", SHADOW_ATLAS),
+            static_atlas: io.publish("static_shadow_atlas", STATIC_SHADOW_ATLAS),
+            transmittance: io.publish("shadow_transmittance", SHADOW_TRANSMITTANCE),
+            sampler: io.publish("shadow_sampler", SHADOW_SAMPLER),
+            target: io.publish("shadow_atlas_target", SHADOW_ATLAS_TARGET),
+            sun_maps: io.optional("sun_shadow_maps", SUN_SHADOW_MAPS),
+            dirty_buffers: io.offer("shadow_dirty_buffers", SHADOW_DIRTY_BUFFERS),
+            control: io.offer("shadow_atlas_control", SHADOW_ATLAS_CONTROL),
+            work: io.offer("shadow_atlas_work", SHADOW_ATLAS_WORK),
+        }
+    }
+}
+
 pub struct ShadowAtlasPass {
+    decls: Vec<PortDecl>,
+    io: ShadowAtlasPorts,
     atlas_size: u32,
     supports_multi_draw_count: bool,
     dynamic_array_view: wgpu::TextureView,
@@ -169,7 +208,7 @@ pub struct ShadowAtlasPass {
     face_ownership: Vec<(u32, ShadowTile)>,
     face_swapped: Vec<u64>,
     schedule_frame: u64,
-    last_work: (u32, u32),
+    work: helio_light_api::ShadowAtlasWork,
     last_visits: (usize, usize),
 
     readbacks: helio_core::gpu_cache::ReadbackPool,
@@ -181,8 +220,10 @@ pub struct ShadowAtlasPass {
     camera_moved: bool,
     camera_moved_prev: bool,
 
-    // Published per-frame plan (borrowed by `publish`)
+    // Published per-frame plan (`publish` hands out the shared copies)
     selected: Vec<ShadowFaceService>,
+    published_selected: std::sync::Arc<[ShadowFaceService]>,
+    published_pending: std::sync::Arc<[u32]>,
     static_work: bool,
     static_jobs: u32,
     pub(crate) has_transmissive: bool,
@@ -194,10 +235,27 @@ pub struct ShadowAtlasPass {
     transmittance_clear_scratch: Vec<[u32; 4]>,
 }
 
+/// The retire pass's pins: ordering after the atlas's targets and views.
+#[derive(Clone, Copy)]
+pub struct ShadowAtlasRetirePorts {
+    pub target: Port<Value<ShadowAtlasFrameData>>,
+    pub views: Port<Value<helio_light_api::ShadowMatricesFrameData>>,
+}
+
+impl Ports for ShadowAtlasRetirePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            target: io.read("shadow_atlas_target", SHADOW_ATLAS_TARGET),
+            views: io.read("shadow_views", SHADOW_VIEWS),
+        }
+    }
+}
+
 /// Closes `Phase::ShadowCasters` after all caster drawers: swaps any completed
 /// spread redraw into the static atlas and dispatches `retire.wgsl` to publish
 /// matrices and clear dirty state.
 pub struct ShadowAtlasRetirePass {
+    decls: Vec<PortDecl>,
     dirty_buffers: ShadowDirtyBuffers,
     static_face_view: wgpu::TextureView,
     handoff: Arc<Mutex<RetireHandoff>>,
@@ -580,7 +638,10 @@ impl ShadowAtlasPass {
         });
 
         let handoff = Arc::new(Mutex::new(RetireHandoff::default()));
+        let (retire_decls, _) = ShadowAtlasRetirePorts::declared(Vec::new());
+        let (decls, io) = ShadowAtlasPorts::declared(Vec::new());
         let retire_pass = ShadowAtlasRetirePass {
+            decls: retire_decls,
             dirty_buffers: dirty_buffers.clone(),
             static_face_view: static_face_view.clone(),
             handoff: Arc::clone(&handoff),
@@ -594,6 +655,10 @@ impl ShadowAtlasPass {
         };
 
         let atlas_pass = Self {
+            decls,
+            io,
+            published_selected: Default::default(),
+            published_pending: vec![0u32; MAX_SHADOW_FACES].into(),
             atlas_size,
             supports_multi_draw_count,
             dynamic_array_view,
@@ -626,7 +691,7 @@ impl ShadowAtlasPass {
             face_ownership: vec![(0, ShadowTile::default()); MAX_SHADOW_FACES],
             face_swapped: vec![0; MAX_SHADOW_FACES],
             schedule_frame: 0,
-            last_work: (0, 0),
+            work: Default::default(),
             last_visits: (0, 0),
             readbacks: helio_core::gpu_cache::ReadbackPool::new("ShadowAtlas"),
             dirty_readback: None,
@@ -647,11 +712,6 @@ impl ShadowAtlasPass {
         };
 
         (atlas_pass, retire_pass)
-    }
-
-    /// Reserved atlas operations and texels in the last frame.
-    pub fn last_update_work(&self) -> (u32, u32) {
-        self.last_work
     }
 
     /// Faces serviced last frame: `(metered_by_budget, unmetered_gpu_gated)`.
@@ -750,77 +810,48 @@ impl RenderPass for ShadowAtlasPass {
         "ShadowAtlas"
     }
 
-    fn declare_frame_demands(
-        &mut self,
-        _ctx: &PrepareContext,
-        demands: &mut helio_core::FrameDemands,
-    ) {
+    fn declare_frame_demands(&mut self, _ctx: &PrepareContext, demands: &mut Demands<'_>) {
         if self.has_transmissive {
-            demands.demand(SUN_SHADOW_MAPS);
+            demands.demand(self.io.sun_maps);
         }
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(SHADOW_MATRICES);
-        builder.read_optional("shadow_dirty");
-        builder.write_buffer(SHADOW_ATLAS);
-        builder.write_buffer(STATIC_SHADOW_ATLAS);
-        builder.write_buffer(SHADOW_TRANSMITTANCE);
-        builder.write_buffer(SHADOW_ATLAS_TARGET);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        &[
-            SHADOW_ATLAS,
-            SHADOW_SAMPLER,
-            STATIC_SHADOW_ATLAS,
-            SHADOW_TRANSMITTANCE,
-            SHADOW_ATLAS_TARGET,
-        ]
+    fn offer(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.io.dirty_buffers, self.dirty_buffers.clone());
+        ports.publish(self.io.control, self.control.clone());
+        ports.publish(self.io.work, self.work.clone());
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        frame.route_named_texture(SHADOW_ATLAS, &self.dynamic_array_view, self.name());
-        frame.route_named_texture(STATIC_SHADOW_ATLAS, &self.static_array_view, self.name());
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish_view(self.io.atlas, &self.dynamic_array_view);
+        ports.publish_view(self.io.static_atlas, &self.static_array_view);
         if self.has_transmissive {
-            frame.route_named_texture(
-                SHADOW_TRANSMITTANCE,
-                &self.transmittance_array_view,
-                self.name(),
-            );
+            ports.publish_view(self.io.transmittance, &self.transmittance_array_view);
         }
-        // SAFETY: `self` is owned by the RenderGraph, which outlives the per-frame
-        // `ResourceRegistry<'a>` (same contract as `route_named_texture`).
-        let sampler: &'a wgpu::Sampler = unsafe { std::mem::transmute(&self.compare_sampler) };
-        frame.write(ResourceKey::new(SHADOW_SAMPLER), sampler, self.name());
-
-        let data: ShadowAtlasFrameData<'_> = ShadowAtlasFrameData {
-            atlas_size: self.atlas_size,
-            dynamic_face_view: &self.dynamic_face_view,
-            static_face_view: &self.static_face_view,
-            static_array_view: &self.static_array_view,
-            transmittance_face_view: &self.transmittance_face_view,
-            transmittance_thickness_view: self.thickness_face_view.as_ref(),
-            spread_back_view: self.spread_back.as_ref().map(|b| &b.view),
-            spread_matrices: self.spread_enabled.then_some(&self.spread_matrices),
-            spread: self.active_spread_job,
-            selected: &self.selected,
-            pending_bits: &self.pending_bits,
-            static_work: self.static_work,
-            static_jobs: self.static_jobs,
-            has_transmissive: self.has_transmissive,
-        };
-        let extended: ShadowAtlasFrameData<'a> = unsafe { std::mem::transmute(data) };
-        frame.write(shadow_atlas_target(), extended, self.name());
+        ports.publish(self.io.sampler, self.compare_sampler.clone());
+        ports.publish(
+            self.io.target,
+            ShadowAtlasFrameData {
+                atlas_size: self.atlas_size,
+                dynamic_face_view: self.dynamic_face_view.clone(),
+                static_face_view: self.static_face_view.clone(),
+                static_array_view: self.static_array_view.clone(),
+                transmittance_face_view: self.transmittance_face_view.clone(),
+                transmittance_thickness_view: self.thickness_face_view.clone(),
+                spread_back_view: self.spread_back.as_ref().map(|b| b.view.clone()),
+                spread_matrices: self.spread_enabled.then(|| self.spread_matrices.clone()),
+                spread: self.active_spread_job,
+                selected: self.published_selected.clone(),
+                pending_bits: self.published_pending.clone(),
+                static_work: self.static_work,
+                static_jobs: self.static_jobs,
+                has_transmissive: self.has_transmissive,
+            },
+        );
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -855,6 +886,7 @@ impl RenderPass for ShadowAtlasPass {
                                 self.recently_dirty[face] = DIRTY_LINGER_FRAMES;
                             }
                         }
+                        self.published_pending = self.pending_bits.as_slice().into();
                     }
                 }
                 readback.buffer.unmap();
@@ -866,7 +898,7 @@ impl RenderPass for ShadowAtlasPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         helio_core::cpu_scope!("ShadowAtlas: execute");
-        self.last_work = (0, 0);
+        self.work.set(0, 0);
         self.last_visits = (0, 0);
         self.selected.clear();
         self.static_work = false;
@@ -884,22 +916,23 @@ impl RenderPass for ShadowAtlasPass {
             self.spread_active = None;
         }
 
-        let Some(data) = ctx
-            .registry
-            .get::<ShadowMatricesFrameData<'_>>(shadow_matrices())
-        else {
+        self.published_selected = Default::default();
+        let Some(data) = ctx.try_value(self.io.views) else {
             let mut h = self.handoff.lock().unwrap();
             h.selected.clear();
             h.spread_swap = None;
             return Ok(());
         };
-        let Some(residency) = data.residency else {
+        let Some(residency) = data.residency.as_deref() else {
             let mut h = self.handoff.lock().unwrap();
             h.selected.clear();
             h.spread_swap = None;
             return Ok(());
         };
-        let desired = data.desired_matrices.unwrap_or(data.shadow_matrices);
+        let desired = data
+            .desired_matrices
+            .as_ref()
+            .unwrap_or(&data.shadow_matrices);
 
         let limit =
             if self.spread_enabled && data.desired_matrices.is_some() && hints.spread_capable {
@@ -951,7 +984,7 @@ impl RenderPass for ShadowAtlasPass {
                 let written = (self.face_strength[face], data.per_caster_dirty_gen[slot]);
                 if self.face_strength_written[face] != written {
                     ctx.write_buffer(
-                        data.shadow_matrices,
+                        &data.shadow_matrices,
                         face as u64 * MATRIX_ROW_BYTES + 76,
                         bytemuck::bytes_of(&self.face_strength[face]),
                     );
@@ -1070,6 +1103,7 @@ impl RenderPass for ShadowAtlasPass {
                 mode: ShadowFaceMode::Swapped,
             });
         }
+        self.published_selected = self.selected.as_slice().into();
         self.candidates = candidates;
 
         let serviced = self.selected.len() as u32;
@@ -1321,7 +1355,7 @@ impl RenderPass for ShadowAtlasPass {
                 .extend_from_slice(&data.per_caster_dirty_gen);
         }
 
-        self.last_work = (updates, texels);
+        self.work.set(updates, texels);
         Ok(())
     }
 }
@@ -1331,18 +1365,8 @@ impl RenderPass for ShadowAtlasRetirePass {
         "ShadowAtlasRetire"
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(SHADOW_ATLAS_TARGET);
-        builder.read(SHADOW_MATRICES);
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {

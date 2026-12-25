@@ -44,10 +44,13 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::gpu_cache::{PooledBuffer, ReadbackPool};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Texture};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_feature_api::{Feature, FeatureRegistrar, NodeBuild};
-use helio_frame_api::lighting::sky::{SKY_FRAME, SKY_FRAME_BYTES, SKY_SNIPPET};
-use helio_frame_api::lighting::sun_transmittance::{self, SunTransmittance};
+use helio_frame_api::lighting::sky::{SKY_FRAME, SKY_SNIPPET};
+use helio_frame_api::lighting::sun_transmittance;
 use helio_frame_api::rays::light_samples::{
     self, LightRecord, LightRecords, LightSampler, RecordsFrame, RegisterLightSampler,
     SamplerBinding, SamplerEvaluation, SamplerId, CHANGES_HEADER_WORDS,
@@ -142,28 +145,48 @@ const EVAL_BINDINGS: [SamplerBinding; 6] = [
 ];
 
 struct LightsBinder {
-    sun: Option<SunTransmittance>,
-    no_sun: (wgpu::TextureView, wgpu::Buffer),
-    no_sky: wgpu::Buffer,
-    no_lights: wgpu::Buffer,
     ies: wgpu::TextureView,
     ies_sampler: wgpu::Sampler,
-    optional_reads: &'static [&'static str],
+    /// Read in place of the published frame of the media's shadow by a
+    /// consumer whose rays cross the media ([`Self::through_media`]).
+    no_media: wgpu::Buffer,
+    crosses: bool,
+    /// The pins, once declared.
+    io: Option<LightsPorts>,
+}
+
+/// A frame of the sun's transmittance in which no medium takes anything.
+fn no_media(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Lights undimmed by media"),
+        size: sun_transmittance::FRAME_BYTES,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    })
+}
+
+/// What the lights' evaluation reads from the graph; an absent sky or sun
+/// reads the blank.
+#[derive(Clone, Copy)]
+struct LightsPorts {
+    lights: Port<Buffer>,
+    sky: Port<Buffer>,
+    sun_map: Port<Texture>,
+    sun_frame: Port<Buffer>,
 }
 
 impl light_samples::SamplerBinder for LightsBinder {
-    fn optional_reads(&self) -> &[&'static str] {
-        self.optional_reads
-    }
-
-    fn scene_buffers(&self) -> &[&'static str] {
-        const BUFFERS: &[&str] = &[LIGHT_LIST];
-        BUFFERS
+    fn declare(&mut self, io: &mut Io) {
+        self.io = Some(LightsPorts {
+            lights: io.scene(SCENE_LIGHTS),
+            sky: io.optional("lights_sky_frame", SKY_FRAME),
+            sun_map: io.optional("lights_sun_transmittance_map", sun_transmittance::MAP),
+            sun_frame: io.optional("lights_sun_transmittance_frame", sun_transmittance::FRAME),
+        });
     }
 
     fn through_media(&mut self) {
-        // What the media take of the sun: the stand-in's nothing.
-        self.sun = None;
+        self.crosses = true;
     }
 
     fn bind<'a>(
@@ -171,33 +194,16 @@ impl light_samples::SamplerBinder for LightsBinder {
         ctx: &'a PassContext<'_>,
         first_binding: u32,
     ) -> Vec<wgpu::BindGroupEntry<'a>> {
-        let lights = ctx
-            .scene_buffers
-            .get(BufferKey::of(LIGHT_LIST))
-            .map(|handle| handle.buffer.as_entire_buffer_binding())
-            .unwrap_or_else(|| self.no_lights.as_entire_buffer_binding());
-        let sky = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(SKY_FRAME))
-            .unwrap_or(&self.no_sky)
-            .as_entire_buffer_binding();
-        let (sun_map, sun_frame) = self
-            .sun
-            .and_then(|sun| {
-                ctx.registry
-                    .texture_binding(sun.map)
-                    .zip(ctx.registry.buffer_binding(sun.frame))
-            })
-            .map(|(m, f)| (m, f.as_entire_buffer_binding()))
-            .unwrap_or((&self.no_sun.0, self.no_sun.1.as_entire_buffer_binding()));
+        let io = self.io.expect("declared before it is bound");
+        let read = ctx.ports.read();
         vec![
             wgpu::BindGroupEntry {
                 binding: first_binding,
-                resource: wgpu::BindingResource::Buffer(lights),
+                resource: read.buffer(io.lights).as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: first_binding + 1,
-                resource: wgpu::BindingResource::Buffer(sky),
+                resource: read.buffer(io.sky).as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: first_binding + 2,
@@ -209,11 +215,15 @@ impl light_samples::SamplerBinder for LightsBinder {
             },
             wgpu::BindGroupEntry {
                 binding: first_binding + 4,
-                resource: wgpu::BindingResource::TextureView(sun_map),
+                resource: wgpu::BindingResource::TextureView(read.view(io.sun_map)),
             },
             wgpu::BindGroupEntry {
                 binding: first_binding + 5,
-                resource: wgpu::BindingResource::Buffer(sun_frame),
+                resource: if self.crosses {
+                    self.no_media.as_entire_binding()
+                } else {
+                    read.buffer(io.sun_frame).as_entire_binding()
+                },
             },
         ]
     }
@@ -287,33 +297,16 @@ pub fn sampler() -> LightSampler {
             snippets: &EVAL_SNIPPETS,
             bindings: &EVAL_BINDINGS,
             make_binder: Arc::new(|env, _| {
-                let sun = sun_transmittance::current(env);
                 let ies = env
                     .setting::<IesProfiles>()
                     .map(|profiles| profiles.0.clone())
                     .unwrap_or_else(|| helio_light_api::ies_stand_in(env.device, env.queue));
-                let mut optional = vec![SKY_FRAME];
-                if let Some(sun) = sun {
-                    optional.extend([sun.map, sun.frame]);
-                }
                 Box::new(LightsBinder {
-                    sun,
-                    no_sun: sun_transmittance::stand_in(env.device),
-                    no_sky: buffer(
-                        env.device,
-                        "Light evaluation no sky",
-                        SKY_FRAME_BYTES,
-                        wgpu::BufferUsages::UNIFORM,
-                    ),
-                    no_lights: buffer(
-                        env.device,
-                        "Light evaluation empty lights",
-                        256,
-                        wgpu::BufferUsages::STORAGE,
-                    ),
                     ies,
                     ies_sampler: helio_light_api::ies_sampler(env.device),
-                    optional_reads: helio_frame_api::static_names(&optional),
+                    no_media: no_media(env.device),
+                    crosses: false,
+                    io: None,
                 })
             }),
         },
@@ -412,11 +405,21 @@ fn pipeline<'a>(
 /// budget flagging per light-list upload.
 const MAX_INFINITE_CANDIDATES: u64 = 1024;
 
+/// The light list the records are made of, and the columns they publish.
+#[derive(Clone, Copy)]
+struct RecordsPorts {
+    lights: Port<Buffer>,
+    records: Port<Buffer>,
+    changes: Port<Buffer>,
+}
+
 /// The lights' records (module docs), once a graph, before the frame's
 /// light tree. Its buffers persist over graph rebuilds and grow with the
 /// light list.
 pub struct LightRecordsPass {
     published: LightRecords,
+    decls: Vec<PortDecl>,
+    io: RecordsPorts,
     sampler: SamplerId,
     direct_budget: u32,
     layout: wgpu::BindGroupLayout,
@@ -489,8 +492,22 @@ impl LightRecordsPass {
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC;
+        let mut io = Io::default();
+        let ports = RecordsPorts {
+            lights: io.scene(SCENE_LIGHTS),
+            records: {
+                let c = published.records_contract();
+                io.publish(c.name, c)
+            },
+            changes: {
+                let c = published.changes_contract();
+                io.publish(c.name, c)
+            },
+        };
         Self {
             published,
+            decls: io.into_ports(),
+            io: ports,
             sampler,
             direct_budget,
             layout,
@@ -557,12 +574,8 @@ impl RenderPass for LightRecordsPass {
         "LightRecords"
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        helio_frame_api::static_names(&[self.published.records, self.published.changes])
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        &[LIGHT_LIST]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
@@ -591,8 +604,8 @@ impl RenderPass for LightRecordsPass {
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         self.read_back();
-        let list = ctx.scene_buffers.get(BufferKey::of(LIGHT_LIST));
-        self.rows = list.map_or(0, |lights| lights.row_capacity());
+        let list = ctx.rows(self.io.lights);
+        self.rows = list.as_ref().map_or(0, |lights| lights.row_capacity());
         if self.rows > self.capacity {
             let capacity = self.rows.next_power_of_two();
             let usage = wgpu::BufferUsages::STORAGE
@@ -654,11 +667,7 @@ impl RenderPass for LightRecordsPass {
         }
         let mut cmds = ctx.graphics_cmds();
         if self.write {
-            let Some(lights) = ctx
-                .scene_buffers
-                .get(BufferKey::of(LIGHT_LIST))
-                .map(|handle| handle.buffer.clone())
-            else {
+            let Some(lights) = ctx.rows(self.io.lights).map(|handle| handle.buffer) else {
                 return Ok(());
             };
             let group = self.cache.bind_group(
@@ -708,9 +717,9 @@ impl RenderPass for LightRecordsPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        frame.write_buffer_binding(self.published.records, &self.records, "LightRecords");
-        frame.write_buffer_binding(self.published.changes, &self.changes, "LightRecords");
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish_buffer(self.io.records, &self.records);
+        ports.publish_buffer(self.io.changes, &self.changes);
     }
 }
 
