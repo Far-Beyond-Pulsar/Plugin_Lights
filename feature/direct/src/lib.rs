@@ -25,8 +25,10 @@
 //!    evaluates the previous reservoir's light at `x` (`light_evaluate_at`),
 //!    and writes visibility stream `direct_visibility` (2 rays/traced pixel).
 //! 2. [`Stage::Reuse`]: evaluates temporal "at" answers inline, combines
-//!    candidate + temporal into `current`, selects `k` spatial neighbours and
-//!    writes visibility stream `direct_spatial` (`2k` rays/traced pixel).
+//!    candidate + temporal into `current`, selects `k` spatial neighbours for
+//!    a texel whose reservoir rests on fewer samples than a settled estimate
+//!    (`denoise::SETTLED_SAMPLES`), and writes their visibility stream
+//!    `direct_spatial` (`2k` rays such a texel, compacted).
 //! 3. [`Stage::Combine`]: evaluates spatial "at" answers inline, combines `own`
 //!    with its neighbours, and writes 1 exact-emission "at" row per traced
 //!    pixel into light batch `direct_exact` (`light_samples::sample`).
@@ -39,7 +41,7 @@
 //! where no surface uses it.
 //!
 //! **What scales with what.** Between stages, a traced texel transfers only
-//! `2 + 2k` occlusion rays and 1 `"at"` row (`direct_exact`: 64 bytes/texel)
+//! `2` occlusion rays (`2 + 2k` until it settles) and 1 `"at"` row (`direct_exact`: 64 bytes/texel)
 //! regardless of `C` (`4, 8, 16`); candidates and resampling work stay in
 //! registers over `//!use frame_light_evaluate`. Memory: two 36-byte
 //! reservoirs, picks (16 B), texels (16 B), neighbours (16 B), 6 visibility
@@ -422,7 +424,8 @@ struct State {
     /// (e.g. GI's reflections; it may build after this pass).
     traced_specular: TracedSpecular,
     stats: helio_core::FrameStats,
-    stat: [helio_core::StatSlot; 2],
+    /// The visibility rays' counter.
+    stat: helio_core::StatSlot,
 }
 
 /// `direct.wgsl`'s entry points, in the order of [`State::pipelines`].
@@ -519,10 +522,13 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
             entries.extend((3..9).map(|b| texture(b, float)));
             entries.extend([
                 storage(11, false),
+                storage(12, false),
                 storage(13, false),
                 storage(14, false),
                 storage(19, false),
                 storage(20, false),
+                storage(28, false),
+                storage(29, false),
             ]);
         }
         4 => {
@@ -594,17 +600,22 @@ impl State {
                 f64::from(traced_specular::BLEND_FROM),
             ),
         ];
+        let spatial_constants = [(
+            "DIRECT_SPATIAL_STAT",
+            f64::from(names.streams[1].stat(stats).index()),
+        )];
         let build = |i: usize, layers: bool| {
             let entry = ENTRIES[i];
             let layer_constants = [("DIRECT_LAYERS", f64::from(u8::from(layers)))];
+            let lights: &[_] = &[Some(&layouts[i]), Some(evaluation.layout())];
             let (bind_group_layouts, constants): (&[Option<&wgpu::BindGroupLayout>], &[_]) =
-                if entry == "direct_shade" {
-                    (&[Some(&layouts[i])], &shade_constants[..])
-                } else {
-                    (
-                        &[Some(&layouts[i]), Some(evaluation.layout())],
+                match entry {
+                    "direct_shade" => (&[Some(&layouts[i])], &shade_constants),
+                    "direct_spatial_rows" => (lights, &spatial_constants),
+                    _ => (
+                        lights,
                         &layer_constants[..usize::from(LAYERED.contains(&i))],
-                    )
+                    ),
                 };
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(entry),
@@ -646,7 +657,7 @@ impl State {
             })
             .create_view(&Default::default());
         Ok(Self {
-            stat: names.streams.map(|s| s.stat(stats)),
+            stat: names.streams[0].stat(stats),
             config,
             names,
             buffers: None,
@@ -703,20 +714,17 @@ impl State {
             0,
             bytemuck::bytes_of(&StreamHeader::of(n)),
         );
-        for ((header, rays), stat) in buffers
-            .stream_headers
-            .iter()
-            .zip(self.config.rays())
-            .zip(self.stat)
-        {
+        // The spatial rays are counted as `direct_spatial_rows` writes them.
+        let visibility = n * self.config.rays()[0];
+        for (header, rays) in buffers.stream_headers.iter().zip([visibility, 0]) {
             helio_core::upload::write_buffer(
                 ctx.queue,
                 header,
                 0,
-                bytemuck::bytes_of(&StreamHeader::of(n * rays)),
+                bytemuck::bytes_of(&StreamHeader::of(rays)),
             );
-            self.stats.add(stat, u64::from(n * rays));
         }
+        self.stats.add(self.stat, u64::from(visibility));
         let config = &self.config;
         let flags = (u32::from(has_previous) * HAS_PREVIOUS) | (u32::from(config.reuse) * REUSE);
         let p = ctx.camera_data.proj;
@@ -863,10 +871,13 @@ impl State {
                     view(7, &sss),
                     view(8, &extra),
                     entry(11, &buffers.reservoirs[buffers.latest]),
+                    entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),
                     entry(14, buffers.neighbours.as_ref()?),
                     entry(19, buffers.v2_rays.as_ref()?),
                     entry(20, buffers.v2_hits.as_ref()?),
+                    entry(28, &buffers.stream_headers[1]),
+                    entry(29, self.stats.buffer()),
                 ];
                 self.cache.bind_group(
                     ctx.device,
