@@ -147,8 +147,22 @@ const EVAL_BINDINGS: [SamplerBinding; 6] = [
 struct LightsBinder {
     ies: wgpu::TextureView,
     ies_sampler: wgpu::Sampler,
+    /// Read in place of the published frame of the media's shadow by a
+    /// consumer whose rays cross the media ([`Self::through_media`]).
+    no_media: wgpu::Buffer,
+    crosses: bool,
     /// The pins, once declared.
     io: Option<LightsPorts>,
+}
+
+/// A frame of the sun's transmittance in which no medium takes anything.
+fn no_media(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Lights undimmed by media"),
+        size: sun_transmittance::FRAME_BYTES,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    })
 }
 
 /// What the lights' evaluation reads from the graph; an absent sky or sun
@@ -169,6 +183,10 @@ impl light_samples::SamplerBinder for LightsBinder {
             sun_map: io.optional("lights_sun_transmittance_map", sun_transmittance::MAP),
             sun_frame: io.optional("lights_sun_transmittance_frame", sun_transmittance::FRAME),
         });
+    }
+
+    fn through_media(&mut self) {
+        self.crosses = true;
     }
 
     fn bind<'a>(
@@ -201,7 +219,11 @@ impl light_samples::SamplerBinder for LightsBinder {
             },
             wgpu::BindGroupEntry {
                 binding: first_binding + 5,
-                resource: read.buffer(io.sun_frame).as_entire_binding(),
+                resource: if self.crosses {
+                    self.no_media.as_entire_binding()
+                } else {
+                    read.buffer(io.sun_frame).as_entire_binding()
+                },
             },
         ]
     }
@@ -283,6 +305,8 @@ pub fn sampler() -> LightSampler {
                 Box::new(LightsBinder {
                     ies,
                     ies_sampler: helio_light_api::ies_sampler(env.device),
+                    no_media: no_media(env.device),
+                    crosses: false,
                     io: None,
                 })
             }),
