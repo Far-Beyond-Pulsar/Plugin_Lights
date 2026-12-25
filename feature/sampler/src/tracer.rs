@@ -424,39 +424,39 @@ impl RenderPass for LightRayPass {
         };
         let lights = ctx.buffer(io.lights);
         let [unused_read, unused_write_0, unused_write_1] = &self.pipelines.unused;
-        let (header, rays, hits, surfaces, queries, densities, radiances, pipeline) =
-            match &io.kind {
-                RayKind::Stream(stream) => {
-                    let Some(surfaces) = stream.surfaces else {
-                        return Ok(());
-                    };
-                    let pipeline = if matches!(self.mode, Mode::Trace(_)) {
-                        &self.pipelines.nearest
-                    } else {
-                        &self.pipelines.surface
-                    };
-                    (
-                        ctx.buffer(stream.header),
-                        ctx.buffer(stream.rays),
-                        ctx.buffer(stream.hits),
-                        ctx.buffer(surfaces),
-                        unused_read.clone(),
-                        unused_write_0.clone(),
-                        unused_write_1.clone(),
-                        pipeline,
-                    )
-                }
-                RayKind::Density { rays, hits, batch } => (
-                    ctx.buffer(batch.header),
-                    ctx.buffer(*rays),
-                    ctx.buffer(*hits),
+        let (header, rays, hits, surfaces, queries, densities, radiances, pipeline) = match &io.kind
+        {
+            RayKind::Stream(stream) => {
+                let Some(surfaces) = stream.surfaces else {
+                    return Ok(());
+                };
+                let pipeline = if matches!(self.mode, Mode::Trace(_)) {
+                    &self.pipelines.nearest
+                } else {
+                    &self.pipelines.surface
+                };
+                (
+                    ctx.buffer(stream.header),
+                    ctx.buffer(stream.rays),
+                    ctx.buffer(stream.hits),
+                    ctx.buffer(surfaces),
+                    unused_read.clone(),
                     unused_write_0.clone(),
-                    ctx.buffer(batch.queries),
-                    ctx.buffer(batch.densities),
-                    ctx.buffer(batch.radiances),
-                    &self.pipelines.density,
-                ),
-            };
+                    unused_write_1.clone(),
+                    pipeline,
+                )
+            }
+            RayKind::Density { rays, hits, batch } => (
+                ctx.buffer(batch.header),
+                ctx.buffer(*rays),
+                ctx.buffer(*hits),
+                unused_write_0.clone(),
+                ctx.buffer(batch.queries),
+                ctx.buffer(batch.densities),
+                ctx.buffer(batch.radiances),
+                &self.pipelines.density,
+            ),
+        };
         let sky = ctx.buffer(io.sky);
         let sun_map = ctx.view(io.sun_map);
         let sun_frame = if self.mode.stream().media {

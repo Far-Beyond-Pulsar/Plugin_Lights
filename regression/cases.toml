@@ -450,3 +450,75 @@ env = { HELIO_WINDOW_WIDTH = "960", HELIO_WINDOW_HEIGHT = "640", HELIO_DEBUG_MOD
 type = "image"
 id = "lit"
 frames = "f_*.png"
+
+[[case]]
+name = "leaf_transmission"
+guards = """
+One leaf's light through: fifteen two-sided cards turned every way with
+the sun behind them, the control for `crown_broad_transmission` and
+`crown_sheen` (the same cards without their flags). Catches a change to a
+leaf's cosine, and shows what the two crown terms add. Not part of the gate until it has stored values."""
+exe = "surface_terms"
+package = "lights-examples"
+gate = false
+timeout_s = 300
+env = { HELIO_SURFACE_TERM = "leaf", HELIO_DEBUG_MODE = "250", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "deferred_light_ms"
+prefix = "[timings] DeferredLight "
+report_only = true
+
+[[case]]
+name = "crown_broad_transmission"
+guards = """
+A crown's light through its leaves (`SURFACE_FLAG_BROAD_TRANSMISSION`): the
+cards of `leaf_transmission` flagged as crowns by a material graph. Catches the
+flag lost between the G-buffer and the lighting, a change to the broad lobe and
+the Leaf Transmission Lobe setting read wrongly. Not part of the gate until it has stored values."""
+exe = "surface_terms"
+package = "lights-examples"
+gate = false
+timeout_s = 300
+env = { HELIO_SURFACE_TERM = "broad_transmission", HELIO_DEBUG_MODE = "250", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "deferred_light_ms"
+prefix = "[timings] DeferredLight "
+report_only = true
+
+[[case]]
+name = "crown_sheen"
+guards = """
+A glossy crown's Fresnel sheen (`SURFACE_FLAG_CROWN_SHEEN`): the cards of
+`crown_broad_transmission` with the sheen flag. Catches the flag lost in the
+G-buffer, the sheen replaced by the specular lobe of the card's normal and a
+change to its weight. Not part of the gate until it has stored values."""
+exe = "surface_terms"
+package = "lights-examples"
+gate = false
+timeout_s = 300
+env = { HELIO_SURFACE_TERM = "crown_sheen", HELIO_DEBUG_MODE = "250", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "deferred_light_ms"
+prefix = "[timings] DeferredLight "
+report_only = true

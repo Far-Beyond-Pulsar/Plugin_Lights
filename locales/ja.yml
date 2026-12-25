@@ -1,0 +1,13 @@
+# lights plugin translations - ja
+
+# Property categories (keyed by the English text)
+"Advanced": "詳細"
+"Attenuation": "減衰"
+"Color": "カラー"
+"Emitter Disk": "発光ディスク"
+"General": "一般"
+"Intensity": "強度"
+"Light Function": "ライト関数"
+"Performance": "パフォーマンス"
+"Shadows": "影"
+"Volumetrics": "ボリュメトリック"

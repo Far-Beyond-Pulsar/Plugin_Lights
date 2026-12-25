@@ -11,6 +11,7 @@ pub mod atlas_tracer;
 pub mod feature;
 pub mod low_media;
 mod material_refresh;
+pub mod sun_page_casters;
 pub mod sun_page_requests;
 pub use atlas::{ShadowAtlasPass, ShadowAtlasPorts, ShadowAtlasRetirePass, ShadowAtlasRetirePorts};
 pub use feature::{shadow_atlas_needed, ShadowViewsFeature};
@@ -705,9 +706,7 @@ impl RenderPass for ShadowMatrixPass {
         }
         // Skipped only on positive evidence: the direct pass has the sun and the
         // frame's demands, which this graph collected, do not name its maps.
-        let skip = self.direct.get().is_some()
-            && sun.is_some()
-            && !ctx.demanded(self.io.sun_maps);
+        let skip = self.direct.get().is_some() && sun.is_some() && !ctx.demanded(self.io.sun_maps);
         if skip != self.sun_skipped {
             self.sun_skipped = skip;
             self.rebuild = true;
