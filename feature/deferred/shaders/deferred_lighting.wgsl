@@ -10,6 +10,7 @@
 //!use sky_radiance
 //!use surface_ambient
 //!use surface_environment
+//!use frame_indirect_diffuse
 //!use frame_indirect_specular
 //!use frame_indirect_occlusion
 //!use light_list
@@ -407,9 +408,7 @@ fn capture_weight(P: vec3<f32>, cap: GpuReflectionCapture) -> f32 {
 fn bounced_at(pix: vec2<i32>, width: u32) -> vec4<f32> {
     let word = u32(pix.y) * width + u32(pix.x);
     if arrayLength(&gi_irradiance) <= 1u || word >= arrayLength(&gi_irradiance) { return vec4<f32>(0.0); }
-    let e = gi_irradiance[word];
-    let ba = unpack2x16float(e.y);
-    return vec4<f32>(unpack2x16float(e.x), ba.x, clamp(ba.y, 0.0, 1.0));
+    return indirect_diffuse_unpack(gi_irradiance[word]);
 }
 
 // Blend every capture covering P, then let the skylight fill whatever coverage
@@ -767,9 +766,7 @@ fn finish_deferred_lighting(
         var back = vec4<f32>(0.0);
         let behind_word = gi_word + u32(g.screen_size.x) * u32(g.screen_size.y);
         if bounced && behind_word < arrayLength(&gi_irradiance) {
-            let word = gi_irradiance[behind_word];
-            let ba = unpack2x16float(word.y);
-            back = vec4<f32>(unpack2x16float(word.x), ba.x, clamp(ba.y, 0.0, 1.0));
+            back = indirect_diffuse_unpack(gi_irradiance[behind_word]);
         }
         through_ambient = ambient_through(behind, back.rgb, back.a) * bsdf_through_reflectance(g.lit_surface, g.NdV);
     }
