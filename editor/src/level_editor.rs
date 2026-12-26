@@ -31,11 +31,22 @@ pub fn object_icon(
 
 // ── Create menu ─────────────────────────────────────────────────────────────
 
+/// A new light of `shape` as the editor adds it. A directional light reads its
+/// intensity as lux, where the component's default of 1000 whites out the view:
+/// it starts at 2, a usable sun.
+fn new_light(shape: Shape) -> LightComponent {
+    let mut light = LightComponent::default();
+    light.general.light_type = shape;
+    if shape == Shape::Directional {
+        light.intensity.intensity = 2.0;
+    }
+    light
+}
+
 /// The Create menu's light of `shape`: enabled, at the origin.
 fn menu_light(state: &mut LevelEditorState, name: &str, shape: Shape) -> CommandResult {
-    let mut light = LightComponent::default();
+    let mut light = new_light(shape);
     light.general.enabled = true;
-    light.general.light_type = shape;
     add_object(
         state,
         name,
@@ -103,14 +114,9 @@ fn add_rect_light(state: &mut LevelEditorState) -> CommandResult {
 
 // ── Environment mixer ───────────────────────────────────────────────────────
 
-/// The mixer's light of `shape` (a directional one starts at 2 lux·sr, a
-/// usable sun).
+/// The mixer's light of `shape`.
 fn environment_light(state: &mut LevelEditorState, name: &str, shape: Shape) -> CommandResult {
-    let mut light = LightComponent::default();
-    light.general.light_type = shape;
-    if shape == Shape::Directional {
-        light.intensity.intensity = 2.0;
-    }
+    let light = new_light(shape);
     add_object(
         state,
         name,
@@ -354,4 +360,18 @@ pub fn apply_overcast(state: &mut LevelEditorState) -> CommandResult {
             rotation: [55.0, 20.0, 0.0],
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_sun_does_not_start_at_the_local_lights_intensity() {
+        assert_eq!(new_light(Shape::Directional).intensity.intensity, 2.0);
+        assert_eq!(
+            new_light(Shape::Point).intensity.intensity,
+            LightComponent::default().intensity.intensity
+        );
+    }
 }
