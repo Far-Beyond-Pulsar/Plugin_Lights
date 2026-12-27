@@ -21,7 +21,9 @@
 //! sun has turned [`TURN`] from the current epoch's, or another body is
 //! nearest, a new epoch starts and asks for its own pages; readers take the
 //! last epoch's until the new one has every page asked for, then the last is
-//! dropped. A page's texels are kept until what is under them changes
+//! dropped. Under a steadily turning sun the new epoch is drawn for a sun
+//! `LEAD` of that turn ahead, and so lasts until the sun is the turn past
+//! it. A page's texels are kept until what is under them changes
 //! ([`ChangedBox`]es; the other bodies that moved past the epoch's, where
 //! they were and are; projected along the sun: drawn again at once), what
 //! they were drawn from refines (drawn again in the background once the world
@@ -85,7 +87,7 @@ const WINDOW: i32 = SUN_OCCLUSION_WINDOW as i32;
 /// than the one 512^2 level a frame the clipmap cost before it was paged
 /// (pixels whose pages are not there yet read a coarser level meanwhile).
 pub const TRACE_PAGES: usize = 48;
-/// A trace view's side in pages (views are aligned to these blocks).
+/// A trace view's side in pages (views are blocks of these: `view_block`).
 pub const VIEW_PAGES: i32 = 8;
 const VIEW_SHIFT: u32 = VIEW_PAGES.trailing_zeros();
 /// Trace views a frame at most (each culls the drawn chunks and seeds its
@@ -110,6 +112,16 @@ pub const TURN: f64 = 0.002;
 /// epoch's pages still answer the sun's rays.
 pub const MAX_TURN: f64 = 0.0045;
 const JUMP: f64 = 0.05;
+/// How far ahead of a steadily turning sun a new epoch is traced, as a part
+/// of the turn that starts one: the sun comes up to the epoch's and passes
+/// it, so an epoch lasts 1.9 turns rather than one for the same most error.
+/// Under 1: the new epoch must not itself be past the turn.
+const LEAD: f64 = 0.9;
+/// Moves of the sun in one direction before an epoch leads it.
+const STEADY_MOVES: u32 = 8;
+/// The sun's move (rad) under which it is noise in its direction (moves
+/// add up until they are past it: the slowest day still counts).
+const LEAST_MOVE: f64 = 1e-6;
 /// How far another volume may move past an epoch's before the pages under it
 /// are traced again (finest texels): under one, no page shows it.
 const STILL: f64 = 0.5;
@@ -157,6 +169,19 @@ enum Stale {
 pub struct PageKey {
     pub level: u8,
     pub page: [i32; 2],
+}
+
+/// The trace view's block `page` lies in, its first page [`view_origin`]. A
+/// block is centred on the anchor, where the eye is when an epoch starts: with
+/// an edge through it, the pages round the eye of every level (kept whether
+/// asked or not, and most of what the pixels ask) fell in four blocks, a new
+/// epoch's in up to four views a level.
+fn view_block(page: [i32; 2]) -> [i32; 2] {
+    page.map(|p| (p + VIEW_PAGES / 2) >> VIEW_SHIFT)
+}
+
+fn view_origin(block: [i32; 2]) -> [i32; 2] {
+    block.map(|b| (b << VIEW_SHIFT) - VIEW_PAGES / 2)
 }
 
 /// A volume as the planner sees it in a frame: its index, where it is, and
@@ -245,6 +270,47 @@ impl EpochGrid {
             [whole[0] as i64, whole[1] as i64],
             [c[0] - whole[0], c[1] - whole[1]],
         )
+    }
+}
+
+/// How the sun has been moving as the pages see it (in the frame of their
+/// volume: a planet's spin is to it a turning sun): where it was at its last
+/// move, which way that went, and how many moves in a row went that way, each
+/// small against the turn that starts an epoch. A sun set by hand, a jump, or
+/// another volume's frame starts over.
+#[derive(Clone, Copy, Default)]
+struct SunMotion {
+    sun: DVec3,
+    heading: DVec3,
+    steady: u32,
+}
+
+impl SunMotion {
+    fn see(&mut self, sun: DVec3, turn: f64) {
+        let step = sun - self.sun;
+        let length = step.length();
+        if length < LEAST_MOVE {
+            return;
+        }
+        let heading = step / length;
+        self.steady = if length <= turn * 0.25 && heading.dot(self.heading) > 0.9 {
+            self.steady.saturating_add(1)
+        } else {
+            0
+        };
+        (self.sun, self.heading) = (sun, heading);
+    }
+
+    /// The sun to trace an epoch for, the pages' sun having turned from
+    /// `from` past `turn` to `sun`: ahead by [`LEAD`] of the turn while it
+    /// has moved steadily that way, else where it is.
+    fn lead(&self, from: DVec3, sun: DVec3, turn: f64) -> DVec3 {
+        let along = (self.heading - sun * self.heading.dot(sun)).normalize_or_zero();
+        if self.steady < STEADY_MOVES || along.dot((sun - from).normalize_or_zero()) < 0.9 {
+            return sun;
+        }
+        let (s, c) = (turn * LEAD).sin_cos();
+        sun * c + along * s
     }
 }
 
@@ -483,7 +549,7 @@ impl Physical {
 }
 
 /// A trace view of the current epoch: a level, its top-left page (a block
-/// of [`VIEW_PAGES`] pages aligned to it), and the pages to trace in it
+/// of [`VIEW_PAGES`] pages, `view_block`), and the pages to trace in it
 /// with the physical pages they go to and the layers of each to fill.
 pub struct Window {
     pub level: u8,
@@ -563,6 +629,8 @@ struct SunPages {
     turn: f64,
     /// The volumes as last placed ([`Self::place`]).
     volumes: Vec<Placed>,
+    /// How the sun has been moving, for the next epoch to lead it.
+    motion: SunMotion,
     /// The layers pages hold: who fills them.
     layers: SunLayers,
     /// Dynamic minimum clipmap level (VSM resolution LOD bias) keeping the
@@ -594,6 +662,7 @@ impl SunPages {
             next_epoch: 0,
             turn: TURN,
             volumes: Vec::new(),
+            motion: SunMotion::default(),
             layers: SunLayers::only(SunLayer::Terrain),
             lod_bias: 0,
             bias_pressure_frames: 0,
@@ -682,10 +751,20 @@ impl SunPages {
     /// (world), nearest volume `primary`: a new one when the sun turned past
     /// [`TURN`] or another volume is nearest (and the last is done), when
     /// it turned past [`JUMP`], or the eye left the anchor's texel
-    /// range; the last dropped once the current has every page asked for.
+    /// range (for the turn alone, ahead of a steady sun: `SunMotion::lead`);
+    /// the last dropped once the current has every page asked for.
     /// Then the pages kept around the eye asked for.
     pub fn begin(&mut self, frame: u64, eye: DVec3, sun: DVec3, primary: u16) {
         let sun = sun.normalize();
+        let primary_at = self
+            .volumes
+            .iter()
+            .find(|v| v.volume == primary)
+            .map_or(PagePose::IDENTITY, |v| v.transform);
+        let local = primary_at.dir_to_local(sun);
+        self.motion.see(local, self.turn);
+        // The sun a new epoch is traced for.
+        let mut traced_for = sun;
         let reach = self.finest * f64::from(1u32 << 30);
         let state = self.current().map(|c| {
             (
@@ -700,7 +779,15 @@ impl SunPages {
                     self.drop_last();
                     true
                 } else {
-                    (turn > self.turn || self.epochs[0].volume != primary) && self.epochs.len() == 1
+                    let c = &self.epochs[0];
+                    if turn > self.turn && c.volume == primary {
+                        // Both in the frame the sun's moves are seen in (an
+                        // epoch of no body keeps the world's).
+                        let from = primary_at.dir_to_local(c.sun);
+                        let led = self.motion.lead(from, local, self.turn);
+                        traced_for = primary_at.dir_to_world(led);
+                    }
+                    (turn > self.turn || c.volume != primary) && self.epochs.len() == 1
                 }
             }
         };
@@ -714,7 +801,7 @@ impl SunPages {
             let slot = self.epochs.first().map_or(0, |c| 1 - c.slot);
             let id = self.next_epoch;
             self.next_epoch += 1;
-            let epoch = Epoch::new(id, primary, &self.volumes, sun, eye, slot, frame);
+            let epoch = Epoch::new(id, primary, &self.volumes, traced_for, eye, slot, frame);
             self.epochs.insert(0, epoch);
         }
         // Every level keeps the 2x2 pages nearest the eye resident whether
@@ -1109,7 +1196,7 @@ impl SunPages {
         // By the block with the most of a class (missing pages: of a level,
         // coarser ones first): a view, of which a frame has few, then
         // carries as many pages as it can.
-        let block = |class: u8, k: &PageKey| (class >= 2, k.level, k.page.map(|p| p >> VIEW_SHIFT));
+        let block = |class: u8, k: &PageKey| (class >= 2, k.level, view_block(k.page));
         let mut in_block: FxHashMap<(bool, u8, [i32; 2]), usize> = FxHashMap::default();
         for (class, _, k) in &wanted {
             *in_block.entry(block(*class, k)).or_insert(0) += 1;
@@ -1144,10 +1231,9 @@ impl SunPages {
             else {
                 break;
             };
-            let origin = key.page.map(|p| (p >> VIEW_SHIFT) << VIEW_SHIFT);
-            let inside = |k: &PageKey| {
-                k.level == key.level && k.page.map(|p| (p >> VIEW_SHIFT) << VIEW_SHIFT) == origin
-            };
+            let of = view_block(key.page);
+            let origin = view_origin(of);
+            let inside = |k: &PageKey| k.level == key.level && view_block(k.page) == of;
             let mut pages: Vec<_> = keyed
                 .iter()
                 .filter(|w| inside(&w.1 .2))
@@ -2024,6 +2110,161 @@ mod tests {
         assert!(!near.iter().any(|k| told(&pages, k)));
     }
 
+    /// What a still camera over flat ground 2 m below the eye reads: a
+    /// 1280x720 view's pixels, one in 4x4, as (point, level) at the
+    /// footprint's level (at least the finest).
+    fn seen(finest: f64, eye: DVec3) -> Vec<(DVec3, usize)> {
+        let angle = 1.0 / 620.0;
+        let mut out = Vec::new();
+        for y in (0..720).step_by(4) {
+            for x in (0..1280).step_by(4) {
+                let dir = DVec3::new(
+                    (f64::from(x) - 640.0) * angle,
+                    (f64::from(y) - 360.0) * angle - 0.35,
+                    -1.0,
+                )
+                .normalize();
+                if dir.y > -0.01 {
+                    continue;
+                }
+                let t = 2.0 / -dir.y;
+                let level = (0.5 * t * angle / finest).log2().floor().max(0.0) as usize;
+                out.push((eye + dir * t, level.min(LEVELS - 1)));
+            }
+        }
+        out
+    }
+
+    /// `seen`'s requests in frame `frame`: one point in four, its page of
+    /// the current epoch.
+    fn requests(pages: &SunPages, seen: &[(DVec3, usize)], eye: DVec3, frame: u64) -> Vec<u32> {
+        let e = pages.current().unwrap();
+        let eye_pages = pages.eye_pages(eye);
+        let mut words = vec![0u32; LEVELS * (WINDOW * WINDOW) as usize / 32];
+        for &(p, level) in seen.iter().skip(frame as usize % 4).step_by(4) {
+            let (t, _) = e.texel_of(p, texel(pages.finest, level));
+            let at: [i32; 2] = std::array::from_fn(|i| {
+                (t[i] >> PAGE_SHIFT) as i32 - eye_pages[level][i] + WINDOW / 2
+            });
+            if at.iter().all(|&a| (0..WINDOW).contains(&a)) {
+                let bit = level * (WINDOW * WINDOW) as usize + (at[1] * WINDOW + at[0]) as usize;
+                words[bit / 32] |= 1 << (bit % 32);
+            }
+        }
+        words
+    }
+
+    /// A minute of a still view, after ten seconds, under a sun turning 0.1
+    /// degrees a second at 60 frames a second, after its first epochs:
+    /// (epochs started, pages traced, views, prefetched pages traced at
+    /// most, the sun's most distance from the current epoch's).
+    fn turning(lead: bool) -> (u64, usize, usize, usize, f64) {
+        let mut pages = on_a_planet(1.0);
+        let eye = DVec3::new(0.0, 1002.0, 0.0);
+        let seen = seen(pages.finest, eye);
+        let start = DVec3::new(0.3, 0.8, 0.4).normalize();
+        let axis = start.cross(DVec3::Y).normalize();
+        let step = 0.1f64.to_radians() / 60.0;
+        // Frames the request takes to come back.
+        let mut back = std::collections::VecDeque::new();
+        let (mut first, mut traced, mut views, mut prefetch) = (0, 0, 0, 0);
+        let mut most: f64 = 0.0;
+        for frame in 0..600u64 + 3600 {
+            let sun = DQuat::from_axis_angle(axis, step * frame as f64).mul_vec3(start);
+            if !lead {
+                pages.motion = SunMotion::default();
+            }
+            pages.begin(frame, eye, sun, 0);
+            let planned = pages.plan(frame, true);
+            back.push_back((
+                Asking {
+                    epoch: pages.current().unwrap().id,
+                    frame,
+                    eye_pages: pages.eye_pages(eye),
+                },
+                requests(&pages, &seen, eye, frame),
+            ));
+            if back.len() > 2 {
+                let (asking, words) = back.pop_front().unwrap();
+                pages.asked(&asking, &words);
+            }
+            assert!(!pages.stats.out_of_pages);
+            if frame == 600 {
+                first = pages.next_epoch;
+            }
+            if frame >= 600 {
+                traced += planned.iter().map(|v| v.pages.len()).sum::<usize>();
+                views += planned.len();
+                prefetch += pages.stats.prefetch;
+                most = most.max(pages.current().unwrap().sun.angle_between(sun));
+            }
+        }
+        (pages.next_epoch - first, traced, views, prefetch, most)
+    }
+
+    /// A steadily turning sun: epochs traced ahead of it last nearly twice
+    /// as long, for no more error.
+    #[test]
+    fn a_steadily_turning_sun_is_led() {
+        let (before, after) = (turning(false), turning(true));
+        eprintln!("(epochs, pages, views, prefetch, most rad) a minute: {before:?} -> {after:?}");
+        // 3600 frames turn 105 mrad: an epoch every 2 mrad, then 3.8.
+        assert!((50..=53).contains(&before.0), "{before:?}");
+        assert!((27..=29).contains(&after.0), "{after:?}");
+        assert!(after.1 * 100 <= before.1 * 60, "{after:?} {before:?}");
+        // The most the pages are off stays the turn and a frame's move.
+        let step = 0.1f64.to_radians() / 60.0;
+        assert!(before.4 <= TURN + step && after.4 <= TURN + step);
+    }
+
+    /// A sun that has not moved steadily is traced for where it is: set by
+    /// hand, or turned back.
+    #[test]
+    fn a_sun_set_by_hand_is_not_led() {
+        let mut pages = on_a_planet(1.0);
+        let eye = DVec3::new(0.0, 1002.0, 0.0);
+        let start = DVec3::new(0.3, 0.8, 0.4).normalize();
+        let axis = start.cross(DVec3::Y).normalize();
+        let turned = |a: f64| DQuat::from_axis_angle(axis, a).mul_vec3(start);
+        let mut frame = 0;
+        for a in [0.0, 0.003, 0.006, 0.003] {
+            // A few frames at each, so the last epoch is done and dropped.
+            for _ in 0..3 {
+                pages.begin(frame, eye, turned(a), 0);
+                settle(&mut pages, frame);
+                let asking = Asking {
+                    epoch: pages.current().unwrap().id,
+                    frame,
+                    eye_pages: pages.eye_pages(eye),
+                };
+                pages.asked(&asking, &[]);
+                frame += 1;
+            }
+            assert!(pages.current().unwrap().sun.angle_between(turned(a)) < 1e-7);
+        }
+    }
+
+    /// The pages round the eye, which a new epoch traces whatever is in view,
+    /// take a view a level, and a view holds its pages whole.
+    #[test]
+    fn a_levels_pages_round_the_eye_take_one_view() {
+        let mut pages = on_a_planet(1.0);
+        let eye = DVec3::new(0.0, 1002.0, 0.0);
+        pages.begin(0, eye, DVec3::new(0.3, 0.8, 0.4).normalize(), 0);
+        let mut views = Vec::new();
+        for _ in 0..LEVELS {
+            views.extend(pages.plan(0, true));
+        }
+        assert_eq!(views.len(), LEVELS);
+        for v in &views {
+            assert_eq!(v.pages.len(), 4);
+            for &(key, _) in &v.pages {
+                let at: [i32; 2] = std::array::from_fn(|i| key.page[i] - v.origin[i]);
+                assert!(at.iter().all(|a| (0..VIEW_PAGES).contains(a)));
+            }
+        }
+    }
+
     #[test]
     fn a_turning_sun_hands_over_epochs() {
         let mut pages = on_a_planet(0.1);
@@ -2539,8 +2780,8 @@ mod tests {
         }));
     }
 
-    /// [`a_terrain_is_planned_as_before_the_move`]'s digest.
-    const TERRAIN_FLIGHT: u64 = 0xc9af_a786_2332_4d97;
+    /// [`a_terrain_is_planned_as_recorded`]'s digest.
+    const TERRAIN_FLIGHT: u64 = 0x1f05_5680_cd67_9967;
 
     /// The next plan of `thread`, waited for.
     fn planned_by(thread: &mut SunPlanner) -> Planned {
@@ -2597,12 +2838,13 @@ mod tests {
         DVec3::new(frame as f64 * 0.7, 1002.0, frame as f64 * 0.3)
     }
 
-    /// A terrain alone gets the pages it got while the planner was the voxel
-    /// plugin's: the same views, pages, physical pages, table rows and
-    /// epochs, frame for frame. (The digest was taken from that planner,
-    /// Plugin_Voxel 7ee24e0, over this flight.)
+    /// A terrain alone gets the pages recorded for this flight: the same
+    /// views, pages, physical pages, table rows and epochs, frame for frame.
+    /// (The digest was Plugin_Voxel 7ee24e0's planner's until epochs led a
+    /// steadily turning sun and view blocks were centred on the anchor,
+    /// which the flight's turning sun and pages both show.)
     #[test]
-    fn a_terrain_is_planned_as_before_the_move() {
+    fn a_terrain_is_planned_as_recorded() {
         let mut thread = SunPlanner::spawn("test", 0.1);
         let mut digest = 0xcbf2_9ce4_8422_2325u64;
         let mut mix = |v: u64| {
