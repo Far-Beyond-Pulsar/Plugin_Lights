@@ -8,6 +8,10 @@
 //! the host gives it what changed and fills the pages of each [`Window`] it
 //! plans, by tracing or by drawing casters into them.
 //!
+//! Where terrain and mesh casters share the pages, each fills a layer of its
+//! own ([`crate::SunLayer`]): a page is stale a layer at a time, and a
+//! [`Window`] says which layers of each page to fill.
+//!
 //! An epoch is the sun the pages were drawn for: their grid's axes (right
 //! and down across the sun, forward from it) and anchor (texels counted from
 //! it, so pages stay put as the eye moves and never re-snap). It is fixed in
@@ -24,12 +28,14 @@
 //! settles: a still view's breathing cut never churns), or nothing asks for
 //! it and its physical page is needed.
 
+use crate::sun_page_layers::Reported;
 use crate::{
     sun_occlusion_entry, sun_occlusion_entry_physical, sun_occlusion_table_index,
     SunOcclusionEpoch, SunOcclusionFrame, SunOcclusionLevel, SUN_OCCLUSION_ATLAS_PAGES,
     SUN_OCCLUSION_CHANGED, SUN_OCCLUSION_LEVELS, SUN_OCCLUSION_PAGE, SUN_OCCLUSION_PHYSICAL,
     SUN_OCCLUSION_TABLE_WORDS, SUN_OCCLUSION_WINDOW,
 };
+use crate::{DepthRange, SunDraw, SunLayer, SunLayers, SunPageReports, MESH_FINEST_TEXEL};
 use glam::{DQuat, DVec3};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -429,22 +435,81 @@ impl std::ops::Deref for Epoch {
 }
 
 /// A physical page: the epoch and page it holds, the last frame it was
-/// asked for, and whether it is traced again ([`Stale`]). (Its near plane
-/// is the render thread's: [`SunPlanner::traced`].)
+/// asked for, and whether each layer of it is filled again ([`Stale`]).
+/// (Its near plane is the render thread's: [`SunPlanner::traced`].)
 #[derive(Clone, Copy)]
 struct Physical {
     owner: Option<(u64, PageKey)>,
     used: u64,
+    /// The terrain's layer.
     stale: Stale,
+    /// The mesh casters' layer.
+    meshes: Stale,
+}
+
+impl Physical {
+    fn layer(&mut self, layer: SunLayer) -> &mut Stale {
+        match layer {
+            SunLayer::Terrain => &mut self.stale,
+            SunLayer::Meshes => &mut self.meshes,
+        }
+    }
+
+    /// The most any layer wants.
+    fn worst(&self) -> Stale {
+        self.stale.max(self.meshes)
+    }
+
+    /// The layers to fill when the page is traced again: those stale, but a
+    /// cut that only refined waits for the world to settle even where
+    /// another layer cannot (a moved mesh traces no terrain).
+    fn due(&self, settled: bool) -> SunLayers {
+        let layers = |above: Stale| {
+            [
+                (SunLayer::Terrain, self.stale),
+                (SunLayer::Meshes, self.meshes),
+            ]
+            .into_iter()
+            .filter(|&(_, s)| s > above)
+            .fold(SunLayers::NONE, |all, (l, _)| all.with(SunLayers::only(l)))
+        };
+        let urgent = layers(Stale::Coarse);
+        if settled || urgent.is_empty() {
+            layers(Stale::No)
+        } else {
+            urgent
+        }
+    }
 }
 
 /// A trace view of the current epoch: a level, its top-left page (a block
 /// of [`VIEW_PAGES`] pages aligned to it), and the pages to trace in it
-/// with the physical pages they go to.
+/// with the physical pages they go to and the layers of each to fill.
 pub struct Window {
     pub level: u8,
     pub origin: [i32; 2],
     pub pages: Vec<(PageKey, u16)>,
+    /// By page, as `pages`: a filler leaves a page without its layer as it
+    /// is.
+    pub fill: Vec<SunLayers>,
+}
+
+impl Window {
+    /// The layers any page of it wants.
+    pub fn layers(&self) -> SunLayers {
+        self.fill
+            .iter()
+            .fold(SunLayers::NONE, |all, &l| all.with(l))
+    }
+
+    /// The pages whose `layer` is to be filled.
+    pub fn pages_for(&self, layer: SunLayer) -> impl Iterator<Item = (PageKey, u16)> + '_ {
+        self.pages
+            .iter()
+            .zip(&self.fill)
+            .filter(move |(_, fill)| fill.contains(layer))
+            .map(|(&page, _)| page)
+    }
 }
 
 /// Pages asked for in a frame, as the shadow pass marked them: the epoch
@@ -498,6 +563,8 @@ struct SunPages {
     turn: f64,
     /// The volumes as last placed ([`Self::place`]).
     volumes: Vec<Placed>,
+    /// The layers pages hold: who fills them.
+    layers: SunLayers,
     /// Dynamic minimum clipmap level (VSM resolution LOD bias) keeping the
     /// active page working set strictly below [`SUN_OCCLUSION_PHYSICAL`].
     pub lod_bias: u8,
@@ -518,6 +585,7 @@ impl SunPages {
                     owner: None,
                     used: 0,
                     stale: Stale::No,
+                    meshes: Stale::No,
                 };
                 SUN_OCCLUSION_PHYSICAL as usize
             ],
@@ -526,6 +594,7 @@ impl SunPages {
             next_epoch: 0,
             turn: TURN,
             volumes: Vec::new(),
+            layers: SunLayers::only(SunLayer::Terrain),
             lod_bias: 0,
             bias_pressure_frames: 0,
             bias_calm_frames: 0,
@@ -598,7 +667,9 @@ impl SunPages {
                     })
                 };
                 if discs.iter().any(under) {
-                    self.physical[p as usize].stale = Stale::Changed;
+                    for layer in self.layers.iter() {
+                        *self.physical[p as usize].layer(layer) = Stale::Changed;
+                    }
                     if e.asked.contains_key(key) {
                         e.todo.insert(*key);
                     }
@@ -759,7 +830,29 @@ impl SunPages {
     /// until they are ([`SUN_OCCLUSION_CHANGED`]), for rays to walk there
     /// meanwhile.
     pub fn invalidate(&mut self, boxes: &[ChangedBox], why: Stale) {
-        if boxes.is_empty() {
+        self.invalidate_layer(SunLayer::Terrain, boxes, why);
+    }
+
+    /// [`Self::invalidate`] of the pages' `layer` alone. Only the terrain's
+    /// layer says so in the table: rays walk the terrain, not meshes.
+    fn invalidate_layer(&mut self, layer: SunLayer, boxes: &[ChangedBox], why: Stale) {
+        if boxes.is_empty() || !self.layers.contains(layer) {
+            return;
+        }
+        let widest = MARK_PAGES * texel(self.finest, LEVELS - 1) * f64::from(PAGE);
+        // Boxes that cannot be marked: a mesh's in a body not placed (the
+        // terrain's went with its pages), or past the coarsest marks.
+        let lost = |b: &ChangedBox| {
+            let unplaced = b
+                .volume
+                .is_some_and(|id| !self.volumes.iter().any(|v| v.volume == id));
+            unplaced
+                || b.corners
+                    .iter()
+                    .any(|&c| (c - b.corners[0]).length() > widest)
+        };
+        if layer == SunLayer::Meshes && boxes.iter().any(lost) {
+            self.invalidate_all(layer);
             return;
         }
         let finest = self.finest;
@@ -846,8 +939,8 @@ impl SunPages {
                     .copied()
                     .reduce(f64::max);
                 if let Some(off) = off {
-                    let stale = &mut self.physical[p as usize].stale;
-                    let off = off > OFF_TEXELS * texel(finest, k);
+                    let stale = self.physical[p as usize].layer(layer);
+                    let off = layer == SunLayer::Terrain && off > OFF_TEXELS * texel(finest, k);
                     let why = if off { why.max(Stale::Off) } else { why };
                     *stale = why.max(*stale);
                     if off {
@@ -863,6 +956,33 @@ impl SunPages {
                     }
                 }
             }
+        }
+    }
+
+    /// Every resident page's `layer` filled again.
+    fn invalidate_all(&mut self, layer: SunLayer) {
+        for e in &mut self.epochs {
+            for (key, &p) in &e.resident {
+                *self.physical[p as usize].layer(layer) = Stale::Changed;
+                if e.asked.contains_key(key) {
+                    e.todo.insert(*key);
+                }
+            }
+        }
+    }
+
+    /// Takes what hosts reported ([`SunPageReports`]), the volumes placed.
+    fn take_reports(&mut self, reported: &Reported) {
+        for layer in reported.joined.iter() {
+            self.layers = self.layers.with(SunLayers::only(layer));
+            self.invalidate_all(layer);
+        }
+        for layer in SunLayer::ALL {
+            let changes = &reported.layers[layer as usize];
+            if changes.all && self.layers.contains(layer) {
+                self.invalidate_all(layer);
+            }
+            self.invalidate_layer(layer, &changes.boxes, Stale::Changed);
         }
     }
 
@@ -954,7 +1074,7 @@ impl SunPages {
             if !asked.contains_key(&key) {
                 return false;
             }
-            match resident.get(&key).map(|&p| physical[p as usize].stale) {
+            match resident.get(&key).map(|&p| physical[p as usize].worst()) {
                 None => {
                     stats.missing += 1;
                     wanted.push((0, std::cmp::Reverse(key.level), key));
@@ -1042,6 +1162,7 @@ impl SunPages {
                 level: key.level,
                 origin,
                 pages: pages.into_iter().map(|p| (p.1, u16::MAX)).collect(),
+                fill: Vec::new(),
             });
         }
         // Physical pages: those the pages hold, then free ones, then the
@@ -1151,17 +1272,32 @@ impl SunPages {
         // upload of these rows goes with the trace. (A cut that refines
         // under them later marks them [`Stale::Coarse`]: `invalidate`.)
         let (id, slot) = (self.epochs[0].id, self.epochs[0].slot);
-        for v in &views {
+        for v in &mut views {
             for &(key, p) in &v.pages {
                 let e = &mut self.epochs[0];
                 e.resident.insert(key, p);
-                e.todo.remove(&key);
+                let mut ph = self.physical[p as usize];
+                // A page newly here holds nothing yet: every layer of it.
+                let fill = if ph.owner == Some((id, key)) {
+                    ph.due(settled)
+                } else {
+                    ph.stale = Stale::No;
+                    ph.meshes = Stale::No;
+                    self.layers
+                };
+                for layer in fill.iter() {
+                    *ph.layer(layer) = Stale::No;
+                }
+                v.fill.push(fill);
+                if ph.worst() == Stale::No {
+                    e.todo.remove(&key);
+                }
                 // Pages traced ahead of a request are kept as if asked now.
                 let used = e.asked.get(&key).copied().unwrap_or(0).max(frame);
                 self.physical[p as usize] = Physical {
                     owner: Some((id, key)),
                     used,
-                    stale: Stale::No,
+                    ..ph
                 };
                 let i = sun_occlusion_table_index(slot, key.level as usize, key.page);
                 self.table[i] = sun_occlusion_entry(key.page, u32::from(p));
@@ -1307,20 +1443,33 @@ pub struct Planned {
 /// near plane, set where it records the trace ([`Self::traced`]).
 const MAX_SUN_PLANNER_RESTARTS: u32 = 3;
 
+/// A plan's inputs: the host's job and what was reported since the last.
+struct Work {
+    job: PlanJob,
+    reported: Reported,
+}
+
 pub(crate) struct SunPlanner {
     pub finest: f64,
     /// Who the thread works for, and the finest detail it was made for
     /// ([`SunPages::new`]): a restart takes the same.
     owner: &'static str,
     voxel: f64,
-    jobs: std::sync::mpsc::Sender<PlanJob>,
+    jobs: std::sync::mpsc::Sender<Work>,
     plans: std::sync::Mutex<std::sync::mpsc::Receiver<Planned>>,
     /// Whether a job is on the thread (its plan not taken yet), and the
     /// inputs gathered for the next one while it is.
     in_flight: bool,
     restarts: u32,
     stopped: bool,
-    next: Option<PlanJob>,
+    next: Option<Work>,
+    /// Where hosts report changes between jobs.
+    pub reports: SunPageReports,
+    /// Who fills pages, as far as the jobs sent say.
+    layers: SunLayers,
+    /// The layers holding texels measured from each physical page's near
+    /// plane.
+    holds: Vec<SunLayers>,
     /// The id past every epoch of the plans taken: where a restarted
     /// planner's ids go on from.
     next_epoch: u64,
@@ -1345,14 +1494,16 @@ impl SunPlanner {
         owner: &'static str,
         voxel: f64,
         after: Option<u64>,
+        layers: SunLayers,
     ) -> (
         f64,
-        std::sync::mpsc::Sender<PlanJob>,
+        std::sync::mpsc::Sender<Work>,
         std::sync::mpsc::Receiver<Planned>,
     ) {
-        let (jobs, inbox) = std::sync::mpsc::channel::<PlanJob>();
+        let (jobs, inbox) = std::sync::mpsc::channel::<Work>();
         let (outbox, plans) = std::sync::mpsc::channel();
         let mut pages = SunPages::new(voxel);
+        pages.layers = layers;
         if let Some(next_epoch) = after {
             pages.take_over(next_epoch);
         }
@@ -1362,7 +1513,7 @@ impl SunPlanner {
             helio_tasks::ServiceSpec::new("Sun pages planner", "sun pages planner").owner(owner),
             move |ctx| {
                 let mut pages = pages;
-                while let Ok(mut job) = ctx.wait(|| inbox.recv()) {
+                while let Ok(Work { mut job, reported }) = ctx.wait(|| inbox.recv()) {
                     let clock = std::time::Instant::now();
                     for (asking, words) in &job.asked {
                         pages.asked(asking, words);
@@ -1371,6 +1522,7 @@ impl SunPlanner {
                     pages.place(&job.volumes);
                     pages.invalidate(&job.changes, Stale::Changed);
                     pages.invalidate(&job.refined, Stale::Coarse);
+                    pages.take_reports(&reported);
                     let t1 = clock.elapsed().as_secs_f64() * 1e3;
                     pages.turn = job.turn.clamp(0.0, MAX_TURN);
                     pages.begin(job.frame, job.eye, job.sun, job.primary);
@@ -1399,7 +1551,21 @@ impl SunPlanner {
     /// `voxel` m (the finest texel a power of two near half of it), its
     /// thread started.
     pub fn spawn(owner: &'static str, voxel: f64) -> Self {
-        let (finest, jobs, plans) = Self::spawn_worker(owner, voxel, None);
+        Self::spawn_filled(owner, voxel, SunLayers::only(SunLayer::Terrain))
+    }
+
+    /// A planner for a level without terrain: mesh casters alone fill its
+    /// pages, the finest texel [`MESH_FINEST_TEXEL`].
+    pub fn spawn_without_terrain(owner: &'static str) -> Self {
+        Self::spawn_filled(
+            owner,
+            MESH_FINEST_TEXEL * 2.0,
+            SunLayers::only(SunLayer::Meshes),
+        )
+    }
+
+    fn spawn_filled(owner: &'static str, voxel: f64, layers: SunLayers) -> Self {
+        let (finest, jobs, plans) = Self::spawn_worker(owner, voxel, None, layers);
         Self {
             finest,
             owner,
@@ -1410,6 +1576,9 @@ impl SunPlanner {
             restarts: 0,
             stopped: false,
             next: None,
+            reports: SunPageReports::default(),
+            layers,
+            holds: vec![SunLayers::NONE; SUN_OCCLUSION_PHYSICAL as usize],
             next_epoch: 0,
             epochs: Vec::new(),
             nears: vec![(u64::MAX, 0.0); SUN_OCCLUSION_PHYSICAL as usize],
@@ -1420,7 +1589,7 @@ impl SunPlanner {
         }
     }
 
-    fn handle_disconnect(&mut self, pending: Option<PlanJob>) {
+    fn handle_disconnect(&mut self, pending: Option<Work>) {
         self.in_flight = false;
         if self.restarts < MAX_SUN_PLANNER_RESTARTS {
             self.restarts += 1;
@@ -1429,18 +1598,19 @@ impl SunPlanner {
                 self.owner, self.restarts, MAX_SUN_PLANNER_RESTARTS
             );
             let (_, jobs, plans) =
-                Self::spawn_worker(self.owner, self.voxel, Some(self.next_epoch));
+                Self::spawn_worker(self.owner, self.voxel, Some(self.next_epoch), self.layers);
             self.jobs = jobs;
             self.plans = std::sync::Mutex::new(plans);
             self.nears.fill((u64::MAX, 0.0));
+            self.holds.fill(SunLayers::NONE);
             // The new planner has no pages: until its first plan, no
             // reader is given an epoch (and so none reads the old table).
             self.epochs.clear();
             self.lod_bias = 0;
             self.stats = SunPageStats::default();
             self.planned_settled = false;
-            if let Some(job) = pending.or_else(|| self.next.take()) {
-                if self.jobs.send(job).is_ok() {
+            if let Some(work) = pending.or_else(|| self.next.take()) {
+                if self.jobs.send(work).is_ok() {
                     self.in_flight = true;
                 } else {
                     self.stopped = true;
@@ -1468,23 +1638,33 @@ impl SunPlanner {
         if self.stopped {
             return;
         }
-        let next = match self.next.take() {
-            Some(mut next) => {
+        let (job, mut reported) = match self.next.take() {
+            Some(Work {
+                job: mut next,
+                reported,
+            }) => {
                 next.asked.extend(job.asked);
                 next.changes.extend(job.changes);
                 next.refined.extend(job.refined);
-                PlanJob {
+                let job = PlanJob {
                     asked: next.asked,
                     changes: next.changes,
                     refined: next.refined,
                     ..job
-                }
+                };
+                (job, reported)
             }
-            None => job,
+            None => (job, Reported::default()),
         };
+        self.reports.take_into(&mut reported);
+        self.layers = self.layers.with(reported.joined);
+        self.send_or_keep(Work { job, reported });
+    }
+
+    fn send_or_keep(&mut self, work: Work) {
         if self.in_flight {
-            self.next = Some(next);
-        } else if let Err(err) = self.jobs.send(next) {
+            self.next = Some(work);
+        } else if let Err(err) = self.jobs.send(work) {
             self.handle_disconnect(Some(err.0));
         } else {
             self.in_flight = true;
@@ -1528,7 +1708,7 @@ impl SunPlanner {
         self.spare.append(&mut planned.spent);
         if let Some(next) = self.next.take() {
             let restarts = self.restarts;
-            self.queue(next);
+            self.send_or_keep(next);
             // The thread had stopped after sending this plan: its pages are
             // the old planner's, which the new one knows nothing of.
             if self.restarts != restarts {
@@ -1568,9 +1748,81 @@ impl SunPlanner {
     /// deep in the current epoch ([`EpochGrid::depth`]).
     pub fn traced(&mut self, window: &Window, near: f64) {
         let id = self.current().map_or(u64::MAX, |e| e.id);
-        for &(_, p) in &window.pages {
-            self.nears[p as usize] = (id, near);
+        for (&(_, p), &fill) in window.pages.iter().zip(&window.fill) {
+            let p = p as usize;
+            let before = if self.nears[p].0 == id {
+                self.holds[p]
+            } else {
+                SunLayers::NONE
+            };
+            self.holds[p] = before.with(fill);
+            self.nears[p] = (id, near);
         }
+    }
+
+    /// [`Self::traced`] where several fillers share the pages: `range` says
+    /// how far each one's casters reach over `window` (none: it has none
+    /// there), and the window comes back as the draws to make, each with the
+    /// near plane its pages are recorded with. A new plane is the widest of
+    /// every filler's. A page filled a layer alone keeps the plane its other
+    /// layers were drawn from, so long as no caster reaches past it; past
+    /// it, all its layers are filled again.
+    pub fn draws(
+        &mut self,
+        window: &Window,
+        mut range: impl FnMut(SunLayer) -> Option<DepthRange>,
+    ) -> Vec<SunDraw> {
+        let id = self.current().map_or(u64::MAX, |e| e.id);
+        let layers = self.layers.with(window.layers());
+        let ranges = SunLayer::ALL.map(|l| layers.contains(l).then(|| range(l)).flatten());
+        let widest = ranges.into_iter().flatten().reduce(DepthRange::widest);
+        let fresh = widest.map_or(0.0, |w| w.near);
+        let mut draws: Vec<SunDraw> = Vec::new();
+        for (&(key, p), &wanted) in window.pages.iter().zip(&window.fill) {
+            let at = p as usize;
+            let (epoch, held) = self.nears[at];
+            let kept = if epoch == id {
+                self.holds[at].without(wanted)
+            } else {
+                SunLayers::NONE
+            };
+            let (near, fill) = if kept.is_empty() {
+                (fresh, wanted)
+            } else if widest.is_none_or(|w| w.near <= held) {
+                (held, wanted)
+            } else {
+                (fresh, wanted.with(kept))
+            };
+            // An empty layer's zeros stand whatever the plane.
+            let mut holds = kept;
+            for layer in fill.iter().filter(|&l| ranges[l as usize].is_some()) {
+                holds = holds.with(SunLayers::only(layer));
+            }
+            self.holds[at] = holds;
+            self.nears[at] = (id, near);
+            let draw = match draws
+                .iter()
+                .position(|d| d.near.to_bits() == near.to_bits())
+            {
+                Some(i) => &mut draws[i],
+                None => {
+                    draws.push(SunDraw {
+                        window: Window {
+                            level: window.level,
+                            origin: window.origin,
+                            pages: Vec::new(),
+                            fill: Vec::new(),
+                        },
+                        near,
+                        far: widest.map_or(near, |w| w.far.min(near)),
+                    });
+                    draws.last_mut().expect("just pushed")
+                }
+            };
+            draw.window.pages.push((key, p));
+            draw.window.fill.push(fill);
+        }
+        draws
     }
 
     /// The frame for the eye at `eye` ([`frame`]).
@@ -1609,6 +1861,7 @@ pub fn planned_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MAX_CHANGED_BOXES;
     use glam::DQuat;
 
     /// Volume `volume`, a ball of radius `radius` at `position`, turned
@@ -2595,5 +2848,276 @@ mod tests {
             .iter()
             .all(|(k, p)| expected.contains(k) && held.get(k) == Some(p)));
         assert!(!drawn.keys().any(|k| told(&pages, k)));
+    }
+
+    /// Plans until nothing is left to trace, returning what was filled.
+    fn drain(pages: &mut SunPages, frame: u64, settled: bool) -> Vec<(PageKey, SunLayers)> {
+        let mut filled = Vec::new();
+        loop {
+            let views = pages.plan(frame, settled);
+            if views.is_empty() {
+                return filled;
+            }
+            for v in &views {
+                assert_eq!(v.pages.len(), v.fill.len());
+                filled.extend(v.pages.iter().map(|p| p.0).zip(v.fill.iter().copied()));
+            }
+        }
+    }
+
+    const TERRAIN: SunLayers = SunLayers::only(SunLayer::Terrain);
+    const MESHES: SunLayers = SunLayers::only(SunLayer::Meshes);
+
+    /// Settled pages on the planet around `EYE`, terrain and meshes in them.
+    fn shared_pages() -> SunPages {
+        let mut pages = on_a_planet(0.1);
+        take(&mut pages, |r| r.add_filler(SunLayer::Meshes));
+        pages.begin(0, EYE, DVec3::new(0.3, 0.8, 0.4).normalize(), 0);
+        let filled = drain(&mut pages, 0, true);
+        assert!(!filled.is_empty());
+        assert!(filled.iter().all(|f| f.1 == TERRAIN.with(MESHES)));
+        pages
+    }
+
+    const EYE: DVec3 = DVec3::new(0.0, 1000.0, 0.0);
+
+    fn take(pages: &mut SunPages, report: impl FnOnce(&SunPageReports)) {
+        let reports = SunPageReports::default();
+        report(&reports);
+        let mut reported = Reported::default();
+        reports.take_into(&mut reported);
+        pages.take_reports(&reported);
+    }
+
+    fn cube(at: DVec3) -> [DVec3; 8] {
+        corners(at - DVec3::splat(0.5), at + DVec3::splat(0.5))
+    }
+
+    #[test]
+    fn a_filler_that_comes_fills_only_its_own_layer() {
+        let mut pages = on_a_planet(0.1);
+        pages.begin(0, EYE, DVec3::new(0.3, 0.8, 0.4).normalize(), 0);
+        let terrain = drain(&mut pages, 0, true);
+        assert!(terrain.iter().all(|f| f.1 == TERRAIN));
+        take(&mut pages, |r| r.add_filler(SunLayer::Meshes));
+        let meshes = drain(&mut pages, 0, false);
+        assert_eq!(meshes.len(), terrain.len());
+        assert!(meshes.iter().all(|f| f.1 == MESHES));
+    }
+
+    #[test]
+    fn a_moved_mesh_does_not_trace_terrain_again() {
+        let mut pages = shared_pages();
+        let under = EYE - DVec3::Y * 2.0;
+        take(&mut pages, |r| {
+            r.changed(SunLayer::Meshes, Some(0), Some(cube(under)), None)
+        });
+        let filled = drain(&mut pages, 0, true);
+        assert!(!filled.is_empty());
+        assert!(filled.iter().all(|f| f.1 == MESHES));
+        take(&mut pages, |r| {
+            r.changed(SunLayer::Terrain, Some(0), Some(cube(under)), None)
+        });
+        let filled = drain(&mut pages, 0, true);
+        assert!(!filled.is_empty());
+        assert!(filled.iter().all(|f| f.1 == TERRAIN));
+    }
+
+    #[test]
+    fn a_refined_cut_waits_while_a_mesh_moves() {
+        let mut pages = shared_pages();
+        let under = EYE - DVec3::Y * 2.0;
+        let refined = ChangedBox {
+            volume: Some(0),
+            corners: cube(under),
+            off: 0.0,
+        };
+        pages.invalidate(&[refined], Stale::Coarse);
+        take(&mut pages, |r| {
+            r.changed(SunLayer::Meshes, Some(0), None, Some(cube(under)))
+        });
+        let moving = pages.plan(0, false);
+        assert!(!moving.is_empty() && moving.iter().all(|v| v.layers() == MESHES));
+        // The terrain's refresh is still owed to the pages the mesh took.
+        let settled = drain(&mut pages, 0, true);
+        for &(key, _) in moving.iter().flat_map(|v| &v.pages) {
+            let terrain = |f: &(PageKey, SunLayers)| f.0 == key && f.1.contains(SunLayer::Terrain);
+            assert!(settled.iter().any(terrain), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn both_boxes_of_a_move_are_reported_and_not_what_lies_between() {
+        let reports = SunPageReports::default();
+        let (a, b) = (cube(DVec3::ZERO), cube(DVec3::X * 100.0));
+        reports.changed(SunLayer::Meshes, None, Some(a), Some(b));
+        reports
+            .clone()
+            .changed(SunLayer::Meshes, None, Some(a), Some(a));
+        let mut reported = Reported::default();
+        reports.take_into(&mut reported);
+        let boxes = &reported.layers[SunLayer::Meshes as usize].boxes;
+        let got: Vec<_> = boxes.iter().map(|b| b.corners).collect();
+        assert_eq!(got, [a, b, a]);
+        assert!(reported.layers[SunLayer::Terrain as usize].boxes.is_empty());
+    }
+
+    #[test]
+    fn too_many_boxes_merge_into_one_a_body_across_frames() {
+        let reports = SunPageReports::default();
+        let mut reported = Reported::default();
+        // Three frames' reports, gathered while the planner is busy.
+        for frame in 0..3 {
+            for i in 0..MAX_CHANGED_BOXES / 2 {
+                let at = DVec3::new((frame * 1000 + i) as f64, 0.0, 0.0);
+                reports.changed(SunLayer::Meshes, Some((i % 2) as u16), None, Some(cube(at)));
+            }
+            reports.take_into(&mut reported);
+        }
+        let meshes = &reported.layers[SunLayer::Meshes as usize];
+        assert!(!meshes.all);
+        assert_eq!(meshes.boxes.len(), 2);
+        let hi = meshes.boxes.iter().flat_map(|b| b.corners).map(|c| c.x);
+        let last = (2000 + MAX_CHANGED_BOXES / 2 - 1) as f64 + 0.5;
+        assert_eq!(hi.fold(f64::NEG_INFINITY, f64::max), last);
+        // More bodies than that: every page of the layer.
+        for body in 0..=MAX_CHANGED_BOXES {
+            reports.changed(SunLayer::Meshes, Some(body as u16), None, Some(cube(EYE)));
+        }
+        reports.take_into(&mut reported);
+        let meshes = &reported.layers[SunLayer::Meshes as usize];
+        assert!(meshes.all && meshes.boxes.is_empty());
+    }
+
+    #[test]
+    fn a_box_that_cannot_be_placed_fills_the_whole_layer_again() {
+        let mut nowhere = cube(EYE);
+        nowhere[3].y = f64::NAN;
+        for (body, corners) in [(Some(9), cube(EYE)), (Some(0), nowhere)] {
+            let mut pages = shared_pages();
+            let resident = pages.current().unwrap().resident.len();
+            take(&mut pages, |r| {
+                r.changed(SunLayer::Meshes, body, None, Some(corners))
+            });
+            let filled = drain(&mut pages, 0, true);
+            assert_eq!(filled.len(), resident);
+            assert!(filled.iter().all(|f| f.1 == MESHES));
+        }
+    }
+
+    /// A planner with `layers`, to record draws with.
+    fn recorder(layers: SunLayers) -> SunPlanner {
+        let mut planner = SunPlanner::spawn("test", 0.1);
+        planner.layers = layers;
+        planner
+    }
+
+    fn view(pages: &[(u16, SunLayers)]) -> Window {
+        Window {
+            level: 0,
+            origin: [0, 0],
+            pages: pages
+                .iter()
+                .map(|&(p, _)| {
+                    let page = [i32::from(p), 0];
+                    (PageKey { level: 0, page }, p)
+                })
+                .collect(),
+            fill: pages.iter().map(|p| p.1).collect(),
+        }
+    }
+
+    fn reaching(terrain: f64, meshes: f64) -> impl Fn(SunLayer) -> Option<DepthRange> {
+        move |layer| {
+            let near = match layer {
+                SunLayer::Terrain => terrain,
+                SunLayer::Meshes => meshes,
+            };
+            Some(DepthRange {
+                near,
+                far: -near / 10.0,
+            })
+        }
+    }
+
+    #[test]
+    fn the_near_plane_is_the_widest_of_every_filler() {
+        let both = TERRAIN.with(MESHES);
+        let mut planner = recorder(both);
+        let draws = planner.draws(&view(&[(0, both), (1, both)]), reaching(10.0, 80.0));
+        assert_eq!(draws.len(), 1);
+        assert_eq!((draws[0].near, draws[0].far), (80.0, -8.0));
+        assert_eq!(planner.nears[0].1, 80.0);
+    }
+
+    #[test]
+    fn a_layer_filled_alone_keeps_the_plane_until_a_caster_reaches_past_it() {
+        let both = TERRAIN.with(MESHES);
+        let mut planner = recorder(both);
+        planner.draws(&view(&[(0, both)]), reaching(50.0, 20.0));
+        planner.draws(&view(&[(1, both)]), reaching(30.0, 20.0));
+        // Lower casters: each page's terrain keeps its own plane.
+        let draws = planner.draws(&view(&[(0, MESHES), (1, MESHES)]), reaching(10.0, 25.0));
+        assert_eq!(
+            draws.iter().map(|d| d.near).collect::<Vec<_>>(),
+            [50.0, 30.0]
+        );
+        assert!(draws.iter().all(|d| d.window.fill == [MESHES]));
+        // A tall mesh: the plane rises, and the terrain is traced from it.
+        let draws = planner.draws(&view(&[(0, MESHES), (1, MESHES)]), reaching(10.0, 90.0));
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].near, 90.0);
+        assert_eq!(draws[0].window.fill, [both, both]);
+    }
+
+    #[test]
+    fn a_layer_with_nothing_over_the_page_holds_no_plane_down() {
+        let both = TERRAIN.with(MESHES);
+        let mut planner = recorder(both);
+        let meshes_only = |l: SunLayer| (l == SunLayer::Meshes).then(|| reaching(0.0, 5.0)(l))?;
+        planner.draws(&view(&[(0, both)]), meshes_only);
+        // The terrain's layer is empty there, so a taller mesh redraws the
+        // meshes alone.
+        let draws = planner.draws(&view(&[(0, MESHES)]), |l| {
+            (l == SunLayer::Meshes).then(|| reaching(0.0, 90.0)(l))?
+        });
+        assert_eq!(draws[0].near, 90.0);
+        assert_eq!(draws[0].window.fill, [MESHES]);
+    }
+
+    #[test]
+    fn a_level_without_terrain_is_planned_for_meshes() {
+        let mut planner = SunPlanner::spawn_without_terrain("test");
+        assert_eq!(planner.finest, MESH_FINEST_TEXEL);
+        let job = |frame, asked| PlanJob {
+            frame,
+            eye: DVec3::ZERO,
+            sun: DVec3::Y,
+            turn: TURN,
+            volumes: Vec::new(),
+            primary: 0,
+            settled: true,
+            asked,
+            changes: Vec::new(),
+            refined: Vec::new(),
+        };
+        planner.queue(job(0, Vec::new()));
+        let mut planned = planned_by(&mut planner);
+        let mut frame = 1;
+        while !planned.windows.is_empty() {
+            assert!(planned.windows.iter().all(|w| w.layers() == MESHES));
+            planner.queue(job(frame, Vec::new()));
+            planned = planned_by(&mut planner);
+            frame += 1;
+        }
+        // What a host reports reaches the next plan.
+        let under = cube(DVec3::ZERO);
+        planner
+            .reports
+            .changed(SunLayer::Meshes, None, Some(under), None);
+        planner.queue(job(frame, Vec::new()));
+        let planned = planned_by(&mut planner);
+        assert!(!planned.windows.is_empty());
+        assert!(planned.windows.iter().all(|w| w.layers() == MESHES));
     }
 }

@@ -8,16 +8,21 @@
 //! 2. [`SunPageManager::plan`] queues it and takes the plan made so far;
 //! 3. [`SunPageManager::place`], then the host draws each [`Window`] of the
 //!    [`SunFill`] into its physical pages of [`SunPageManager::atlas`] and
-//!    says how deep ([`SunPageManager::traced`]);
+//!    says how deep ([`SunPageManager::traced`]); where terrain and mesh
+//!    casters share the pages, [`SunPageManager::draws`] instead;
 //! 4. [`SunPageManager::upload`] records the table, near planes, frame and
 //!    this frame's request header;
 //! 5. after the submit, [`SunPageManager::submitted`].
+//!
+//! Any host, not only the manager's holder, reports casters that changed
+//! through [`SunPageManager::reports`].
 
 use crate::sun_pages::{Asking, EpochGrid, PagePose, PlanJob, SunPageStats, SunPlanner, Window};
 use crate::{
-    SunOcclusionRequestHeader, SUN_OCCLUSION_ATLAS_SIDE, SUN_OCCLUSION_FORMAT,
-    SUN_OCCLUSION_FRAME_BYTES, SUN_OCCLUSION_PAGES_BYTES, SUN_OCCLUSION_REQUEST_BYTES,
-    SUN_OCCLUSION_REQUEST_HEADER_BYTES, SUN_OCCLUSION_TABLE_WORDS,
+    DepthRange, SunDraw, SunLayer, SunOcclusionRequestHeader, SunPageReports,
+    SUN_OCCLUSION_ATLAS_SIDE, SUN_OCCLUSION_FORMAT, SUN_OCCLUSION_FRAME_BYTES,
+    SUN_OCCLUSION_PAGES_BYTES, SUN_OCCLUSION_REQUEST_BYTES, SUN_OCCLUSION_REQUEST_HEADER_BYTES,
+    SUN_OCCLUSION_TABLE_WORDS,
 };
 use glam::DVec3;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +73,16 @@ impl SunPageManager {
     /// finest texel a power of two near half of it): their GPU resources
     /// made and the planner's thread started.
     pub fn new(device: &wgpu::Device, owner: &'static str, voxel: f64) -> Self {
+        Self::with_planner(device, SunPlanner::spawn(owner, voxel))
+    }
+
+    /// The pages of a level without terrain: mesh casters alone fill them
+    /// ([`crate::MESH_FINEST_TEXEL`]).
+    pub fn new_without_terrain(device: &wgpu::Device, owner: &'static str) -> Self {
+        Self::with_planner(device, SunPlanner::spawn_without_terrain(owner))
+    }
+
+    fn with_planner(device: &wgpu::Device, planner: SunPlanner) -> Self {
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -134,7 +149,7 @@ impl SunPageManager {
                 })
                 .collect(),
             stamped: false,
-            planner: SunPlanner::spawn(owner, voxel),
+            planner,
         }
     }
 
@@ -200,6 +215,24 @@ impl SunPageManager {
     /// in the current epoch ([`EpochGrid::depth`]).
     pub fn traced(&mut self, window: &Window, near: f64) {
         self.planner.traced(window, near);
+    }
+
+    /// Where hosts report changed casters and new fillers; each job takes
+    /// what gathered.
+    pub fn reports(&self) -> SunPageReports {
+        self.planner.reports.clone()
+    }
+
+    /// [`Self::traced`] for pages several fillers share: the draws `window`
+    /// takes, given how far each filler's casters reach over it
+    /// ([`DepthRange`]). Each filler then fills its
+    /// [`Window::pages_for`] of each draw, from the draw's near plane.
+    pub fn draws(
+        &mut self,
+        window: &Window,
+        range: impl FnMut(SunLayer) -> Option<DepthRange>,
+    ) -> Vec<SunDraw> {
+        self.planner.draws(window, range)
     }
 
     /// Records into `encoder` the tables' rows of `fill`, the near planes,
