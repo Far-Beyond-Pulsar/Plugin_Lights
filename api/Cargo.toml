@@ -15,6 +15,10 @@ gpu = [
     "dep:helio-feature-api",
     "dep:helio-frame-api",
     "dep:helio-settings",
+    "dep:helio-tasks",
+    "dep:log",
+    "dep:glam",
+    "dep:rustc-hash",
     "dep:pulsar_scenedb",
     "dep:wgpu",
 ]
@@ -30,6 +34,12 @@ helio-feature-api = { workspace = true, optional = true }
 # The sun's transmittance and the sky the forward light function reads.
 helio-frame-api = { workspace = true, optional = true }
 helio-settings = { workspace = true, optional = true }
+# The sun pages planner: its thread runs on the host's task system.
+helio-tasks = { workspace = true, optional = true }
+glam = { workspace = true, optional = true }
+# Diagnostics: the host's logger, so no thread here waits on the output.
+log = { workspace = true, optional = true }
+rustc-hash = { version = "2.1", optional = true }
 pulsar_scenedb = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 helio-components = { workspace = true, optional = true }
@@ -39,6 +49,8 @@ pulsar_reflection = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The sun pages' sharing is tested on wgpu's no-op device.
+wgpu = { workspace = true, features = ["noop"] }
 naga = { version = "31", features = ["wgsl-in"] }
 glam = { workspace = true }
 # The closed form's fit (the frame's specular lobe, the table's layout).
