@@ -3,9 +3,10 @@
 //! each sits in the atlas, as another engine's virtual shadow maps keep a
 //! directional light's pages, planned on the CPU from the pages the frame's
 //! pixels asked for (read back a frame or two later; meanwhile a reader
-//! takes the nearest coarser level resident). Kind-agnostic: a host
-//! ([`SunPlanner`]) gives it requests and what changed, and fills the pages
-//! of each [`Window`] it plans, by tracing or by drawing casters into them.
+//! takes the nearest coarser level resident). Kind-agnostic: a host holds
+//! the page manager ([`crate::SunPageManager`]), which runs this planner;
+//! the host gives it what changed and fills the pages of each [`Window`] it
+//! plans, by tracing or by drawing casters into them.
 //!
 //! An epoch is the sun the pages were drawn for: their grid's axes (right
 //! and down across the sun, forward from it) and anchor (texels counted from
@@ -561,6 +562,15 @@ impl SunPages {
             i = j;
         }
         runs
+    }
+
+    /// Takes over from a planner that stopped: epoch ids go on from
+    /// `next_epoch` (requests still on their way back name the old ones), and
+    /// the first upload is the whole table (the GPU's still holds the old
+    /// entries, whose physical pages are given out again).
+    fn take_over(&mut self, next_epoch: u64) {
+        self.next_epoch = next_epoch;
+        self.dirty_rows = (0..self.table.len() / SUN_OCCLUSION_WINDOW as usize).collect();
     }
 
     /// The volumes placed as in `volumes`: each epoch goes where its own is
@@ -1297,7 +1307,7 @@ pub struct Planned {
 /// near plane, set where it records the trace ([`Self::traced`]).
 const MAX_SUN_PLANNER_RESTARTS: u32 = 3;
 
-pub struct SunPlanner {
+pub(crate) struct SunPlanner {
     pub finest: f64,
     /// Who the thread works for, and the finest detail it was made for
     /// ([`SunPages::new`]): a restart takes the same.
@@ -1311,6 +1321,9 @@ pub struct SunPlanner {
     restarts: u32,
     stopped: bool,
     next: Option<PlanJob>,
+    /// The id past every epoch of the plans taken: where a restarted
+    /// planner's ids go on from.
+    next_epoch: u64,
     /// The epochs of the plan taken last (current first).
     pub epochs: Vec<EpochGrid>,
     /// Each physical page's epoch and near plane, as last traced.
@@ -1326,9 +1339,12 @@ pub struct SunPlanner {
 }
 
 impl SunPlanner {
+    /// A planner's thread; `after`: the id to go on from where it takes
+    /// over from a stopped one.
     fn spawn_worker(
         owner: &'static str,
         voxel: f64,
+        after: Option<u64>,
     ) -> (
         f64,
         std::sync::mpsc::Sender<PlanJob>,
@@ -1336,7 +1352,10 @@ impl SunPlanner {
     ) {
         let (jobs, inbox) = std::sync::mpsc::channel::<PlanJob>();
         let (outbox, plans) = std::sync::mpsc::channel();
-        let pages = SunPages::new(voxel);
+        let mut pages = SunPages::new(voxel);
+        if let Some(next_epoch) = after {
+            pages.take_over(next_epoch);
+        }
         let finest = pages.finest;
         // Ends when the world drops its job sender.
         helio_tasks::spawn_service(
@@ -1380,7 +1399,7 @@ impl SunPlanner {
     /// `voxel` m (the finest texel a power of two near half of it), its
     /// thread started.
     pub fn spawn(owner: &'static str, voxel: f64) -> Self {
-        let (finest, jobs, plans) = Self::spawn_worker(owner, voxel);
+        let (finest, jobs, plans) = Self::spawn_worker(owner, voxel, None);
         Self {
             finest,
             owner,
@@ -1391,6 +1410,7 @@ impl SunPlanner {
             restarts: 0,
             stopped: false,
             next: None,
+            next_epoch: 0,
             epochs: Vec::new(),
             nears: vec![(u64::MAX, 0.0); SUN_OCCLUSION_PHYSICAL as usize],
             lod_bias: 0,
@@ -1408,10 +1428,17 @@ impl SunPlanner {
                 "{} error: the sun pages planner stopped; restarting ({}/{})",
                 self.owner, self.restarts, MAX_SUN_PLANNER_RESTARTS
             );
-            let (_, jobs, plans) = Self::spawn_worker(self.owner, self.voxel);
+            let (_, jobs, plans) =
+                Self::spawn_worker(self.owner, self.voxel, Some(self.next_epoch));
             self.jobs = jobs;
             self.plans = std::sync::Mutex::new(plans);
             self.nears.fill((u64::MAX, 0.0));
+            // The new planner has no pages: until its first plan, no
+            // reader is given an epoch (and so none reads the old table).
+            self.epochs.clear();
+            self.lod_bias = 0;
+            self.stats = SunPageStats::default();
+            self.planned_settled = false;
             if let Some(job) = pending.or_else(|| self.next.take()) {
                 if self.jobs.send(job).is_ok() {
                     self.in_flight = true;
@@ -1492,12 +1519,21 @@ impl SunPlanner {
         };
         self.in_flight = false;
         self.epochs.clone_from(&planned.epochs);
+        for e in &planned.epochs {
+            self.next_epoch = self.next_epoch.max(e.id + 1);
+        }
         self.lod_bias = planned.lod_bias;
         self.stats = planned.stats;
         self.planned_settled = planned.settled;
         self.spare.append(&mut planned.spent);
         if let Some(next) = self.next.take() {
+            let restarts = self.restarts;
             self.queue(next);
+            // The thread had stopped after sending this plan: its pages are
+            // the old planner's, which the new one knows nothing of.
+            if self.restarts != restarts {
+                return None;
+            }
         }
         Some(planned)
     }
@@ -1541,6 +1577,33 @@ impl SunPlanner {
     pub fn frame(&self, eye: DVec3) -> (SunOcclusionFrame, Vec<f32>) {
         frame(self.finest, &self.epochs, &self.nears, self.lod_bias, eye)
     }
+}
+
+/// The pages a planner for `voxel` m plans with the eye at `anchor` and then,
+/// for `frames` more, at `eye`, under a sun toward `sun` and no bodies: the
+/// epoch's grid, the frame a reader is given, and the pages. For tests of what
+/// must agree with the planner (the caster lists); it holds no map and starts
+/// no thread.
+#[doc(hidden)]
+pub fn planned_pages(
+    voxel: f64,
+    sun: DVec3,
+    anchor: DVec3,
+    eye: DVec3,
+    frames: u64,
+) -> (EpochGrid, SunOcclusionFrame, Vec<PageKey>) {
+    let mut pages = SunPages::new(voxel);
+    let mut planned = Vec::new();
+    for at in 0..=frames {
+        pages.begin(at, if at == 0 { anchor } else { eye }, sun, 0);
+        for window in pages.plan(at, true) {
+            planned.extend(window.pages.iter().map(|p| p.0));
+        }
+    }
+    let epochs: Vec<EpochGrid> = pages.epochs.iter().map(|e| e.grid).collect();
+    let nears = vec![(u64::MAX, 0.0); SUN_OCCLUSION_PHYSICAL as usize];
+    let (frame, _) = frame(pages.finest, &epochs, &nears, pages.lod_bias, eye);
+    (epochs[0], frame, planned)
 }
 
 #[cfg(test)]
@@ -2223,16 +2286,200 @@ mod tests {
         }));
     }
 
+    /// [`a_terrain_is_planned_as_before_the_move`]'s digest.
+    const TERRAIN_FLIGHT: u64 = 0xc9af_a786_2332_4d97;
+
+    /// The next plan of `thread`, waited for.
+    fn planned_by(thread: &mut SunPlanner) -> Planned {
+        loop {
+            if let Some(planned) = thread.try_take() {
+                return planned;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Frame `frame` of a flight over a planet with chunks dug and refined
+    /// under it and the sun turning, `asking` the pages the frame before
+    /// asked for. (No sines: the same numbers on every machine.)
+    fn flight(frame: u64, asking: Option<Asking>) -> PlanJob {
+        let eye = flight_eye(frame);
+        let mut words = vec![0u32; LEVELS * (WINDOW * WINDOW) as usize / 32];
+        for level in [0usize, 2, 5, 9] {
+            for d in -6i32..=6 {
+                let bit = level * (WINDOW * WINDOW) as usize
+                    + ((WINDOW / 2 + d) * WINDOW + WINDOW / 2 + d / 2) as usize;
+                words[bit / 32] |= 1 << (bit % 32);
+            }
+        }
+        let under = eye - DVec3::Y * 2.0;
+        let changed = |half: f64, off: f64| ChangedBox {
+            volume: Some(0),
+            corners: corners(under - DVec3::splat(half), under + DVec3::splat(half)),
+            off,
+        };
+        PlanJob {
+            frame,
+            eye,
+            sun: DVec3::new(0.3 + frame as f64 * 5e-5, 0.8, 0.4).normalize(),
+            turn: TURN,
+            volumes: vec![ball(0, 1000.0, DVec3::ZERO, 0.0)],
+            primary: 0,
+            settled: frame % 100 > 60,
+            asked: asking.into_iter().map(|a| (a, words.clone())).collect(),
+            changes: if frame % 7 == 0 {
+                vec![changed(1.5, f64::INFINITY)]
+            } else {
+                Vec::new()
+            },
+            refined: if frame % 3 == 0 {
+                vec![changed(10.0, 0.2)]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn flight_eye(frame: u64) -> DVec3 {
+        DVec3::new(frame as f64 * 0.7, 1002.0, frame as f64 * 0.3)
+    }
+
+    /// A terrain alone gets the pages it got while the planner was the voxel
+    /// plugin's: the same views, pages, physical pages, table rows and
+    /// epochs, frame for frame. (The digest was taken from that planner,
+    /// Plugin_Voxel 7ee24e0, over this flight.)
+    #[test]
+    fn a_terrain_is_planned_as_before_the_move() {
+        let mut thread = SunPlanner::spawn("test", 0.1);
+        let mut digest = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            for b in v.to_le_bytes() {
+                digest = (digest ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        let (mut asking, mut traced, mut last_epoch) = (None, 0, 0);
+        for frame in 0..600u64 {
+            thread.queue(flight(frame, asking));
+            let planned = planned_by(&mut thread);
+            mix(planned.windows.len() as u64);
+            for w in &planned.windows {
+                mix(u64::from(w.level));
+                mix(w.origin[0] as u64);
+                mix(w.origin[1] as u64);
+                for (key, physical) in &w.pages {
+                    mix(u64::from(key.level));
+                    mix(key.page[0] as u64);
+                    mix(key.page[1] as u64);
+                    mix(u64::from(*physical));
+                }
+                traced += w.pages.len();
+                thread.traced(w, 500.0);
+            }
+            for (from, words) in &planned.rows {
+                mix(*from as u64);
+                words.iter().for_each(|&w| mix(u64::from(w)));
+            }
+            for e in &planned.epochs {
+                mix(e.id);
+                mix(e.slot as u64);
+                last_epoch = last_epoch.max(e.id);
+            }
+            mix(u64::from(planned.lod_bias));
+            asking = Some(Asking {
+                epoch: thread.current().unwrap().id,
+                frame,
+                eye_pages: thread.eye_pages(flight_eye(frame)),
+            });
+        }
+        // The flight does what it is for: pages drawn, the sun handed on.
+        assert!(traced > 1000 && last_epoch > 5, "{traced} {last_epoch}");
+        assert_eq!(digest, TERRAIN_FLIGHT, "{digest:#x}");
+    }
+
+    /// The table a GPU would hold after uploading `rows` over `gpu`.
+    fn upload(gpu: &mut [u32], rows: &[(usize, Vec<u32>)]) {
+        for (from, words) in rows {
+            gpu[*from..from + words.len()].copy_from_slice(words);
+        }
+    }
+
+    /// A planner started again owns none of the old one's pages: until its
+    /// first plan readers get no epoch, that plan writes the whole table (the
+    /// GPU's old entries name physical pages now given out again), and its
+    /// epochs' ids come after the old ones (requests on their way back name
+    /// those).
+    #[test]
+    fn a_restarted_planner_replaces_the_whole_table() {
+        let mut thread = SunPlanner::spawn("test", 0.1);
+        let mut gpu = vec![0u32; SUN_OCCLUSION_TABLE_WORDS as usize];
+        let (mut asking, mut old_id) = (None, 0);
+        for frame in 0..200u64 {
+            thread.queue(flight(frame, asking));
+            let planned = planned_by(&mut thread);
+            upload(&mut gpu, &planned.rows);
+            old_id = planned.epochs.iter().map(|e| e.id).fold(old_id, u64::max);
+            asking = Some(Asking {
+                epoch: thread.current().unwrap().id,
+                frame,
+                eye_pages: thread.eye_pages(flight_eye(frame)),
+            });
+        }
+        assert!(old_id > 0 && gpu.iter().any(|&w| w != 0));
+
+        thread.handle_disconnect(None);
+        let (none, _) = thread.frame(flight_eye(200));
+        assert!(none.epochs.iter().all(|e| e.right[3] == 0.0));
+
+        thread.queue(flight(200, asking));
+        let planned = planned_by(&mut thread);
+        upload(&mut gpu, &planned.rows);
+        let mut new = SunPages::new(0.1);
+        let job = flight(200, None);
+        new.place(&job.volumes);
+        new.begin(job.frame, job.eye, job.sun, job.primary);
+        new.plan(job.frame, job.settled);
+        assert!(gpu == new.table, "old entries are left in the table");
+        assert!(planned.epochs.iter().all(|e| e.id > old_id));
+    }
+
+    /// The thread stops after sending a plan, found out while handing it the
+    /// next job: that plan is the old planner's, and is not taken.
+    #[test]
+    fn the_last_plan_of_a_stopped_planner_is_dropped() {
+        let mut thread = SunPlanner::spawn("test", 0.1);
+        thread.queue(flight(0, None));
+        thread.queue(flight(1, None));
+        // The thread ends once it has sent the plan of the job it has.
+        thread.jobs = std::sync::mpsc::channel().0;
+        while thread.restarts == 0 {
+            assert!(thread.try_take().is_none());
+            std::thread::yield_now();
+        }
+        assert!(thread.current().is_none());
+        // The next is the new planner's: one epoch, past the dropped plan's.
+        let ids: Vec<u64> = planned_by(&mut thread)
+            .epochs
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(ids, [1]);
+    }
+
     /// A planner whose thread is started again plans at the same texel size.
     #[test]
     fn a_restarted_planner_keeps_its_texels() {
         let mut thread = SunPlanner::spawn("test", 0.1);
         thread.handle_disconnect(None);
         let mut local = SunPages::new(0.1);
+        // (The first upload after a restart is the whole table.)
+        let mut gpu = vec![0u32; SUN_OCCLUSION_TABLE_WORDS as usize];
         // The eye away from the anchor the second frame: which pages surround
         // it then depends on the texel size.
-        for frame in 0..2u64 {
-            let eye = DVec3::new(frame as f64 * 100.0, 2.0, 0.0);
+        // (Enough frames that the fine levels are planned: 100 m from the
+        // anchor is the same page of a coarse level at either texel size, and
+        // two plans reach only the two coarsest.)
+        for frame in 0..48u64 {
+            let eye = DVec3::new(if frame == 0 { 0.0 } else { 100.0 }, 2.0, 0.0);
             thread.queue(PlanJob {
                 frame,
                 eye,
@@ -2253,7 +2500,100 @@ mod tests {
             };
             local.begin(frame, eye, DVec3::Y, 0);
             local.plan(frame, true);
-            assert_eq!(planned.rows, local.take_rows(), "frame {frame}");
+            upload(&mut gpu, &planned.rows);
+            assert!(gpu == local.table, "frame {frame}");
         }
+    }
+
+    /// The corners' extent across the sun (m from the anchor, along right
+    /// and down), as [`SunPages::invalidate`] takes a box.
+    fn extent(e: &EpochGrid, b: &ChangedBox) -> [[f64; 2]; 2] {
+        let across = b.corners.map(|c| e.across(c));
+        let along =
+            |i: usize, f: fn(f64, f64) -> f64| across.iter().map(|a| a[i]).reduce(f).unwrap();
+        [
+            [along(0, f64::min), along(1, f64::min)],
+            [along(0, f64::max), along(1, f64::max)],
+        ]
+    }
+
+    /// A moved mesh caster is two boxes of the world's frame, where it was
+    /// and where it is: the pages under either are drawn again, in their
+    /// physical pages, and no others.
+    #[test]
+    fn a_caster_that_moves_redraws_the_pages_where_it_was_and_is() {
+        let mut pages = SunPages::new(0.1);
+        let eye = DVec3::new(0.0, 2.0, 0.0);
+        pages.begin(0, eye, DVec3::Y, 0);
+        let (right, asking) = {
+            let e = pages.current().unwrap();
+            let asking = Asking {
+                epoch: e.id,
+                frame: 0,
+                eye_pages: pages.eye_pages(eye),
+            };
+            (e.axes[0], asking)
+        };
+        // Level 0 pages (2 m here) 30 m to each side of the eye.
+        let mut words = vec![0u32; LEVELS * (WINDOW * WINDOW) as usize / 32];
+        for dx in [-15i32, 15] {
+            let bit = (WINDOW / 2 * WINDOW + WINDOW / 2 + dx) as usize;
+            words[bit / 32] |= 1 << (bit % 32);
+        }
+        pages.asked(&asking, &words);
+        settle(&mut pages, 0);
+
+        let caster = |at: DVec3| ChangedBox {
+            volume: None,
+            corners: corners(at - DVec3::splat(0.5), at + DVec3::splat(0.5)),
+            off: f64::INFINITY,
+        };
+        let moved = [caster(eye), caster(eye + right * 30.0)];
+        let e = pages.current().unwrap();
+        let under = |k: &PageKey| {
+            let m = texel(pages.finest, usize::from(k.level)) * f64::from(PAGE);
+            moved.iter().any(|b| {
+                let [lo, hi] = extent(e, b);
+                (0..2).all(|i| {
+                    ((lo[i] / m).floor() as i32..=(hi[i] / m).floor() as i32).contains(&k.page[i])
+                })
+            })
+        };
+        let expected: FxHashSet<PageKey> = e.resident.keys().copied().filter(under).collect();
+        let held = e.resident.clone();
+        let there = PageKey {
+            level: 0,
+            page: [15, 0],
+        };
+        let elsewhere = PageKey {
+            level: 0,
+            page: [-15, 0],
+        };
+        assert!(expected.contains(&there) && !expected.contains(&elsewhere));
+        assert!(held.contains_key(&elsewhere));
+
+        pages.invalidate(&moved, Stale::Changed);
+        assert_eq!(changed(&pages), expected);
+        // Readers are told which, until they are drawn.
+        let told = |pages: &SunPages, k: &PageKey| {
+            let slot = pages.current().unwrap().slot;
+            let entry = pages.table[sun_occlusion_table_index(slot, usize::from(k.level), k.page)];
+            entry & SUN_OCCLUSION_CHANGED != 0
+        };
+        assert!(held.keys().all(|k| told(&pages, k) == expected.contains(k)));
+
+        let mut drawn = FxHashMap::default();
+        loop {
+            let windows = pages.plan(0, true);
+            if windows.is_empty() {
+                break;
+            }
+            drawn.extend(windows.into_iter().flat_map(|w| w.pages));
+        }
+        assert!(drawn.contains_key(&there) && !drawn.contains_key(&elsewhere));
+        assert!(drawn
+            .iter()
+            .all(|(k, p)| expected.contains(k) && held.get(k) == Some(p)));
+        assert!(!drawn.keys().any(|k| told(&pages, k)));
     }
 }

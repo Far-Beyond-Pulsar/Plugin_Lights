@@ -268,4 +268,41 @@ mod tests {
         assert!(lists.casters(0).is_empty());
         assert_eq!(lists.dropped, 0);
     }
+
+    /// The pages the planner allocates and the pages a caster is listed in
+    /// count from the same anchor, with the eye wherever it has gone since.
+    #[test]
+    fn casters_are_listed_in_the_pages_the_planner_allocates() {
+        use glam::DVec3;
+        use helio_light_api::sun_pages::{planned_pages, texel};
+
+        let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
+        let anchor = DVec3::new(0.0, 2.0, 0.0);
+        let eye = anchor + DVec3::new(37.3137, 0.0, -11.7071);
+        // The eye at the anchor first, then moved on: its pages there.
+        let (grid, frame, pages) = planned_pages(0.1, sun, anchor, eye, 47);
+        assert!(pages.len() > SUN_OCCLUSION_LEVELS);
+
+        let at = eye + DVec3::new(0.7719, -1.0, 0.4133);
+        let radius = 0.6f64;
+        let caster = caster((at - eye).as_vec3().to_array(), radius as f32);
+        let lists = cull_pages(&frame, &pages, &[caster], usize::MAX);
+        let across = grid.across(at);
+        let mut listed = 0;
+        for (i, key) in pages.iter().enumerate() {
+            let texel = texel(f64::from(frame.info[0]), usize::from(key.level));
+            let under = (0..2).all(|k| {
+                let page = |t: f64| t.floor() as i64 >> SUN_OCCLUSION_PAGE.trailing_zeros();
+                let first = page((across[k] - radius) / texel - 1.0);
+                let last = page((across[k] + radius) / texel + 1.0);
+                (first..=last).contains(&i64::from(key.page[k]))
+            });
+            // A page planned twice lists its casters at its first entry.
+            if pages.iter().position(|p| p == key) == Some(i) {
+                assert_eq!(!lists.casters(i).is_empty(), under, "{key:?}");
+                listed += usize::from(under);
+            }
+        }
+        assert!(listed > 0);
+    }
 }
