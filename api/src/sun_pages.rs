@@ -3,9 +3,9 @@
 //! each sits in the atlas, as another engine's virtual shadow maps keep a
 //! directional light's pages, planned on the CPU from the pages the frame's
 //! pixels asked for (read back a frame or two later; meanwhile a reader
-//! takes the nearest coarser level resident). Kind-agnostic: a host holds
-//! the page manager ([`crate::SunPageManager`]), which runs this planner;
-//! the host gives it what changed and fills the pages of each [`Window`] it
+//! takes the nearest coarser level resident). Kind-agnostic: the page
+//! manager ([`crate::SunPageManager`]) runs this planner; a host that holds
+//! the pages ([`crate::SunPages`]) gives it what changed and fills the pages of each [`Window`] it
 //! plans, by tracing or by drawing casters into them.
 //!
 //! Where terrain and mesh casters share the pages, each fills a layer of its
@@ -1541,6 +1541,8 @@ pub(crate) struct SunPlanner {
     /// ([`SunPages::new`]): a restart takes the same.
     owner: &'static str,
     voxel: f64,
+    /// Whether `voxel` is terrain's (else the mesh casters' default).
+    terrain: bool,
     jobs: std::sync::mpsc::Sender<Work>,
     plans: std::sync::Mutex<std::sync::mpsc::Receiver<Planned>>,
     /// Whether a job is on the thread (its plan not taken yet), and the
@@ -1656,6 +1658,7 @@ impl SunPlanner {
             finest,
             owner,
             voxel,
+            terrain: layers.contains(SunLayer::Terrain),
             jobs,
             plans: std::sync::Mutex::new(plans),
             in_flight: false,
@@ -1683,18 +1686,7 @@ impl SunPlanner {
                 "{} error: the sun pages planner stopped; restarting ({}/{})",
                 self.owner, self.restarts, MAX_SUN_PLANNER_RESTARTS
             );
-            let (_, jobs, plans) =
-                Self::spawn_worker(self.owner, self.voxel, Some(self.next_epoch), self.layers);
-            self.jobs = jobs;
-            self.plans = std::sync::Mutex::new(plans);
-            self.nears.fill((u64::MAX, 0.0));
-            self.holds.fill(SunLayers::NONE);
-            // The new planner has no pages: until its first plan, no
-            // reader is given an epoch (and so none reads the old table).
-            self.epochs.clear();
-            self.lod_bias = 0;
-            self.stats = SunPageStats::default();
-            self.planned_settled = false;
+            self.start_over();
             if let Some(work) = pending.or_else(|| self.next.take()) {
                 if self.jobs.send(work).is_ok() {
                     self.in_flight = true;
@@ -1714,6 +1706,42 @@ impl SunPlanner {
                 self.owner
             );
         }
+    }
+
+    /// A new thread planning from nothing, its ids going on from the plans
+    /// taken. Until its first plan, no reader is given an epoch (and so none
+    /// reads the old table), and that plan's rows are the whole table.
+    fn start_over(&mut self) {
+        let (finest, jobs, plans) =
+            Self::spawn_worker(self.owner, self.voxel, Some(self.next_epoch), self.layers);
+        self.finest = finest;
+        self.jobs = jobs;
+        self.plans = std::sync::Mutex::new(plans);
+        self.in_flight = false;
+        self.nears.fill((u64::MAX, 0.0));
+        self.holds.fill(SunLayers::NONE);
+        self.epochs.clear();
+        self.lod_bias = 0;
+        self.stats = SunPageStats::default();
+        self.planned_settled = false;
+    }
+
+    /// Terrain whose finest detail is `voxel` m comes to pages made without
+    /// terrain: they are planned again from nothing at its texels, what
+    /// hosts reported and what waits for a plan kept. Returns false, having
+    /// done nothing, where terrain made them.
+    pub fn take_terrain(&mut self, voxel: f64) -> bool {
+        if self.terrain {
+            return false;
+        }
+        self.terrain = true;
+        self.voxel = voxel;
+        self.layers = self.layers.with(SunLayers::only(SunLayer::Terrain));
+        self.start_over();
+        if let Some(next) = self.next.take() {
+            self.send_or_keep(next);
+        }
+        true
     }
 
     /// A frame's inputs for the next plan: on the planner's thread at once
@@ -2958,6 +2986,49 @@ mod tests {
             .map(|e| e.id)
             .collect();
         assert_eq!(ids, [1]);
+    }
+
+    /// Terrain coming to pages made for mesh casters plans them again from
+    /// nothing at its own texels, with the job that was waiting; terrain's
+    /// pages keep theirs.
+    #[test]
+    fn terrain_takes_over_a_planner_made_for_meshes() {
+        let mut thread = SunPlanner::spawn_without_terrain("test");
+        let mut gpu = vec![0u32; SUN_OCCLUSION_TABLE_WORDS as usize];
+        let mut old_id = 0;
+        for frame in 0..200u64 {
+            thread.queue(flight(frame, None));
+            let planned = planned_by(&mut thread);
+            upload(&mut gpu, &planned.rows);
+            old_id = planned.epochs.iter().map(|e| e.id).fold(old_id, u64::max);
+        }
+        assert!(gpu.iter().any(|&w| w != 0));
+
+        // One job on the thread, one waiting.
+        thread.queue(flight(200, None));
+        thread.queue(flight(201, None));
+        assert!(thread.take_terrain(0.1));
+        assert!(thread.current().is_none(), "the meshes' epochs are gone");
+        assert_eq!(thread.finest, SunPages::new(0.1).finest);
+
+        let planned = planned_by(&mut thread);
+        upload(&mut gpu, &planned.rows);
+        let mut new = SunPages::new(0.1);
+        new.layers = TERRAIN.with(MESHES);
+        let job = flight(201, None);
+        new.place(&job.volumes);
+        new.begin(job.frame, job.eye, job.sun, job.primary);
+        new.plan(job.frame, job.settled);
+        assert!(gpu == new.table, "old entries are left in the table");
+        assert!(planned.epochs.iter().all(|e| e.id > old_id));
+        assert!(!planned.windows.is_empty());
+        assert!(planned
+            .windows
+            .iter()
+            .all(|w| w.layers() == TERRAIN.with(MESHES)));
+
+        assert!(!thread.take_terrain(1.0));
+        assert_eq!(thread.finest, SunPages::new(0.1).finest);
     }
 
     /// A planner whose thread is started again plans at the same texel size.
