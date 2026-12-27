@@ -502,7 +502,7 @@ impl std::ops::Deref for Epoch {
 
 /// A physical page: the epoch and page it holds, the last frame it was
 /// asked for, and whether each layer of it is filled again ([`Stale`]).
-/// (Its near plane is the render thread's: [`SunPlanner::traced`].)
+/// (Its near plane is the render thread's: [`SunPlanner::draws`].)
 #[derive(Clone, Copy)]
 struct Physical {
     owner: Option<(u64, PageKey)>,
@@ -1060,6 +1060,14 @@ impl SunPages {
 
     /// Takes what hosts reported ([`SunPageReports`]), the volumes placed.
     fn take_reports(&mut self, reported: &Reported) {
+        // A layer gone wants nothing filled: left stale, its pages would be
+        // asked for again and again with no one to fill them.
+        for layer in reported.left.iter() {
+            self.layers = self.layers.without(SunLayers::only(layer));
+            for p in &mut self.physical {
+                *p.layer(layer) = Stale::No;
+            }
+        }
         for layer in reported.joined.iter() {
             self.layers = self.layers.with(SunLayers::only(layer));
             self.invalidate_all(layer);
@@ -1526,7 +1534,7 @@ pub struct Planned {
 /// frame takes it; it sees each frame's requests a frame (or more) later,
 /// which the requests' own latency (read back a frame or two late) already
 /// covers. The render thread keeps what only it knows: each physical page's
-/// near plane, set where it records the trace ([`Self::traced`]).
+/// near plane, set where it asks for the draws ([`Self::draws`]).
 const MAX_SUN_PLANNER_RESTARTS: u32 = 3;
 
 /// A plan's inputs: the host's job and what was reported since the last.
@@ -1744,6 +1752,31 @@ impl SunPlanner {
         true
     }
 
+    /// The last filler of `layer` has gone.
+    ///
+    /// Without terrain the pages are planned again from nothing, as they are
+    /// when it comes ([`Self::take_terrain`]): their epochs are fixed to its
+    /// bodies, which nobody places any more (each plan would find them gone
+    /// and fill every page again), and their texels are sized for its voxels.
+    /// What waits for a plan is dropped with them: it names those bodies.
+    pub fn remove_filler(&mut self, layer: SunLayer) {
+        self.layers = self.layers.without(SunLayers::only(layer));
+        if layer == SunLayer::Terrain && self.terrain {
+            // The new planner starts without it. Nothing said of it before
+            // may reach that planner, nor one terrain comes back to.
+            self.reports.forget(layer);
+            self.terrain = false;
+            self.voxel = MESH_FINEST_TEXEL * 2.0;
+            self.next = None;
+            self.start_over();
+        } else {
+            self.reports.remove_filler(layer);
+            for held in &mut self.holds {
+                *held = held.without(SunLayers::only(layer));
+            }
+        }
+    }
+
     /// A frame's inputs for the next plan: on the planner's thread at once
     /// when it is free, else with the frames' after it when it is (their
     /// requests and boxes together, the latest frame's eye, sun, volumes and
@@ -1771,7 +1804,7 @@ impl SunPlanner {
             None => (job, Reported::default()),
         };
         self.reports.take_into(&mut reported);
-        self.layers = self.layers.with(reported.joined);
+        self.layers = self.layers.without(reported.left).with(reported.joined);
         self.send_or_keep(Work { job, reported });
     }
 
@@ -1860,6 +1893,7 @@ impl SunPlanner {
 
     /// `window`'s pages traced this frame through a near plane `near`
     /// deep in the current epoch ([`EpochGrid::depth`]).
+    #[cfg(test)]
     pub fn traced(&mut self, window: &Window, near: f64) {
         let id = self.current().map_or(u64::MAX, |e| e.id);
         for (&(_, p), &fill) in window.pages.iter().zip(&window.fill) {
@@ -1874,8 +1908,8 @@ impl SunPlanner {
         }
     }
 
-    /// [`Self::traced`] where several fillers share the pages: `range` says
-    /// how far each one's casters reach over `window` (none: it has none
+    /// Records `window`'s pages as filled this frame: `range` says how far
+    /// each filler's casters reach over `window` (none: it has none
     /// there), and the window comes back as the draws to make, each with the
     /// near plane its pages are recorded with. A new plane is the widest of
     /// every filler's. A page filled a layer alone keeps the plane its other

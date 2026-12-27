@@ -164,6 +164,9 @@ impl LayerChanges {
 pub(crate) struct Reported {
     /// Fillers that have come and hold nothing yet.
     pub joined: SunLayers,
+    /// Layers whose last filler has gone. Taken before `joined`: a layer in
+    /// both went and came back.
+    pub left: SunLayers,
     /// By [`SunLayer`].
     pub layers: [LayerChanges; 2],
 }
@@ -184,6 +187,21 @@ impl SunPageReports {
     pub fn add_filler(&self, layer: SunLayer) {
         let mut r = self.reported();
         r.joined = r.joined.with(SunLayers::only(layer));
+    }
+
+    /// The last filler of `layer` has gone: no page is to be filled with its
+    /// casters.
+    pub(crate) fn remove_filler(&self, layer: SunLayer) {
+        let mut r = self.reported();
+        r.left = r.left.with(SunLayers::only(layer));
+        r.joined = r.joined.without(SunLayers::only(layer));
+    }
+
+    /// Drops what waits to be said of who fills `layer`.
+    pub(crate) fn forget(&self, layer: SunLayer) {
+        let mut r = self.reported();
+        r.left = r.left.without(SunLayers::only(layer));
+        r.joined = r.joined.without(SunLayers::only(layer));
     }
 
     /// Casters of `layer` changed: they were inside the box `old` and are
@@ -211,7 +229,8 @@ impl SunPageReports {
     /// Moves what was reported into `into`, within the same bounds.
     pub(crate) fn take_into(&self, into: &mut Reported) {
         let taken = std::mem::take(&mut *self.reported());
-        into.joined = into.joined.with(taken.joined);
+        into.left = into.left.with(taken.left);
+        into.joined = into.joined.without(taken.left).with(taken.joined);
         for (to, from) in into.layers.iter_mut().zip(taken.layers) {
             to.absorb(from);
         }
