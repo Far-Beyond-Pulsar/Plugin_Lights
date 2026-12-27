@@ -7,6 +7,7 @@
 //! The cost follows the casters and, for each, the smaller of the pages it
 //! covers and the pages asked for at that level; never pages times casters.
 
+use helio_light_api::sun_pages::PageKey;
 use helio_light_api::{
     SunOcclusionFrame, SUN_OCCLUSION_LEVELS, SUN_OCCLUSION_PAGE, SUN_OCCLUSION_WINDOW,
 };
@@ -17,14 +18,6 @@ use std::collections::HashMap;
 pub struct PageCaster {
     pub centre: [f32; 3],
     pub radius: f32,
-}
-
-/// A page of the current epoch: its level, and its coordinates in that
-/// level's grid (as `sun_occlusion_table_index` takes them).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SunPage {
-    pub level: usize,
-    pub page: [i32; 2],
 }
 
 /// The casters of each requested page: page `i`'s are
@@ -98,16 +91,17 @@ pub fn pages_of(
 /// twice gets its casters at its first entry.
 pub fn cull_pages(
     frame: &SunOcclusionFrame,
-    pages: &[SunPage],
+    pages: &[PageKey],
     casters: &[PageCaster],
     cap: usize,
 ) -> PageCasterLists {
     let mut slots = HashMap::with_capacity(pages.len());
     let mut by_level: [Vec<usize>; SUN_OCCLUSION_LEVELS] = std::array::from_fn(|_| Vec::new());
     for (i, page) in pages.iter().enumerate() {
-        if page.level < SUN_OCCLUSION_LEVELS && !slots.contains_key(page) {
+        let level = usize::from(page.level);
+        if level < SUN_OCCLUSION_LEVELS && !slots.contains_key(page) {
             slots.insert(*page, i);
-            by_level[page.level].push(i);
+            by_level[level].push(i);
         }
     }
     let visit = |caster: &PageCaster, found: &mut dyn FnMut(usize)| {
@@ -121,7 +115,10 @@ pub fn cull_pages(
             let area = (hi[0] - lo[0] + 1) as usize * (hi[1] - lo[1] + 1) as usize;
             if area <= asked.len() {
                 for page in pages_in(rect) {
-                    if let Some(&i) = slots.get(&SunPage { level, page }) {
+                    if let Some(&i) = slots.get(&PageKey {
+                        level: level as u8,
+                        page,
+                    }) {
                         found(i);
                     }
                 }
@@ -190,8 +187,8 @@ mod tests {
         PageCaster { centre, radius }
     }
 
-    fn page(x: i32, y: i32) -> SunPage {
-        SunPage {
+    fn page(x: i32, y: i32) -> PageKey {
+        PageKey {
             level: 0,
             page: [x, y],
         }
