@@ -1,8 +1,10 @@
 //! The one owner of the sun's paged shadow map ([`crate::sun_occlusion`]):
 //! the planner's thread ([`crate::sun_pages`]), the atlas of physical pages,
 //! the page table and near planes with their upload, the epochs' frame, and
-//! the pages readers asked for on their way back. A host fills the pages it
-//! is given; it plans none. Each frame, in this order:
+//! the pages readers asked for on their way back. A filler takes it from its
+//! graph's slot ([`crate::SunPagesSlot`]), so there is one however many fill
+//! it, and fills the pages it is given; it plans none. Each frame, in this
+//! order:
 //!
 //! 1. [`SunPageManager::read_requests`] into a [`PlanJob`] with what changed;
 //! 2. [`SunPageManager::plan`] queues it and takes the plan made so far;
@@ -14,7 +16,7 @@
 //!    this frame's request header;
 //! 5. after the submit, [`SunPageManager::submitted`].
 //!
-//! Any host, not only the manager's holder, reports casters that changed
+//! Any host, not only the pages' holders, reports casters that changed
 //! through [`SunPageManager::reports`].
 
 use crate::sun_pages::{Asking, EpochGrid, PagePose, PlanJob, SunPageStats, SunPlanner, Window};
@@ -56,13 +58,47 @@ pub struct SunFill {
     pub planner_parts: Option<[f64; 3]>,
 }
 
-pub struct SunPageManager {
-    planner: SunPlanner,
+/// The pages' GPU resources, the same ones for the manager's life.
+#[derive(Clone)]
+pub struct SunPageResources {
     atlas: wgpu::Texture,
     atlas_view: wgpu::TextureView,
     pages: wgpu::Buffer,
     frame: wgpu::Buffer,
     requests: wgpu::Buffer,
+}
+
+impl SunPageResources {
+    /// The atlas of physical pages ([`crate::SUN_OCCLUSION_MAPS`]): what a
+    /// filler fills.
+    pub fn atlas(&self) -> &wgpu::Texture {
+        &self.atlas
+    }
+
+    pub fn atlas_view(&self) -> &wgpu::TextureView {
+        &self.atlas_view
+    }
+
+    /// The page tables, then the near planes
+    /// ([`crate::SUN_OCCLUSION_PAGES`]).
+    pub fn pages_buffer(&self) -> &wgpu::Buffer {
+        &self.pages
+    }
+
+    /// The epochs' frame ([`crate::SUN_OCCLUSION_FRAME`]).
+    pub fn frame_buffer(&self) -> &wgpu::Buffer {
+        &self.frame
+    }
+
+    /// The pages readers ask for (`sun_occlusion_requests.wgsl`).
+    pub fn requests_buffer(&self) -> &wgpu::Buffer {
+        &self.requests
+    }
+}
+
+pub struct SunPageManager {
+    planner: SunPlanner,
+    resources: SunPageResources,
     readbacks: Vec<Readback>,
     /// Whether `requests`'s header currently carries a live epoch/window.
     stamped: bool,
@@ -72,13 +108,13 @@ impl SunPageManager {
     /// The pages of `owner`'s world whose finest detail is `voxel` m (the
     /// finest texel a power of two near half of it): their GPU resources
     /// made and the planner's thread started.
-    pub fn new(device: &wgpu::Device, owner: &'static str, voxel: f64) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, owner: &'static str, voxel: f64) -> Self {
         Self::with_planner(device, SunPlanner::spawn(owner, voxel))
     }
 
     /// The pages of a level without terrain: mesh casters alone fill them
     /// ([`crate::MESH_FINEST_TEXEL`]).
-    pub fn new_without_terrain(device: &wgpu::Device, owner: &'static str) -> Self {
+    pub(crate) fn new_without_terrain(device: &wgpu::Device, owner: &'static str) -> Self {
         Self::with_planner(device, SunPlanner::spawn_without_terrain(owner))
     }
 
@@ -109,7 +145,7 @@ impl SunPageManager {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        Self {
+        let resources = SunPageResources {
             atlas_view: atlas.create_view(&Default::default()),
             atlas,
             pages: buffer(
@@ -138,6 +174,9 @@ impl SunPageManager {
                     usage: s | wgpu::BufferUsages::COPY_SRC,
                 })
             },
+        };
+        Self {
+            resources,
             readbacks: (0..READBACKS)
                 .map(|_| Readback {
                     buffer: buffer(
@@ -150,6 +189,20 @@ impl SunPageManager {
                 .collect(),
             stamped: false,
             planner,
+        }
+    }
+
+    pub(crate) fn resources(&self) -> &SunPageResources {
+        &self.resources
+    }
+
+    /// Terrain whose finest detail is `voxel` m has come to these pages.
+    pub(crate) fn take_terrain(&mut self, voxel: f64) {
+        if self.planner.take_terrain(voxel) {
+            // The requests stamped were for the plan that is gone.
+            self.stamped = false;
+        } else {
+            self.planner.reports.add_filler(SunLayer::Terrain);
         }
     }
 
@@ -252,7 +305,7 @@ impl SunPageManager {
         for (from, words) in &fill.rows {
             uploads.write(
                 encoder,
-                &self.pages,
+                &self.resources.pages,
                 *from as u64 * 4,
                 bytemuck::cast_slice(words),
             );
@@ -260,11 +313,11 @@ impl SunPageManager {
         let (gpu, near) = self.planner.frame(eye);
         uploads.write(
             encoder,
-            &self.pages,
+            &self.resources.pages,
             u64::from(SUN_OCCLUSION_TABLE_WORDS) * 4,
             bytemuck::cast_slice(&near),
         );
-        uploads.write(encoder, &self.frame, 0, bytemuck::bytes_of(&gpu));
+        uploads.write(encoder, &self.resources.frame, 0, bytemuck::bytes_of(&gpu));
         if self.stamped {
             if let Some(r) = self
                 .readbacks
@@ -272,7 +325,7 @@ impl SunPageManager {
                 .find(|r| matches!(r.state, ReadbackState::Free))
             {
                 encoder.copy_buffer_to_buffer(
-                    &self.requests,
+                    &self.resources.requests,
                     0,
                     &r.buffer,
                     0,
@@ -281,9 +334,18 @@ impl SunPageManager {
                 r.state = ReadbackState::Copied;
             }
         }
-        encoder.clear_buffer(&self.requests, SUN_OCCLUSION_REQUEST_HEADER_BYTES, None);
+        encoder.clear_buffer(
+            &self.resources.requests,
+            SUN_OCCLUSION_REQUEST_HEADER_BYTES,
+            None,
+        );
         let header = SunOcclusionRequestHeader::for_frame(&gpu, frame);
-        uploads.write(encoder, &self.requests, 0, bytemuck::bytes_of(&header));
+        uploads.write(
+            encoder,
+            &self.resources.requests,
+            0,
+            bytemuck::bytes_of(&header),
+        );
         self.stamped = header.is_valid();
     }
 
@@ -303,32 +365,6 @@ impl SunPageManager {
                 r.state = ReadbackState::Mapping(ready);
             }
         }
-    }
-
-    /// The atlas of physical pages ([`crate::SUN_OCCLUSION_MAPS`]): what a
-    /// host fills.
-    pub fn atlas(&self) -> &wgpu::Texture {
-        &self.atlas
-    }
-
-    pub fn atlas_view(&self) -> &wgpu::TextureView {
-        &self.atlas_view
-    }
-
-    /// The page tables, then the near planes
-    /// ([`crate::SUN_OCCLUSION_PAGES`]).
-    pub fn pages_buffer(&self) -> &wgpu::Buffer {
-        &self.pages
-    }
-
-    /// The epochs' frame ([`crate::SUN_OCCLUSION_FRAME`]).
-    pub fn frame_buffer(&self) -> &wgpu::Buffer {
-        &self.frame
-    }
-
-    /// The pages readers ask for (`sun_occlusion_requests.wgsl`).
-    pub fn requests_buffer(&self) -> &wgpu::Buffer {
-        &self.requests
     }
 
     /// What the planner did last; the host adds its own times.
