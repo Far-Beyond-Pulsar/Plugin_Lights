@@ -1006,7 +1006,8 @@ impl RenderPass for ShadowAtlasPass {
                 // the same frame instead of popping 1-2 frames later.
                 let directional_cascade_live =
                     r.light_type == 0 && f < 4 && (self.camera_moved || self.camera_moved_prev);
-                if directional_cascade_live {
+                // A caster that came or went shows in the same frame too.
+                if directional_cascade_live || hints.casters_changed {
                     self.recently_dirty[face] = self.recently_dirty[face].max(1);
                 }
                 if !static_dirty && self.recently_dirty[face] == 0 {

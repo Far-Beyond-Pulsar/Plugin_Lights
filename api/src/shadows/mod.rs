@@ -367,6 +367,8 @@ pub struct ShadowAtlasHints {
     pub spread_capable: bool,
     pub invalidate_static: bool,
     pub textures_changed: bool,
+    /// Casters came or went this frame.
+    pub casters_changed: bool,
     pub triangles: Vec<u64>,
 }
 
@@ -376,6 +378,7 @@ struct ShadowAtlasControlState {
     spread_capable: bool,
     invalidate_static: bool,
     textures_changed: bool,
+    casters_changed: bool,
     triangles: Vec<u64>,
 }
 
@@ -387,6 +390,7 @@ impl Default for ShadowAtlasControlState {
             spread_capable: false,
             invalidate_static: false,
             textures_changed: false,
+            casters_changed: false,
             triangles: vec![0; MAX_SHADOW_FACES],
         }
     }
@@ -418,6 +422,13 @@ impl ShadowAtlasControl {
         self.0.lock().unwrap().textures_changed = true;
     }
 
+    /// Casters came or went this frame, as the CPU knows it: every face is
+    /// visited now, not when the GPU's dirty bits are read back frames later.
+    /// Those bits still decide on the GPU which faces are drawn.
+    pub fn notify_casters_changed(&self) {
+        self.0.lock().unwrap().casters_changed = true;
+    }
+
     pub fn set_face_triangles(&self, face: usize, triangles: u64) {
         let mut s = self.0.lock().unwrap();
         if face < s.triangles.len() {
@@ -429,12 +440,14 @@ impl ShadowAtlasControl {
         let mut s = self.0.lock().unwrap();
         let invalidate_static = std::mem::take(&mut s.invalidate_static);
         let textures_changed = std::mem::take(&mut s.textures_changed);
+        let casters_changed = std::mem::take(&mut s.casters_changed);
         ShadowAtlasHints {
             static_generation: s.static_generation,
             has_transmissive: s.has_transmissive,
             spread_capable: s.spread_capable,
             invalidate_static,
             textures_changed,
+            casters_changed,
             triangles: s.triangles.clone(),
         }
     }
