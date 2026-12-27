@@ -8,7 +8,9 @@
 //!   settings ([`ShadowSettings`], host group [`SHADOWS`]) and the
 //!   per-caster dirty flags what casts into them reads;
 //! - the sun's occlusion by terrain that does not draw into the shadow maps
-//!   ([`sun_occlusion`]), which such a terrain publishes and media read;
+//!   ([`sun_occlusion`]), which such a terrain publishes and media read, and
+//!   the one manager of its pages ([`SunPageManager`], planning them as
+//!   [`sun_pages`]), which such a publisher holds and fills;
 //! - the coarse sun map of casters left out of the shadow maps
 //!   ([`COARSE_SUN_FRAME`], [`COARSE_SUN_MAP`]), which media read;
 //! - the IES profiles and light functions ([`IesProfiles`], the stand-in
@@ -38,6 +40,10 @@
 //! `host-rows`, the light list's row as a SceneDB component for standalone
 //! hosts ([`host_rows`]).
 
+// The render and planner threads must never wait on whoever reads the process's
+// output: diagnostics go to the host's logger (`log`), not to stderr.
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
 mod kind;
 pub use kind::*;
 
@@ -61,6 +67,12 @@ pub mod shadows;
 mod signals;
 #[cfg(feature = "gpu")]
 pub mod sun_occlusion;
+#[cfg(feature = "gpu")]
+mod sun_page_layers;
+#[cfg(feature = "gpu")]
+mod sun_page_manager;
+#[cfg(feature = "gpu")]
+pub mod sun_pages;
 
 #[cfg(feature = "gpu")]
 pub use binning::*;
@@ -86,6 +98,12 @@ pub use shadows::*;
 pub use signals::{diffuse_signal, specular_signal};
 #[cfg(feature = "gpu")]
 pub use sun_occlusion::*;
+#[cfg(feature = "gpu")]
+pub use sun_page_layers::{
+    DepthRange, SunDraw, SunLayer, SunLayers, SunPageReports, MAX_CHANGED_BOXES, MESH_FINEST_TEXEL,
+};
+#[cfg(feature = "gpu")]
+pub use sun_page_manager::{SunFill, SunPageManager};
 
 #[cfg(feature = "host-rows")]
 pub mod host_rows;
