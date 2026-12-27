@@ -19,6 +19,10 @@
 //!    before the next frame records, maps the requests. Every filler may call
 //!    both; only the runner's do anything.
 //!
+//! Draws are given once. Pages planned while the mesh casters were held but
+//! did not call (their pipelines still compile, say) are recorded as theirs
+//! all the same, so their layer is filled again when they next take draws.
+//!
 //! Terrain comes first: it alone knows the volumes and what changed in them,
 //! only as it records. So a filler of another layer records after terrain's
 //! in the graph, and runs a frame only when terrain did not run it or the one
@@ -122,6 +126,12 @@ struct Frames {
     /// Frames were planned that terrain did not fill: what it holds is not
     /// what the planner thinks.
     terrain_missed: bool,
+    /// The last run has pages for the mesh casters, who are held and have not
+    /// taken its draws.
+    meshes_untaken: bool,
+    /// A run's draws went untaken by the mesh casters: what their pages hold
+    /// is not what the planner thinks.
+    meshes_missed: bool,
 }
 
 /// The terrain's layer of the atlas, page by page: which hold texels, so
@@ -360,6 +370,10 @@ impl SunPageManager {
             return;
         }
         self.frames.reach[layer as usize] = None;
+        if layer == SunLayer::Meshes {
+            self.frames.meshes_untaken = false;
+            self.frames.meshes_missed = false;
+        }
         if self.frames.fillers == [0; 2] {
             return;
         }
@@ -411,9 +425,18 @@ impl SunPageManager {
             self.frames.refined.append(&mut job.refined);
             // Draws another layer planned have no near plane terrain's
             // rays fit: it fills none of them.
-            return run
+            let given = run
                 .filter(|_| !terrain || self.frames.runner == Some(layer))
                 .map(|r| r.1.clone());
+            if !terrain && given.is_some() {
+                self.frames.meshes_untaken = false;
+                self.refill_missed_meshes();
+            }
+            return given;
+        }
+        self.frames.meshes_missed |= std::mem::take(&mut self.frames.meshes_untaken);
+        if !terrain {
+            self.refill_missed_meshes();
         }
         if terrain && std::mem::take(&mut self.frames.terrain_missed) {
             self.planner.reports.add_filler(SunLayer::Terrain);
@@ -475,6 +498,11 @@ impl SunPageManager {
                 draws.extend(made);
             }
         }
+        self.frames.meshes_untaken = terrain
+            && self.frames.fillers[SunLayer::Meshes as usize] > 0
+            && draws
+                .iter()
+                .any(|d| d.window.pages_for(SunLayer::Meshes).next().is_some());
         let planned = Arc::new(SunFrame {
             epoch,
             draws,
@@ -485,6 +513,15 @@ impl SunPageManager {
         self.frames.runner = Some(layer);
         self.frames.rows = Some(fill.rows);
         Some(planned)
+    }
+
+    /// The mesh casters are recording again: if draws went by without them,
+    /// the next plan has their layer filled again. Said only once they take
+    /// draws, so fillers that are away cost no refills.
+    fn refill_missed_meshes(&mut self) {
+        if std::mem::take(&mut self.frames.meshes_missed) {
+            self.planner.reports.add_filler(SunLayer::Meshes);
+        }
     }
 
     fn empty_page(&mut self, encoder: &mut helio_core::CommandRecorder<'_>, page: u16) {
