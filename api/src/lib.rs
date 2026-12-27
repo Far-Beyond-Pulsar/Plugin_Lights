@@ -40,6 +40,10 @@
 //! `host-rows`, the light list's row as a SceneDB component for standalone
 //! hosts ([`host_rows`]).
 
+// The render and planner threads must never wait on whoever reads the process's
+// output: diagnostics go to the host's logger (`log`), not to stderr.
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
 mod kind;
 pub use kind::*;
 

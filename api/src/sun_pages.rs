@@ -1593,7 +1593,7 @@ impl SunPlanner {
         self.in_flight = false;
         if self.restarts < MAX_SUN_PLANNER_RESTARTS {
             self.restarts += 1;
-            eprintln!(
+            log::error!(
                 "{} error: the sun pages planner stopped; restarting ({}/{})",
                 self.owner, self.restarts, MAX_SUN_PLANNER_RESTARTS
             );
@@ -1614,7 +1614,7 @@ impl SunPlanner {
                     self.in_flight = true;
                 } else {
                     self.stopped = true;
-                    eprintln!(
+                    log::error!(
                         "{} error: the sun pages planner stopped permanently",
                         self.owner
                     );
@@ -1623,7 +1623,7 @@ impl SunPlanner {
         } else if !self.stopped {
             self.stopped = true;
             self.next = None;
-            eprintln!(
+            log::error!(
                 "{} error: the sun pages planner stopped permanently",
                 self.owner
             );

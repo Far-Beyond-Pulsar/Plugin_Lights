@@ -16,6 +16,7 @@ gpu = [
     "dep:helio-frame-api",
     "dep:helio-settings",
     "dep:helio-tasks",
+    "dep:log",
     "dep:glam",
     "dep:rustc-hash",
     "dep:pulsar_scenedb",
@@ -36,6 +37,8 @@ helio-settings = { workspace = true, optional = true }
 # The sun pages planner: its thread runs on the host's task system.
 helio-tasks = { workspace = true, optional = true }
 glam = { workspace = true, optional = true }
+# Diagnostics: the host's logger, so no thread here waits on the output.
+log = { workspace = true, optional = true }
 rustc-hash = { version = "2.1", optional = true }
 pulsar_scenedb = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
