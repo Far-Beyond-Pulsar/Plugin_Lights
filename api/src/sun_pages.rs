@@ -1692,7 +1692,9 @@ impl SunPlanner {
             self.restarts += 1;
             log::error!(
                 "{} error: the sun pages planner stopped; restarting ({}/{})",
-                self.owner, self.restarts, MAX_SUN_PLANNER_RESTARTS
+                self.owner,
+                self.restarts,
+                MAX_SUN_PLANNER_RESTARTS
             );
             self.start_over();
             if let Some(work) = pending.or_else(|| self.next.take()) {
