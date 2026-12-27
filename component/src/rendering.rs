@@ -67,7 +67,11 @@ pub fn light_icon_dimensions() -> [f32; 2] {
 pub fn light_icon(world: &World, object: Entity) -> Option<[f32; 2]> {
     attachments::instances(world, object)
         .into_iter()
-        .any(|instance| world.get::<LightComponent>(instance).is_some())
+        .any(|instance| {
+            world
+                .get::<LightComponent>(instance)
+                .is_some_and(|light| light.general.editor_icon)
+        })
         .then(|| {
             let [width, height] = light_icon_dimensions();
             let scale = view_icons_api::ICON_SCREEN_SIZE / width.max(height);
