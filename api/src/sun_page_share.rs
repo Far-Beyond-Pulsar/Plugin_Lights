@@ -388,6 +388,10 @@ mod tests {
         let mut graph = Graph::new();
         let (terrain, meshes) = (graph.terrain(), graph.meshes());
         let both = [(&terrain, SunLayer::Terrain), (&meshes, SunLayer::Meshes)];
+        // The planner is a thread, and nothing is stamped or copied back
+        // before its first plan: count from there, however long it takes.
+        graph.until_drawn(EYE, &both);
+        let before = terrain.lock().steps;
         for frame in 0..40 {
             let given = graph.run(EYE, &both);
             let [Some(a), Some(b)] = &given[..] else {
@@ -396,7 +400,12 @@ mod tests {
             assert!(Arc::ptr_eq(a, b), "frame {frame}");
         }
         let steps = terrain.lock().steps;
-        assert_eq!((steps.read, steps.planned, steps.uploaded), (40, 40, 40));
+        let ran = (
+            steps.read - before.read,
+            steps.planned - before.planned,
+            steps.uploaded - before.uploaded,
+        );
+        assert_eq!(ran, (40, 40, 40));
         // Another filler's `submitted` between the runner's frame and its
         // submit maps nothing: the copy is not submitted yet.
         terrain.submitted();
@@ -461,7 +470,12 @@ mod tests {
         let mut graph = Graph::new();
         let (terrain, meshes) = (graph.terrain(), graph.meshes());
         let both = [(&terrain, SunLayer::Terrain), (&meshes, SunLayer::Meshes)];
-        let mut held = HashSet::new();
+        // Waited for, not counted in frames: the planner is a thread.
+        let first = graph.until_drawn(EYE, &both);
+        let mut held: HashSet<u16> = pages_of(&first.draws, SunLayer::Terrain)
+            .iter()
+            .map(|p| p.1)
+            .collect();
         for _ in 0..200 {
             if let Some(plan) = &graph.run(EYE, &both)[0] {
                 held.extend(pages_of(&plan.draws, SunLayer::Terrain).iter().map(|p| p.1));
