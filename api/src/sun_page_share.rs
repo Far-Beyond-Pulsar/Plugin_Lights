@@ -466,6 +466,46 @@ mod tests {
     }
 
     #[test]
+    fn mesh_casters_that_sat_out_are_given_what_they_missed() {
+        let mut graph = Graph::new();
+        let (terrain, meshes) = (graph.terrain(), graph.meshes());
+        let both = [(&terrain, SunLayer::Terrain), (&meshes, SunLayer::Meshes)];
+        graph.until_drawn(EYE, &both);
+        for _ in 0..200 {
+            graph.run(EYE, &both);
+        }
+        // Still held, but recording nothing while the eye moves on.
+        let alone = [(&terrain, SunLayer::Terrain)];
+        let moved = EYE + DVec3::X * 500.0;
+        let keys = |plan: &SunFrame| {
+            pages_of(&plan.draws, SunLayer::Meshes)
+                .into_iter()
+                .map(|p| p.0)
+                .collect::<Vec<PageKey>>()
+        };
+        let mut missed: HashSet<PageKey> = keys(&graph.until_drawn(moved, &alone))
+            .into_iter()
+            .collect();
+        for _ in 0..200 {
+            if let Some(plan) = &graph.run(moved, &alone)[0] {
+                missed.extend(keys(plan));
+            }
+        }
+        assert!(!missed.is_empty());
+        // Back, under a still view: handed those pages all the same.
+        let mut given = HashSet::new();
+        for _ in 0..5000 {
+            if let Some(plan) = &graph.run(moved, &both)[1] {
+                given.extend(keys(plan));
+            }
+            if missed.is_subset(&given) {
+                break;
+            }
+        }
+        assert!(missed.is_subset(&given));
+    }
+
+    #[test]
     fn a_terrain_that_leaves_takes_its_shadows() {
         let mut graph = Graph::new();
         let (terrain, meshes) = (graph.terrain(), graph.meshes());
