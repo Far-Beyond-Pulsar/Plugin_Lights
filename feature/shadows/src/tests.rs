@@ -1286,3 +1286,10 @@ fn main() {
     near(1, [0.5 * (-1.0f32).exp(), 1.0, (-2.0f32).exp()]);
     near(2, [1.0, 1.0, 1.0]);
 }
+
+#[test]
+fn settling_covers_two_solves_and_their_fades() {
+    let frames = crate::residency_settling_frames(12);
+    assert!(frames as u64 >= 2 * crate::GENERATION_REBUILD_INTERVAL_FRAMES + 2 * 12);
+    assert!(crate::residency_settling_frames(0) > 0);
+}

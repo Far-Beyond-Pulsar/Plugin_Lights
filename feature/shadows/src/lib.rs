@@ -50,6 +50,12 @@ const REBUILD_INTERVAL_FRAMES: u64 = 1;
 /// moves, see prepare): a new, removed or retuned light waits at most this
 /// long for its shadow. A camera move or a reallocation still solves at once.
 const GENERATION_REBUILD_INTERVAL_FRAMES: u64 = 8;
+/// The frames after activity in which the maps reach their final state: two
+/// deferred solves (the second takes the room a faded-out light left), their
+/// readbacks and the fades between them.
+fn residency_settling_frames(fade_frames: u32) -> u32 {
+    2 * GENERATION_REBUILD_INTERVAL_FRAMES as u32 + 3 * fade_frames.max(1)
+}
 const TABLE_BYTES: u64 = std::mem::size_of::<ResidencyTable>() as u64;
 type MapDone = std::sync::Arc<std::sync::Mutex<Option<bool>>>;
 enum Readback {
@@ -651,6 +657,17 @@ impl ShadowMatrixPass {
     }
 }
 impl RenderPass for ShadowMatrixPass {
+    /// A solve is deferred, read back frames later and faded in; a still view
+    /// would keep the maps half-way. Counted from activity, so a solve that
+    /// keeps retrying cannot hold the view awake.
+    fn settling_frames(&self) -> u32 {
+        if self.rows == 0 {
+            0
+        } else {
+            residency_settling_frames(self.budget.fade_frames)
+        }
+    }
+
     fn declare_frame_demands(&mut self, _ctx: &PrepareContext, demands: &mut Demands<'_>) {
         // The nearest pyramid only places the cascades: not built while no
         // cascade is read (last frame's answer; this frame's comes later).
