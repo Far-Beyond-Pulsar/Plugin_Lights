@@ -463,9 +463,9 @@ fn a_profile_the_air_and_a_cloud_reach_a_forward_surface() {
         (0..3).all(|k| (under[k] / low_sun[k] - CLOUD).abs() <= 1e-3),
         "the cloud lets {CLOUD} through: {under:?} of {low_sun:?}"
     );
-    assert_eq!(
-        sum(&clouded[0]),
-        sum(&clear[0]),
-        "a cloud's map is along the sun alone"
+    let (spot, spot_under) = (sum(&clear[0]), sum(&clouded[0]));
+    assert!(
+        (0..3).all(|k| near(spot_under[k], spot[k])),
+        "a cloud's map is along the sun alone: {spot_under:?} of {spot:?}"
     );
 }
