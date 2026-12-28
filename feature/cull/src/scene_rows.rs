@@ -4,11 +4,17 @@
 //! ([`crate::DIRECTIONAL_LIGHTS`]); and, in editor mode, a
 //! billboard per light as `"billboard_instances"`. A light is placed when it
 //! is attached, enabled, and its owner current and visible.
+//!
+//! The rows are placed again when a light, its owner or something that owner
+//! is parented to changes ([`PlacementWatch`]), not when any other object
+//! moves, spawns or hides: the light tree, the light records and the shadow pages hold what
+//! they made for as long as the list's generation stands.
 
 use helio_scene_join::{
     entry, origin_bits, origin_pair, rows_of, signature, BufferHandle, BufferKey, JoinOutput,
-    SceneBufferProjection, SceneDerivation, SceneDerivationContext, SceneDerivationOutput,
-    GENERATION_ROW_BYTES, HIDDEN_ROW_BYTES, OBJECT_SPACE_KEY, OWNER_ROW_BYTES, TRANSFORM_ROW_BYTES,
+    PlacementKeys, PlacementWatch, SceneBufferProjection, SceneDerivation, SceneDerivationContext,
+    SceneDerivationOutput, GENERATION_ROW_BYTES, HIDDEN_ROW_BYTES, OBJECT_SPACE_KEY,
+    OWNER_ROW_BYTES, TRANSFORM_ROW_BYTES,
 };
 
 /// A `GpuLight` in light space, bit 31 of its `_pad` word carrying `enabled`.
@@ -59,6 +65,7 @@ struct Uniforms {
 /// The lights' scene derivation. See the module doc.
 pub struct LightJoin {
     keys: LightJoinKeys,
+    placed_by: PlacementWatch,
     billboards: bool,
     pipeline: helio_core::shader::DeferredCompute,
     uniforms: wgpu::Buffer,
@@ -90,6 +97,14 @@ impl LightJoin {
         );
         Self {
             keys,
+            placed_by: PlacementWatch::new(
+                PlacementKeys {
+                    owners: keys.owners,
+                    hidden: keys.hidden,
+                    transforms: keys.transforms,
+                },
+                [keys.light_sources],
+            ),
             billboards,
             pipeline,
             uniforms: device.create_buffer(&wgpu::BufferDescriptor {
@@ -160,8 +175,16 @@ impl SceneDerivation for LightJoin {
         let light_rows = sources.map_or(0, |h| rows_of(h, LIGHT_SOURCE_ROW_BYTES));
         let grew = self.lights.ensure(ctx.device, light_rows)
             | (self.billboards && self.billboard_rows.ensure(ctx.device, light_rows));
+        self.placed_by.follow(inputs);
         let light_signature = signature(
-            &[owners, generations, hidden, transforms, sources, spaces],
+            &[
+                self.placed_by.links(owners).as_ref(),
+                generations,
+                self.placed_by.links(hidden).as_ref(),
+                self.placed_by.moves(transforms).as_ref(),
+                sources,
+                self.placed_by.moves(spaces).as_ref(),
+            ],
             &[
                 self.lights.epoch,
                 self.billboard_rows.epoch,
