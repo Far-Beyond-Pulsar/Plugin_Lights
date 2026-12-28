@@ -6,7 +6,9 @@ use engine_backend::subsystems::render::RenderFeatureRegistration;
 use engine_backend::subsystems::render::helio_renderer::{
     ViewIconImageRegistration, ViewIconRegistration,
 };
+use lights_component::live::LiveLights;
 use pulsar_settings::project::rendering::SettingsGroupRegistration;
+use pulsar_world_registry::SceneSubsystemRegistration;
 
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // The shadow views, the light binning, the light sampler, deferred
@@ -15,6 +17,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         features: lights_component::render_features,
         configure: lights_component::configure_renderer,
+    });
+
+    // Lights the scene with what other plugins' objects give.
+    p.add(SceneSubsystemRegistration {
+        origin: p.origin(),
+        name: LiveLights::NAME,
+        install: |scene| scene.register_subsystem(LiveLights),
     });
 
     // The project's `shadows` settings group.
@@ -55,4 +64,47 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         name: "lights.icons",
         icon: lights_component::light_icon,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helio_light_api::LiveLight;
+    use lights_component::LightComponent;
+    use pulsar_scene_model::attachments::enabled_components_of;
+    use pulsar_scenedb::{Entity, World};
+
+    #[test]
+    fn a_live_light_has_one_lamp_that_changes_with_it() {
+        let mut world = World::new();
+        let live = LiveLight {
+            intensity: [40.0, 10.0, 0.0],
+            radius: 0.5,
+        };
+        let fire = world.spawn_bundle((pulsar_scene_model::Transform::default(), live));
+        let mut lights = LiveLights;
+        let lamp = |world: &World, fire: Entity| {
+            let lamps = enabled_components_of::<LightComponent>(world, fire);
+            assert_eq!(lamps.len(), 1);
+            let row = {
+                use pulsar_world_registry::GpuMirrored as _;
+                lamps[0].1.to_gpu_mirror().to_helio_gpu_light()
+            };
+            (row.color_intensity, row.position_range[3], row.shape[1])
+        };
+        lights.show(&mut world);
+        assert_eq!(
+            lamp(&world, fire),
+            ([1.0, 0.25, 0.0, 40.0], 800.0_f32.sqrt(), 0.5)
+        );
+        world.insert(
+            fire,
+            LiveLight {
+                intensity: [0.0, 0.0, 5.0],
+                ..live
+            },
+        );
+        lights.show(&mut world);
+        assert_eq!(lamp(&world, fire), ([0.0, 0.0, 1.0, 5.0], 10.0, 0.5));
+    }
 }
