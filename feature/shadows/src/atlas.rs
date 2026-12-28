@@ -528,7 +528,9 @@ impl ShadowAtlasPass {
         let spread_matrices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ShadowAtlas/SpreadMatrices"),
             size: MAX_SHADOW_FACES as u64 * MATRIX_ROW_BYTES,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let spread_blit_layout =
@@ -914,6 +916,14 @@ impl RenderPass for ShadowAtlasPass {
         if hints.invalidate_static {
             self.face_static_gen.fill(u64::MAX);
             self.spread_active = None;
+        }
+        for &face in &hints.redraw_static {
+            if let Some(generation) = self.face_static_gen.get_mut(face) {
+                *generation = u64::MAX;
+            }
+            self.spread_active = self
+                .spread_active
+                .filter(|redraw| redraw.began.face != face);
         }
 
         self.published_selected = Default::default();
