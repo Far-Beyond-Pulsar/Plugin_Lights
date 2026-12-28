@@ -150,6 +150,19 @@ struct LightSphRect {
     solid: f32,
 }
 
+// `asin` of `x` in -1..1 to f32's precision (Cephes' `asinf`). A driver's
+// `asin` and `acos` may be a short polynomial, off by about 1e-4 radians, which
+// a rectangle's solid angle (a sum of four angles, small for a small or far
+// rectangle) cannot take: it is the sample's density.
+fn light_asin(x: f32) -> f32 {
+    let a = min(abs(x), 1.0);
+    let steep = a > 0.5;
+    let z = select(a * a, 0.5 * (1.0 - a), steep);
+    let s = select(a, sqrt(z), steep);
+    let y = s + s * z * (0.16666752 + z * (0.07495300 + z * (0.04547003 + z * (0.02418131 + z * 0.04216320))));
+    return sign(x) * select(y, 0.5 * LIGHT_SHAPE_PI - 2.0 * y, steep);
+}
+
 // The rectangle with corner `s`, edges `ex` (length `w`) and `ey` (length
 // `h`, unit axes), from point `o`.
 fn light_sph_rect(s: vec3<f32>, ex: vec3<f32>, ey: vec3<f32>, w: f32, h: f32, o: vec3<f32>) -> LightSphRect {
@@ -172,12 +185,15 @@ fn light_sph_rect(s: vec3<f32>, ex: vec3<f32>, ey: vec3<f32>, w: f32, h: f32, o:
     let n1 = normalize(cross(v10, v11));
     let n2 = normalize(cross(v11, v01));
     let n3 = normalize(cross(v01, v00));
-    let g0 = acos(clamp(-dot(n0, n1), -1.0, 1.0));
-    let g1 = acos(clamp(-dot(n1, n2), -1.0, 1.0));
-    let g2 = acos(clamp(-dot(n2, n3), -1.0, 1.0));
-    let g3 = acos(clamp(-dot(n3, n0), -1.0, 1.0));
-    let k = 2.0 * LIGHT_SHAPE_PI - g2 - g3;
-    return LightSphRect(o, ex, ey, ez, x0, x1, y0, y1, z0, n0.z, n2.z, k, g0 + g1 - k);
+    // Each inner angle of the spherical quadrilateral is pi/2 plus `a`, so
+    // the solid angle (their sum less 2 pi) is the sum of the `a`: no
+    // difference of near equal numbers.
+    let a0 = light_asin(dot(n0, n1));
+    let a1 = light_asin(dot(n1, n2));
+    let a2 = light_asin(dot(n2, n3));
+    let a3 = light_asin(dot(n3, n0));
+    let k = LIGHT_SHAPE_PI - a2 - a3;
+    return LightSphRect(o, ex, ey, ez, x0, x1, y0, y1, z0, n0.z, n2.z, k, a0 + a1 + a2 + a3);
 }
 
 // The point of the rectangle at uniform numbers `u`: uniform in its solid
