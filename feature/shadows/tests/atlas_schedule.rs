@@ -365,7 +365,7 @@ fn a_face_waiting_for_its_static_rebuild_draws_its_movable_casters() {
         atlas.control.set_static_generation(2 + frame as u64);
         atlas.casters_changed(FACES);
         let visits = atlas.frame();
-        let (rebuilt, held): (Vec<_>, Vec<_>) = visits
+        let (rebuilt, held): (Vec<&ShadowFaceService>, Vec<&ShadowFaceService>) = visits
             .iter()
             .partition(|v| v.mode == ShadowFaceMode::InPlace);
         assert_eq!(rebuilt.len(), per_frame, "frame {frame}");
