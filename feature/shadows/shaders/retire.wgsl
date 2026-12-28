@@ -55,10 +55,11 @@ fn retire(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     // Splits go with the matrix they were computed with: a held cascade takes
     // them only while its matrix is the current one. They can change alone, when
-    // farther geometry comes into view and the cascade stays where it is.
+    // farther geometry comes into view and the cascade stays where it is, so a
+    // swapped-in cascade takes the frozen ones only while its matrix is behind.
     if sync_splits && (mode != HELD || !moved) {
         let splits_at = (face + 4u) * FACE_VECS;
-        if mode == SWAPPED {
+        if mode == SWAPPED && moved {
             published[splits_at] = frozen[splits_at];
         } else {
             published[splits_at] = desired[splits_at];
