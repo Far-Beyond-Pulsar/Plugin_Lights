@@ -50,7 +50,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 
 ## Render graph nodes
 
-Every pass the plugin's feature adds to the default pipeline is a node of `.rendergraph` assets, registered from its feature (`registrar.node`, so only while the plugin is enabled) with generated pins, an `Enabled` parameter and the default placement below. A graph naming one while `pulsar.lights` is disabled fails validation with the plugin named. Test: `tests/graph_node.rs`; see Pulsar-Native's `.agents/RENDER_GRAPH.md` ("Plugin nodes").
+Every pass the plugin's feature adds to the default pipeline is a node of `.rendergraph` assets, registered from its feature (`registrar.node`, so only while the plugin is enabled) with generated pins, an `Enabled` parameter and the default placement below. A graph naming one while `pulsar.lights` is disabled fails validation with the plugin named. Test: `tests/graph_node.rs`; see Pulsar-Native's `docs/public/docs/engine-dev/rendering/render-graph.md` ("Plugin nodes").
 
 | Node kind | Title | Default placement |
 |---|---|---|
@@ -84,7 +84,7 @@ checks the plugin inside a Pulsar-Native checkout: rustfmt, clippy and the
 A change that spans this plugin and Pulsar-Native (or Helio) merges
 dependency-first: merge here, re-pin `plugins/vendor/lights` in Pulsar-Native to
 this repository's `main`, then merge the Pulsar-Native PR (Pulsar-Native's
-`.agents/CRATES.md`, "Submodule pins").
+`docs/public/docs/engine-dev/foundations/crates.md`, "Submodule pins").
 
 ## Architecture
 
@@ -95,7 +95,7 @@ this repository's `main`, then merge the Pulsar-Native PR (Pulsar-Native's
   contracts, extension points and why the renderer has this shape.
 - [The `helio-architecture` skill](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/.agents/skills/helio-architecture/SKILL.md): required reading for any change
   here (see `AGENTS.md`).
-- Pulsar-Native's `.agents/PLUGIN_SYSTEM.md` and `.agents/CRATES.md`: plugin
+- Pulsar-Native's `docs/public/docs/engine-dev/foundations/plugin-system.md` and `docs/public/docs/engine-dev/foundations/crates.md`: plugin
   descriptors, the installed set and the submodule pins.
 
 History before 2026-11-02 (when the plugin moved into Pulsar-Native) is in
