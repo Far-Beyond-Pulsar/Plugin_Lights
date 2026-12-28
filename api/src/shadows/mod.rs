@@ -366,6 +366,8 @@ pub struct ShadowAtlasHints {
     pub has_transmissive: bool,
     pub spread_capable: bool,
     pub invalidate_static: bool,
+    /// Faces whose static layer is stale on its own ([`ShadowAtlasControl::redraw_static`]).
+    pub redraw_static: Vec<usize>,
     pub textures_changed: bool,
     pub triangles: Vec<u64>,
 }
@@ -375,6 +377,7 @@ struct ShadowAtlasControlState {
     has_transmissive: bool,
     spread_capable: bool,
     invalidate_static: bool,
+    redraw_static: Vec<usize>,
     textures_changed: bool,
     triangles: Vec<u64>,
 }
@@ -386,6 +389,7 @@ impl Default for ShadowAtlasControlState {
             has_transmissive: false,
             spread_capable: false,
             invalidate_static: false,
+            redraw_static: Vec::new(),
             textures_changed: false,
             triangles: vec![0; MAX_SHADOW_FACES],
         }
@@ -414,6 +418,15 @@ impl ShadowAtlasControl {
         self.0.lock().unwrap().invalidate_static = true;
     }
 
+    /// Asks for the static layer of `face` alone to be drawn again: a caster drew it with less than
+    /// it asked for (geometry still streaming) and now has more.
+    pub fn redraw_static(&self, face: usize) {
+        let mut s = self.0.lock().unwrap();
+        if !s.redraw_static.contains(&face) {
+            s.redraw_static.push(face);
+        }
+    }
+
     pub fn notify_textures_changed(&self) {
         self.0.lock().unwrap().textures_changed = true;
     }
@@ -428,12 +441,14 @@ impl ShadowAtlasControl {
     pub fn take_hints(&self) -> ShadowAtlasHints {
         let mut s = self.0.lock().unwrap();
         let invalidate_static = std::mem::take(&mut s.invalidate_static);
+        let redraw_static = std::mem::take(&mut s.redraw_static);
         let textures_changed = std::mem::take(&mut s.textures_changed);
         ShadowAtlasHints {
             static_generation: s.static_generation,
             has_transmissive: s.has_transmissive,
             spread_capable: s.spread_capable,
             invalidate_static,
+            redraw_static,
             textures_changed,
             triangles: s.triangles.clone(),
         }
