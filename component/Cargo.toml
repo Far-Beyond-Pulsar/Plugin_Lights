@@ -63,6 +63,7 @@ helio = { workspace = true, optional = true }
 helio-feature-api = { workspace = true, optional = true }
 helio-scene-join = { workspace = true, optional = true }
 helio-light-api = { path = "../api", default-features = false }
+profiling = { workspace = true }
 view-icons-api = { workspace = true, optional = true }
 image = { workspace = true, features = ["png"], optional = true }
 helio-pass-deferred-light = { workspace = true, optional = true }
