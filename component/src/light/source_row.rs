@@ -27,6 +27,9 @@ pub const LIGHT_SOURCES_BUFFER: &str = "light_sources";
 
 /// Bit of [`LightSourceRow::enabled`] set when the authored light is enabled.
 pub const LIGHT_SOURCE_ENABLED_BIT: u32 = 1 << 31;
+/// Bit of [`LightSourceRow::enabled`] set when the light has no editor icon
+/// (`scene_join_lights.wgsl` reads it; the shadow policy leaves it free).
+pub const LIGHT_SOURCE_NO_ICON_BIT: u32 = 1 << 7;
 /// Marks the existing optical metadata lanes as a solid sky emitter disk.
 pub const LIGHT_EMITTER_SOLID_DISK: u32 = 253;
 /// Marks the existing optical metadata lanes as a textured sky emitter disk.
@@ -178,6 +181,9 @@ impl LightSourceRow {
             } else {
                 0
             };
+        if !light.general.editor_icon {
+            row.enabled |= LIGHT_SOURCE_NO_ICON_BIT;
+        }
         row
     }
 }

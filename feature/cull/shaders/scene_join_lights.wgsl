@@ -33,6 +33,8 @@ struct LightJoinUniforms {
 @group(0) @binding(8) var<storage, read> object_spaces: array<u32>;
 
 const ENABLED_BIT: u32 = 0x80000000u;
+// The light asks for no editor icon (`LIGHT_SOURCE_NO_ICON_BIT`).
+const NO_ICON_BIT: u32 = 128u;
 
 @compute @workgroup_size(64)
 fn cs_join_lights(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -74,7 +76,7 @@ fn cs_join_lights(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     light._pad = light_flags_with_space(light._pad & ~ENABLED_BIT, space);
     lights_out[row] = light;
-    if u.billboards != 0u && row < arrayLength(&billboards_out) {
+    if u.billboards != 0u && (light._pad & NO_ICON_BIT) == 0u && row < arrayLength(&billboards_out) {
         billboards_out[row] = Billboard(
             array<f32, 4>(relative.x, relative.y, relative.z, f32(space)),
             array<f32, 4>(0.04, 0.04, 1.0, 0.0),
