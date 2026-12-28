@@ -89,6 +89,7 @@ impl Join {
         scene.step();
         let mirror = scene.world.gpu_mirror().expect("mirror attached").clone();
         let mut inputs = SceneBufferProjection::from_store_all(mirror.store());
+        inputs.set_authored(helio_core::AuthoredColumns::of(&mirror));
         let mut generations = None;
         mirror
             .generations()
@@ -340,6 +341,139 @@ fn the_join_follows_the_engines_authored_rows() {
     attachments::detach(&mut scene.world, instance);
     let out = join.run(&mut scene);
     assert!(join.mesh_rows(&out, instance).is_empty(), "removed");
+}
+
+/// The light list's generation is what the light tree, the light records and
+/// the shadow pages keep their work by: it stands while objects that carry no
+/// light move, spawn, hide or change parent, however many, and moves with a
+/// light's owner and anything that owner is parented to.
+#[test]
+fn only_what_carries_a_light_places_the_lights_again() {
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let light = || {
+        let mut light = LightComponent::default();
+        light.general.enabled = true;
+        light
+    };
+    let mut scene = SceneDb::new();
+    let crowd: Vec<Entity> = (0..40)
+        .map(|i| place(&mut scene, "walker", [f64::from(i), 0.0, 0.0]))
+        .collect();
+    let lamp = place(&mut scene, "lamp", [0.0, 5.0, 2.0]);
+    let instance = pulsar_world_registry::attach_value(&mut scene.world, lamp, light()).unwrap();
+    // The scene has a parent somewhere, so world rows are composed.
+    scene.world.reparent(crowd[6], Some(crowd[7])).unwrap();
+    engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
+    let mut join = join_for(&device, &queue);
+
+    let step = |scene: &mut SceneDb, object: Entity, x: f64| {
+        let mut transform = scene.world.get_mut::<Transform>(object).unwrap();
+        transform.get_mut().position[0] = x;
+    };
+    // The list's generation and where the light in it is.
+    let run = |join: &mut Join, scene: &mut SceneDb, instance: Entity| {
+        let out = join.run(scene);
+        let list = out
+            .get(BufferKey::of(helio_light_api::LIGHT_LIST))
+            .expect("published");
+        let generation = list.content_generation;
+        (generation, join.light_row(&out, instance).position_range[0])
+    };
+    let (still, x) = run(&mut join, &mut scene, instance);
+    assert_eq!(x, 0.0);
+
+    for walked in [1.0, 2.0] {
+        for (i, walker) in crowd.iter().enumerate() {
+            step(&mut scene, *walker, i as f64 + walked);
+        }
+        assert_eq!(
+            run(&mut join, &mut scene, instance).0,
+            still,
+            "a crowd walks by"
+        );
+    }
+    step(&mut scene, crowd[3], 9.0);
+    assert_eq!(run(&mut join, &mut scene, instance).0, still, "one walker");
+
+    // Something else spawns, with a component of its own, hides and goes.
+    let thrown = place(&mut scene, "thrown", [1.0, 1.0, 1.0]);
+    pulsar_world_registry::attach_value(&mut scene.world, thrown, mesh(ObjectMovability::Movable))
+        .unwrap();
+    assert_eq!(run(&mut join, &mut scene, instance).0, still, "a spawn");
+    scene.world.get_mut::<Visibility>(thrown).unwrap().visible = false;
+    assert_eq!(run(&mut join, &mut scene, instance).0, still, "hidden");
+    scene.world.despawn(thrown);
+    assert_eq!(run(&mut join, &mut scene, instance).0, still, "despawned");
+
+    step(&mut scene, lamp, 7.0);
+    let (moved, x) = run(&mut join, &mut scene, instance);
+    assert!(moved > still && x == 7.0, "the lamp itself");
+    assert_eq!(
+        run(&mut join, &mut scene, instance).0,
+        moved,
+        "nothing moves"
+    );
+
+    // Carried: two parents up.
+    let (hand, walker) = (crowd[0], crowd[1]);
+    scene.world.reparent(hand, Some(walker)).unwrap();
+    assert_eq!(
+        run(&mut join, &mut scene, instance).0,
+        moved,
+        "an unlit object gets a parent"
+    );
+    scene.world.reparent(lamp, Some(hand)).unwrap();
+    let (carried, held_at) = run(&mut join, &mut scene, instance);
+    assert!(carried > moved, "the lamp is picked up");
+    step(&mut scene, walker, 3.0 + 3.0);
+    let (walked, x) = run(&mut join, &mut scene, instance);
+    assert!(walked > carried, "its carrier walks");
+    assert_eq!(x, held_at + 3.0);
+    step(&mut scene, crowd[2], 30.0);
+    assert_eq!(
+        run(&mut join, &mut scene, instance).0,
+        walked,
+        "another walks"
+    );
+
+    // Put down: the carrier is watched no more.
+    scene.world.reparent(lamp, None).unwrap();
+    let (down, _) = run(&mut join, &mut scene, instance);
+    assert!(down > walked);
+    step(&mut scene, walker, 50.0);
+    assert_eq!(
+        run(&mut join, &mut scene, instance).0,
+        down,
+        "without the lamp"
+    );
+
+    // A light on what already walks, and gone again.
+    let torch = pulsar_world_registry::attach_value(&mut scene.world, walker, light()).unwrap();
+    let (lit, _) = run(&mut join, &mut scene, torch);
+    assert!(lit > down);
+    step(&mut scene, walker, 60.0);
+    let (walked, x) = run(&mut join, &mut scene, torch);
+    assert!(walked > lit && x == 60.0);
+    attachments::detach(&mut scene.world, torch);
+    let (gone, _) = run(&mut join, &mut scene, instance);
+    assert!(gone > walked);
+    step(&mut scene, walker, 70.0);
+    assert_eq!(
+        run(&mut join, &mut scene, instance).0,
+        gone,
+        "its light is gone"
+    );
+
+    // Flushes this view did not see: a move among them is not missed.
+    step(&mut scene, lamp, 11.0);
+    scene.step();
+    step(&mut scene, crowd[5], 80.0);
+    let (after, x) = run(&mut join, &mut scene, instance);
+    assert!(after > gone);
+    assert_eq!(x, 11.0);
 }
 
 /// Instance lifecycle (Pulsar-Native#1035 acceptance, #1081): several light
