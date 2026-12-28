@@ -15,6 +15,7 @@
 //!   ([`SunPages::begin_frame`]);
 //! - the coarse sun map of casters left out of the shadow maps
 //!   ([`COARSE_SUN_FRAME`], [`COARSE_SUN_MAP`]), which media read;
+//! - the light another plugin's object gives ([`LiveLight`]), such as a fire;
 //! - the IES profiles and light functions ([`IesProfiles`], the stand-in
 //!   [`ies_stand_in`]);
 //! - the closed form's table ([`ltc_table`]: linearly transformed cosines
@@ -48,6 +49,8 @@
 
 mod kind;
 pub use kind::*;
+mod live;
+pub use live::LiveLight;
 
 #[cfg(feature = "gpu")]
 pub mod binning;
