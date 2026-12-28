@@ -16,6 +16,10 @@ pub struct GeneralLightProps {
     pub enabled: bool,
     #[property(category = "General")]
     pub affects_world: bool,
+    /// Whether the editor's viewports mark the light with its icon (which
+    /// also selects it on a click). Off, it lights the scene and nothing else.
+    #[property(category = "General")]
+    pub editor_icon: bool,
     // `helio_light_api::LightType`'s number (`light_type_to_gpu_u32`),
     // computed once at mirror-build time.
     #[property(category = "General")]
@@ -41,6 +45,7 @@ impl Default for GeneralLightProps {
         Self {
             enabled: true,
             affects_world: true,
+            editor_icon: true,
             light_type: LightType::Point,
             movability: ObjectMovability::Static,
             light_channels: 0xFF,
@@ -62,6 +67,9 @@ impl GeneralLightProps {
         }
         if let Some(v) = obj.get("affects_world").and_then(|v| v.as_bool()) {
             self.affects_world = v;
+        }
+        if let Some(v) = obj.get("editor_icon").and_then(|v| v.as_bool()) {
+            self.editor_icon = v;
         }
         if let Some(ix) = obj.get("light_type").and_then(|v| v.as_u64()) {
             self.light_type = match ix {

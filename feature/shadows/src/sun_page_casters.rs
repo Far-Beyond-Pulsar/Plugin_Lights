@@ -7,6 +7,7 @@
 //! The cost follows the casters and, for each, the smaller of the pages it
 //! covers and the pages asked for at that level; never pages times casters.
 
+use helio_light_api::sun_pages::PageKey;
 use helio_light_api::{
     SunOcclusionFrame, SUN_OCCLUSION_LEVELS, SUN_OCCLUSION_PAGE, SUN_OCCLUSION_WINDOW,
 };
@@ -17,14 +18,6 @@ use std::collections::HashMap;
 pub struct PageCaster {
     pub centre: [f32; 3],
     pub radius: f32,
-}
-
-/// A page of the current epoch: its level, and its coordinates in that
-/// level's grid (as `sun_occlusion_table_index` takes them).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SunPage {
-    pub level: usize,
-    pub page: [i32; 2],
 }
 
 /// The casters of each requested page: page `i`'s are
@@ -98,16 +91,17 @@ pub fn pages_of(
 /// twice gets its casters at its first entry.
 pub fn cull_pages(
     frame: &SunOcclusionFrame,
-    pages: &[SunPage],
+    pages: &[PageKey],
     casters: &[PageCaster],
     cap: usize,
 ) -> PageCasterLists {
     let mut slots = HashMap::with_capacity(pages.len());
     let mut by_level: [Vec<usize>; SUN_OCCLUSION_LEVELS] = std::array::from_fn(|_| Vec::new());
     for (i, page) in pages.iter().enumerate() {
-        if page.level < SUN_OCCLUSION_LEVELS && !slots.contains_key(page) {
+        let level = usize::from(page.level);
+        if level < SUN_OCCLUSION_LEVELS && !slots.contains_key(page) {
             slots.insert(*page, i);
-            by_level[page.level].push(i);
+            by_level[level].push(i);
         }
     }
     let visit = |caster: &PageCaster, found: &mut dyn FnMut(usize)| {
@@ -121,7 +115,10 @@ pub fn cull_pages(
             let area = (hi[0] - lo[0] + 1) as usize * (hi[1] - lo[1] + 1) as usize;
             if area <= asked.len() {
                 for page in pages_in(rect) {
-                    if let Some(&i) = slots.get(&SunPage { level, page }) {
+                    if let Some(&i) = slots.get(&PageKey {
+                        level: level as u8,
+                        page,
+                    }) {
                         found(i);
                     }
                 }
@@ -190,8 +187,8 @@ mod tests {
         PageCaster { centre, radius }
     }
 
-    fn page(x: i32, y: i32) -> SunPage {
-        SunPage {
+    fn page(x: i32, y: i32) -> PageKey {
+        PageKey {
             level: 0,
             page: [x, y],
         }
@@ -270,5 +267,42 @@ mod tests {
         let lists = cull_pages(&frame, &[page(0, 0)], &[c], 8);
         assert!(lists.casters(0).is_empty());
         assert_eq!(lists.dropped, 0);
+    }
+
+    /// The pages the planner allocates and the pages a caster is listed in
+    /// count from the same anchor, with the eye wherever it has gone since.
+    #[test]
+    fn casters_are_listed_in_the_pages_the_planner_allocates() {
+        use glam::DVec3;
+        use helio_light_api::sun_pages::{planned_pages, texel};
+
+        let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
+        let anchor = DVec3::new(0.0, 2.0, 0.0);
+        let eye = anchor + DVec3::new(37.3137, 0.0, -11.7071);
+        // The eye at the anchor first, then moved on: its pages there.
+        let (grid, frame, pages) = planned_pages(0.1, sun, anchor, eye, 47);
+        assert!(pages.len() > SUN_OCCLUSION_LEVELS);
+
+        let at = eye + DVec3::new(0.7719, -1.0, 0.4133);
+        let radius = 0.6f64;
+        let caster = caster((at - eye).as_vec3().to_array(), radius as f32);
+        let lists = cull_pages(&frame, &pages, &[caster], usize::MAX);
+        let across = grid.across(at);
+        let mut listed = 0;
+        for (i, key) in pages.iter().enumerate() {
+            let texel = texel(f64::from(frame.info[0]), usize::from(key.level));
+            let under = (0..2).all(|k| {
+                let page = |t: f64| t.floor() as i64 >> SUN_OCCLUSION_PAGE.trailing_zeros();
+                let first = page((across[k] - radius) / texel - 1.0);
+                let last = page((across[k] + radius) / texel + 1.0);
+                (first..=last).contains(&i64::from(key.page[k]))
+            });
+            // A page planned twice lists its casters at its first entry.
+            if pages.iter().position(|p| p == key) == Some(i) {
+                assert_eq!(!lists.casters(i).is_empty(), under, "{key:?}");
+                listed += usize::from(under);
+            }
+        }
+        assert!(listed > 0);
     }
 }

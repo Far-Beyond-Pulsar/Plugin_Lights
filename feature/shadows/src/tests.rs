@@ -123,6 +123,24 @@ fn configuration_obeys_memory_and_update_budgets() {
     assert_eq!(std::mem::size_of::<ShadowResident>(), 128);
 }
 
+/// The adapter every test's device comes from. The tests run at once, and an
+/// instance each had one of them find no Vulkan backend at all.
+fn adapter() -> &'static wgpu::Adapter {
+    static ADAPTER: std::sync::OnceLock<wgpu::Adapter> = std::sync::OnceLock::new();
+    ADAPTER.get_or_init(|| {
+        let mut descriptor = helio_core::wgpu_instance_descriptor();
+        descriptor.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(descriptor);
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .expect("GPU required")
+    })
+}
+
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -132,16 +150,7 @@ struct Gpu {
 }
 impl Gpu {
     fn new(rows: u32, capacity: u32) -> Self {
-        let mut descriptor = helio_core::wgpu_instance_descriptor();
-        descriptor.backends = wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .expect("GPU required");
+        let adapter = adapter();
         // Timestamps where the adapter has them (`run_timed`).
         let timestamps =
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
@@ -1276,4 +1285,11 @@ fn main() {
     near(0, [0.5, 1.0, 1.0]);
     near(1, [0.5 * (-1.0f32).exp(), 1.0, (-2.0f32).exp()]);
     near(2, [1.0, 1.0, 1.0]);
+}
+
+#[test]
+fn settling_covers_two_solves_and_their_fades() {
+    let frames = crate::residency_settling_frames(12);
+    assert!(frames as u64 >= 2 * crate::GENERATION_REBUILD_INTERVAL_FRAMES + 2 * 12);
+    assert!(crate::residency_settling_frames(0) > 0);
 }
