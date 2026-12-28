@@ -12,6 +12,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<LightComponent>(ClassSpec {
             streams: Some(LightComponent::streaming_reach),
+            scenery: true,
             ..ClassSpec::default()
         })
         .class::<ReflectionCaptureComponent>(ClassSpec::default());
