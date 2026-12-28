@@ -11,10 +11,11 @@ const FACE_VECS: u32 = 6u;
 /// - bits 0..15: face index
 /// - bits 16..23: mode (0 = InPlace, 1 = Held, 2 = Swapped)
 /// - bit 24: `SYNC_SPLITS` (directional caster's cascade 0: copy slot 4's
-///   `mat[0]` holding the four live cascade splits into `published`).
-/// - bit 25: `STATIC_UNDRAWN` (the static layer was not opened this frame). A
-///   face whose static bit the GPU set after the CPU planned the frame then
-///   keeps its old matrix (which matches its cached depth) and stays dirty.
+///   `mat[0]` holding the four live cascade splits into `published`, and
+///   clear slot 4's dirty bits, which matter only for the splits).
+///
+/// A held face whose light the GPU has just moved keeps its old matrix (which
+/// matches its cached static depth) and stays dirty.
 @group(0) @binding(0) var<storage, read> jobs: array<u32>;
 @group(0) @binding(1) var<storage, read> desired: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> published: array<vec4<u32>>;
@@ -27,8 +28,6 @@ const FACE_MASK: u32 = 0xffffu;
 const MODE_SHIFT: u32 = 16u;
 const MODE_MASK: u32 = 0xffu;
 const SYNC_SPLITS: u32 = 0x01000000u;
-const STATIC_UNDRAWN: u32 = 0x02000000u;
-const STATIC_LAYER: u32 = 2u;
 const HELD: u32 = 1u;
 const SWAPPED: u32 = 2u;
 const ALL_LAYERS: u32 = 3u;
@@ -42,7 +41,6 @@ fn retire(@builtin(global_invocation_id) gid: vec3<u32>) {
     let mode = (packed >> MODE_SHIFT) & MODE_MASK;
     let sync_splits = (packed & SYNC_SPLITS) != 0u;
     let max_faces = jobs[1];
-    if (packed & STATIC_UNDRAWN) != 0u && (face_dirty[face] & STATIC_LAYER) != 0u { return; }
     var moved = false;
     for (var i = 0u; i < MATRIX_VECS; i++) {
         let at = face * FACE_VECS + i;
@@ -55,12 +53,18 @@ fn retire(@builtin(global_invocation_id) gid: vec3<u32>) {
             published[at] = desired[at];
         }
     }
-    if sync_splits && mode != HELD {
+    // Splits go with the matrix they were computed with: a held cascade takes
+    // them only while its matrix is the current one. They can change alone, when
+    // farther geometry comes into view and the cascade stays where it is.
+    if sync_splits && (mode != HELD || !moved) {
         let splits_at = (face + 4u) * FACE_VECS;
         if mode == SWAPPED {
             published[splits_at] = frozen[splits_at];
         } else {
             published[splits_at] = desired[splits_at];
+        }
+        if all(published[splits_at] == desired[splits_at]) {
+            face_dirty[face + 4u] = 0u;
         }
     }
     if moved {

@@ -287,16 +287,31 @@ fn retiring_publishes_the_matrix_and_clears_only_the_serviced_faces() {
         eprintln!("no GPU adapter: skipped");
         return;
     };
-    const FACES: u32 = 8;
+    const FACES: u32 = 16;
     // Faces per region of the count buffer.
-    const REGION: u32 = 8;
+    const REGION: u32 = 16;
     // The mode above the face, as `retire.wgsl` reads it.
     const HELD: u32 = 1 << 16;
     const SWAPPED: u32 = 2 << 16;
+    // The face is a sun's first cascade: four rows on are the splits.
+    const SPLITS: u32 = 1 << 24;
     // Faces 1 and 3 drawn in place; 4 and 5 held; 6 and 7 swapped in. The
     // light's matrix moved on from the published one of face 5 and from the
-    // frozen one of face 7.
-    let serviced = [1u32, 3, 4 | HELD, 5 | HELD, 6 | SWAPPED, 7 | SWAPPED];
+    // frozen one of face 7. Faces 8 to 11 are first cascades, their splits in
+    // rows 12 to 15: 8 drawn in place, 9 held where it was, 10 held while its
+    // matrix moved on, 11 swapped in behind the light.
+    let serviced = [
+        1u32,
+        3,
+        4 | HELD,
+        5 | HELD,
+        6 | SWAPPED,
+        7 | SWAPPED,
+        8 | SPLITS,
+        9 | HELD | SPLITS,
+        10 | HELD | SPLITS,
+        11 | SWAPPED | SPLITS,
+    ];
     let mut jobs = vec![serviced.len() as u32, REGION];
     jobs.extend(serviced);
     // `LightMatrix` is 24 words: 16 of matrix, then atlas and policy.
@@ -305,6 +320,7 @@ fn retiring_publishes_the_matrix_and_clears_only_the_serviced_faces() {
     let mut frozen: Vec<u32> = (0..FACES * 24).map(|i| 9000 + i).collect();
     let matrix = |face: usize| face * 24..face * 24 + 16;
     published[matrix(4)].copy_from_slice(&desired[matrix(4)]);
+    published[matrix(9)].copy_from_slice(&desired[matrix(9)]);
     frozen[matrix(6)].copy_from_slice(&desired[matrix(6)]);
     let dirty = vec![7u32; FACES as usize];
     let pages = vec![9u32; FACES as usize * 2];
@@ -372,8 +388,11 @@ fn retiring_publishes_the_matrix_and_clears_only_the_serviced_faces() {
         for word in 0..24 {
             let at = face * 24 + word;
             let source = match face {
-                1 | 3 if word < 16 => &desired,
-                6 | 7 if word < 16 => &frozen,
+                1 | 3 | 8 if word < 16 => &desired,
+                6 | 7 | 11 if word < 16 => &frozen,
+                // The splits are four words.
+                12 | 13 if word < 4 => &desired,
+                15 if word < 4 => &frozen,
                 _ => &published,
             };
             assert_eq!(published_after[at], source[at], "face {face} word {word}");
@@ -384,10 +403,12 @@ fn retiring_publishes_the_matrix_and_clears_only_the_serviced_faces() {
     let counts_after = read_buffer(&device, &queue, &buffers[5]);
     for face in 0..FACES as usize {
         // Face 7's frozen matrix was published but is behind: dirty in both
-        // layers, every page. Face 5 keeps what it had.
+        // layers, every page; so is face 11's. Faces 5 and 10 keep what they
+        // had. A splits row is clean once the current splits are published.
         let (dirty, pages, count) = match face {
-            1 | 3 | 4 | 6 => (0, 0, 0),
-            7 => (3, u32::MAX, 11),
+            1 | 3 | 4 | 6 | 8 | 9 => (0, 0, 0),
+            7 | 11 => (3, u32::MAX, 11),
+            12 | 13 => (0, 9, 11),
             _ => (7, 9, 11),
         };
         assert_eq!(dirty_after[face], dirty, "dirty {face}");

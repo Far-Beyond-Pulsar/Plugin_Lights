@@ -309,10 +309,12 @@ impl ShadowDirtyBuffers {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ShadowFaceMode {
-    /// Drawn in place against the light's desired matrix.
+    /// Both layers are drawn in place against the light's desired matrix. The
+    /// CPU knows the static layer to be stale, or the light to follow the camera.
     InPlace = 0,
-    /// Static layer is being rebuilt across frames into the spread back tile;
-    /// only the dynamic layer draws in place against the published matrix.
+    /// Only the dynamic layer draws, in place against the published matrix: the
+    /// static layer is not known to be stale, its rebuild waits for room in the
+    /// budget, or it is being rebuilt across frames into the spread back tile.
     Held = 1,
     /// Final slice of a spread static rebuild reaches the atlas; dynamic layer
     /// and transmittance draw against the spread frozen matrix.
@@ -435,9 +437,14 @@ impl ShadowAtlasControl {
         self.0.lock().unwrap().textures_changed = true;
     }
 
-    /// Casters came or went this frame, as the CPU knows it: every face is
-    /// visited now, not when the GPU's dirty bits are read back frames later.
-    /// Those bits still decide on the GPU which faces are drawn.
+    /// Casters came or went this frame, as the CPU knows it: the faces' dynamic
+    /// layers are visited now, not when the GPU's dirty bits are read back frames
+    /// later. Those bits still decide on the GPU which faces are drawn. One frame
+    /// visits at most 192 faces this way, those known to be dirty first; the rest
+    /// wait for their bits. A face that has no static layer for its light yet
+    /// waits until the budget has room for one.
+    /// Without `MULTI_DRAW_INDIRECT_COUNT` it changes nothing: the draws follow a
+    /// count read back as late as the bits.
     pub fn notify_casters_changed(&self) {
         self.0.lock().unwrap().casters_changed = true;
     }
