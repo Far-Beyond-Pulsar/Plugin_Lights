@@ -40,7 +40,8 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 - **Works with, when they are enabled**: view icons and meshes, through
   `view-icons-api` and `helio-mesh-api`. All optional.
 - **What another plugin simulates lights the scene** through `LiveLight` (`helio-light-api`): a plain component with
-  the candela an object gives and the ball it comes from. The plugin keeps a point light on each such object
+  the candela an object gives and the ball it comes from, or the level disc, which shines up as a pool of lava does.
+  The plugin keeps a point light on each such object, or a disc light
   (`lights_component::live`), so a fire has the shadows and the light tree's sampling that a placed lamp has, and
   whoever simulates it names no light component.
 - **How a light is evaluated** has one owner: `light_arrival` (the falloff and

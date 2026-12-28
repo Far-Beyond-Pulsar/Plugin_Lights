@@ -80,6 +80,7 @@ mod tests {
         let live = LiveLight {
             intensity: [40.0, 10.0, 0.0],
             radius: 0.5,
+            is_surface: false,
         };
         let fire = world.spawn_bundle((pulsar_scene_model::Transform::default(), live));
         let mut lights = LiveLights;
@@ -106,5 +107,25 @@ mod tests {
         );
         lights.show(&mut world);
         assert_eq!(lamp(&world, fire), ([0.0, 0.0, 1.0, 5.0], 10.0, 0.5));
+    }
+
+    #[test]
+    fn a_live_surface_shines_up_as_a_disc() {
+        let mut world = World::new();
+        let live = LiveLight {
+            intensity: [40.0, 10.0, 0.0],
+            radius: 2.0,
+            is_surface: true,
+        };
+        let lava = world.spawn_bundle((pulsar_scene_model::Transform::default(), live));
+        LiveLights.show(&mut world);
+        let lamps = enabled_components_of::<LightComponent>(&world, lava);
+        let row = lights_component::LightSourceRow::of(lamps[0].1);
+        assert_eq!(
+            row.shape[..2],
+            [helio_light_api::LightShape::Disk as u32 as f32, 2.0]
+        );
+        assert_eq!(row.color_intensity[3], 40.0);
+        assert!(row.direction_outer[1] > 0.999, "{:?}", row.direction_outer);
     }
 }

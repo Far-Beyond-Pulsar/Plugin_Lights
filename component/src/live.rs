@@ -1,5 +1,5 @@
 //! Lights the scene with what other plugins' objects give
-//! ([`helio_light_api::LiveLight`]): a point light on the object.
+//! ([`helio_light_api::LiveLight`]): a light of its own on the object.
 
 use std::any::Any;
 
@@ -9,30 +9,38 @@ use pulsar_scene_model::attachments::instances;
 use pulsar_scenedb::phase::SimulateB;
 use pulsar_scenedb::{Entity, Subsystem, World};
 
-use crate::{IntensityUnits, LightComponent, LightType};
+use crate::{AreaShape, IntensityUnits, LightComponent, LightType};
 
 /// Lux at which a light ends: a five hundredth of a dim room's.
 const LEAST: f32 = 0.05;
 
 /// Makes `light` shine as `live` does. False when it does already.
 fn set(light: &mut LightComponent, live: &LiveLight) -> bool {
+    let light_type = if live.is_surface {
+        LightType::Area
+    } else {
+        LightType::Point
+    };
     let intensity = live.intensity.into_iter().fold(0.0, f32::max);
     let [r, g, b] = live
         .intensity
         .map(|part| part / intensity.max(f32::MIN_POSITIVE));
     let before = (
+        light.general.light_type,
         light.intensity.intensity,
         light.color.color,
         light.attenuation.range,
         light.attenuation.source_radius,
     );
     let now = (
+        light_type,
         intensity,
         [r, g, b, 1.0],
         (intensity / LEAST).sqrt(),
         live.radius,
     );
     (
+        light.general.light_type,
         light.intensity.intensity,
         light.color.color,
         light.attenuation.range,
@@ -43,10 +51,12 @@ fn set(light: &mut LightComponent, live: &LiveLight) -> bool {
 
 fn new(live: &LiveLight) -> LightComponent {
     let mut light = LightComponent::default();
-    light.general.light_type = LightType::Point;
     light.general.movability = ObjectMovability::Movable;
     light.general.editor_icon = false;
     light.intensity.intensity_units = IntensityUnits::Candelas;
+    // Of a surface: a light shines down by itself.
+    light.attenuation.area_shape = AreaShape::Disk;
+    light.advanced.rotation_offset = [180.0, 0.0, 0.0];
     set(&mut light, live);
     light
 }
