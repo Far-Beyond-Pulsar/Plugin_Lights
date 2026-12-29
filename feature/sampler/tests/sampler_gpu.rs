@@ -1073,6 +1073,7 @@ fn query_no_direct_infinite_skips_budgeted_infinite_lights_only() {
     let direct = DirectSettings {
         enabled: true,
         infinite_budget: 1,
+        quality: helio_light_api::DirectQuality::Resampled,
         ..Default::default()
     };
     let n_queries = 512u32;
@@ -1134,6 +1135,7 @@ fn empty_rows_do_not_crowd_the_sun_out_of_the_infinite_budget() {
     let direct = DirectSettings {
         enabled: true,
         infinite_budget: 4,
+        quality: helio_light_api::DirectQuality::Resampled,
         ..Default::default()
     };
     let queries: Vec<LightQuery> = (0..512u32)
