@@ -232,8 +232,12 @@ pub struct SunPageManager {
     planner: SunPlanner,
     resources: SunPageResources,
     readbacks: Vec<Readback>,
-    /// Whether `requests`'s header currently carries a live epoch/window.
-    stamped: bool,
+    /// `requests`'s header as last stamped (invalid: no live epoch).
+    stamped: SunOcclusionRequestHeader,
+    /// The first frame since which no reader's marks were lost: those of a
+    /// frame that no readback slot was free for wait in the buffer for the
+    /// next copy, where they can.
+    unbroken: u64,
     frames: Frames,
     texels: TerrainTexels,
     /// Whether terrain left: its texels are emptied before the next fill.
@@ -325,7 +329,8 @@ impl SunPageManager {
                     state: ReadbackState::Free,
                 })
                 .collect(),
-            stamped: false,
+            stamped: SunOcclusionRequestHeader::empty(),
+            unbroken: 0,
             planner,
             frames: Frames::default(),
             texels: TerrainTexels {
@@ -350,7 +355,7 @@ impl SunPageManager {
     pub(crate) fn take_terrain(&mut self, voxel: f64) {
         if self.planner.take_terrain(voxel) {
             // The requests stamped were for the plan that is gone.
-            self.stamped = false;
+            self.stamped = SunOcclusionRequestHeader::empty();
         } else {
             self.planner.reports.add_filler(SunLayer::Terrain);
         }
@@ -389,7 +394,7 @@ impl SunPageManager {
             self.frames.changes.clear();
             self.frames.refined.clear();
             self.frames.rows = None;
-            self.stamped = false;
+            self.stamped = SunOcclusionRequestHeader::empty();
             self.empty_terrain = true;
         }
     }
@@ -609,8 +614,10 @@ impl SunPageManager {
     /// Ends frame `frame`, if `layer` ran it and has not yet: records into
     /// `encoder` the tables' changed rows, the near planes, the frame for the
     /// eye at `eye` (world), and the self-describing request buffer: the
-    /// previous frame's marks copied to a readback slot, the bitset cleared,
-    /// and frame `frame`'s header stamped so GPU writers validate against the
+    /// previous frame's marks copied to a readback slot, the bitset cleared
+    /// (with every slot on its way the marks stay for the next copy, while
+    /// they are for the same epoch and eye pages), and frame `frame`'s header
+    /// stamped so GPU writers validate against the
     /// exact epoch and eye pages. The caller flushes `uploads`.
     pub(crate) fn end_frame(
         &mut self,
@@ -647,7 +654,8 @@ impl SunPageManager {
             bytemuck::cast_slice(&near),
         );
         uploads.write(encoder, &self.resources.frame, 0, bytemuck::bytes_of(&gpu));
-        if self.stamped {
+        let mut waiting = self.stamped.is_valid();
+        if waiting {
             if let Some(r) = self
                 .readbacks
                 .iter_mut()
@@ -661,21 +669,28 @@ impl SunPageManager {
                     SUN_OCCLUSION_REQUEST_BYTES,
                 );
                 r.state = ReadbackState::Copied;
+                waiting = false;
             }
         }
-        encoder.clear_buffer(
-            &self.resources.requests,
-            SUN_OCCLUSION_REQUEST_HEADER_BYTES,
-            None,
-        );
         let header = SunOcclusionRequestHeader::for_frame(&gpu, frame);
+        let same = (self.stamped.epoch, self.stamped.eye_pages) == (header.epoch, header.eye_pages);
+        if !(waiting && same) {
+            encoder.clear_buffer(
+                &self.resources.requests,
+                SUN_OCCLUSION_REQUEST_HEADER_BYTES,
+                None,
+            );
+            if waiting {
+                self.unbroken = frame;
+            }
+        }
         uploads.write(
             encoder,
             &self.resources.requests,
             0,
             bytemuck::bytes_of(&header),
         );
-        self.stamped = header.is_valid();
+        self.stamped = header;
     }
 
     /// Maps the request copies just submitted. Only the runner's call counts:
@@ -717,6 +732,14 @@ impl SunPageManager {
     /// inputs so far.
     pub fn stats_current(&self) -> bool {
         self.planner.stats_current()
+    }
+
+    /// Whether the plan taken last knew every page that readers asked for
+    /// in `frames` frames from `since` on. A host that stops drawing a still
+    /// view waits for as many frames as its readers take to ask for all they
+    /// read.
+    pub fn heard(&self, since: u64, frames: u64) -> bool {
+        self.planner.heard(since.max(self.unbroken), frames)
     }
 
     /// The minimum level kept resident ([`SunPageStats`]' log).
