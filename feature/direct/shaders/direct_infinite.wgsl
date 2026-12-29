@@ -229,7 +229,7 @@ fn ask_of(id: vec3<u32>) -> InfiniteAsk {
         return lit;
     }
     let n_geo = history_face(textureLoad(guide_face, p, 0).r);
-    let off = scene_surface_offset(at.xyz, width);
+    let off = scene_surface_offset(at.xyz, 0.0);
     // Only flip onto the back face for thin two-sided surfaces (e.g. leaves);
     // opaque surfaces with tilted shading normals (sloped terrain steps, normal
     // maps) must always offset strictly outward along `n_geo`.
