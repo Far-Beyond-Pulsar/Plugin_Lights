@@ -144,7 +144,6 @@ impl RenderPass for Probe {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let mut cmds = ctx.graphics_cmds();
-        self.lights.clear(&mut cmds);
         self.rays.clear(&mut cmds);
         self.pdfs.clear(&mut cmds);
         Ok(())

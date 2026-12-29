@@ -1138,15 +1138,6 @@ impl RenderPass for DirectPass {
                 cmds.clear_buffer(&buffers.layers_dispatch, 0, None);
             }
         }
-        if self.stage == Stage::Combine {
-            if let Some(samples) = state
-                .buffers
-                .as_ref()
-                .and_then(|b| b.exact_samples.as_ref())
-            {
-                cmds.clear_buffer(samples, 0, None);
-            }
-        }
         for &(scope, pipeline) in scopes {
             let Some(group0) = state.bind_pipeline(ctx, &self.io, pipeline) else {
                 continue;

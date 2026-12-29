@@ -13,8 +13,8 @@ pub use component::LightComponent;
 pub use component::LightComponentGpuMirror;
 #[cfg(feature = "gpu")]
 pub use source_row::{
-    LIGHT_SOURCE_ENABLED_BIT, LIGHT_SOURCE_NO_ICON_BIT, LIGHT_SOURCES_BUFFER, LightSourceRow, MAX_SUN_ANGULAR_RADIUS_DEGREES,
-    sun_angular_radius,
+    LIGHT_SOURCE_ENABLED_BIT, LIGHT_SOURCE_NO_ICON_BIT, LIGHT_SOURCES_BUFFER, LightSourceRow,
+    MAX_SUN_ANGULAR_RADIUS_DEGREES, sun_angular_radius,
 };
 pub use sub_props::{EmitterDiskTexture, IesProfilePath, LightFunctionMaterialPath};
 
