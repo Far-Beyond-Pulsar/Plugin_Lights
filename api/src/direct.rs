@@ -29,11 +29,12 @@ impl DirectBuilt {
 pub enum DirectQuality {
     /// Resampled Importance Sampling (ReSTIR DI) over the frame's light tree
     /// and occlusion stream, plus denoised infinite-light visibility.
-    #[default]
     Resampled,
     /// Closed-form analytic evaluation over z-binned local lights (LTC for
     /// shaped lights, shadow atlas for shadows) plus denoised infinite-light
-    /// visibility on the primary view.
+    /// visibility on the primary view. The default: it draws no random
+    /// sample a local light, so it has none of the resampled method's noise.
+    #[default]
     Analytic,
 }
 
@@ -47,8 +48,8 @@ impl DirectQuality {
 
     pub fn parse(value: &str) -> Self {
         match value {
-            "analytic" => Self::Analytic,
-            _ => Self::Resampled,
+            "resampled" => Self::Resampled,
+            _ => Self::Analytic,
         }
     }
 }
@@ -101,8 +102,8 @@ impl Default for DirectSettings {
 pub const DIRECT: Group = Group {
     key: "direct",
     title: "Direct Light",
-    description: "Direct light at the pixels from every local light and emitter: light samples \
-                  resampled and reused across frames and neighbours (ReSTIR DI)",
+    description: "Direct light at the pixels from every local light and emitter: computed in \
+                  closed form with shadow maps, or sampled and reused (ReSTIR DI)",
     settings: &[
         toggle(
             "enabled",
@@ -119,7 +120,7 @@ pub const DIRECT: Group = Group {
                 choice("resampled", "Resampled (ReSTIR DI)"),
                 choice("analytic", "Analytic (Closed Form)"),
             ],
-            "resampled",
+            "analytic",
             "Resample lights through the light tree (ReSTIR DI) or evaluate z-binned lights analytically with LTC and shadow maps",
         ),
         pick(
@@ -308,11 +309,11 @@ mod tests {
     fn every_choice_maps() {
         let defaults = DirectSettings::default();
         assert!(defaults.enabled && defaults.reuse);
-        assert_eq!(defaults.quality, DirectQuality::Resampled);
-        let analytic = defaults.with_choices(|k| (k == "quality").then(|| "analytic".into()));
-        assert_eq!(analytic.quality, DirectQuality::Analytic);
-        let resampled = analytic.with_choices(|k| (k == "quality").then(|| "resampled".into()));
+        assert_eq!(defaults.quality, DirectQuality::Analytic);
+        let resampled = defaults.with_choices(|k| (k == "quality").then(|| "resampled".into()));
         assert_eq!(resampled.quality, DirectQuality::Resampled);
+        let analytic = resampled.with_choices(|k| (k == "quality").then(|| "analytic".into()));
+        assert_eq!(analytic.quality, DirectQuality::Analytic);
         assert_eq!(
             (
                 defaults.candidates,
