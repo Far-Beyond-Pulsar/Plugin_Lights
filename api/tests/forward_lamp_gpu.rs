@@ -141,7 +141,7 @@ fn sky_frame() -> Vec<f32> {
 }
 
 fn lit(cases: &[(GpuLight, Case)], cloud: bool) -> Option<Vec<Lit>> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok();
     let Some(adapter) = adapter else {
         assert!(

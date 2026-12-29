@@ -76,7 +76,7 @@ fn lists(directional: &[u32], locals: u32, remapped: &[u32]) -> Vec<u32> {
 
 /// x, y, view depth, whether the pixel is remapped.
 fn walked(data: &[u32], points: &[(f32, f32, f32, u32); POINTS]) -> Option<Vec<Vec<u32>>> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
         assert!(
             !std::env::var("PULSAR_REQUIRE_GPU").is_ok_and(|value| value == "1"),

@@ -45,7 +45,7 @@ const GUARD: Duration = Duration::from_secs(300);
 const TILES: usize = 4;
 
 fn adapter() -> Option<wgpu::Adapter> {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()

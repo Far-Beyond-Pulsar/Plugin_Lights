@@ -130,7 +130,7 @@ fn adapter() -> &'static wgpu::Adapter {
     ADAPTER.get_or_init(|| {
         let mut descriptor = helio_core::wgpu_instance_descriptor();
         descriptor.backends = wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(descriptor);
+        let instance = wgpu::Instance::new(descriptor.with_env());
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
