@@ -413,7 +413,7 @@ struct Leaves {
 fn visibility_row_parts(x: vec3<f32>, from_face: Leaves, width: f32, light: u32, dir: vec3<f32>, distance: f32) -> VisibilityRow {
     let face = select(from_face.n, -from_face.n, from_face.both_sides && dot(dir, from_face.n) < 0.0);
     let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_SURFACES), direct.info.w);
-    let ray = light_occlusion_ray(x, face, width, dir, distance, DIRECT_FAR_REACH, cone);
+    let ray = light_occlusion_ray(x, face, dir, distance, DIRECT_FAR_REACH, cone);
     return VisibilityRow(ray, scene_occlusion_ask(light, SCENE_ORIGIN_SURFACE));
 }
 
