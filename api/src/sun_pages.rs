@@ -327,8 +327,8 @@ struct Epoch {
     /// Pages asked for the first time since the last plan (their
     /// neighbours are prefetched: the view moving onto them).
     newly: Vec<PageKey>,
-    /// The latest frame whose requests were read for it.
-    heard: Option<u64>,
+    /// The first and the latest frame whose requests were read for it.
+    heard: Option<(u64, u64)>,
     /// The other volumes as the pages know them, placed from the epoch's
     /// ([`Self::place`]).
     others: Vec<Placed>,
@@ -600,6 +600,11 @@ pub struct SunPageStats {
     pub coarse: usize,
     pub prefetch: usize,
     pub traced: usize,
+    /// Pages asked for (missing, stale or coarse) that the plan leaves to
+    /// later frames. What it traces is done in the frame that takes it,
+    /// before that frame draws: a page that one of a still view's random sun
+    /// rays asks for, once in many frames, leaves nothing to wait for.
+    pub left: usize,
     pub views: usize,
     pub epochs: usize,
     pub out_of_pages: bool,
@@ -866,7 +871,8 @@ impl SunPages {
             return;
         };
         let per_level = (WINDOW * WINDOW) as usize;
-        e.heard = Some(e.heard.map_or(asking.frame, |h| h.max(asking.frame)));
+        let f = asking.frame;
+        e.heard = Some(e.heard.map_or((f, f), |(a, b)| (a.min(f), b.max(f))));
         for (w, &word) in words.iter().enumerate() {
             let mut bits = word;
             while bits != 0 {
@@ -1105,7 +1111,7 @@ impl SunPages {
         // Dynamic VSM resolution LOD bias driven strictly by recent demand
         // (anchored to `e.heard`, independent of GPU readback latency) rather
         // than the 30-frame LRU retention window `e.asked`.
-        let ref_frame = e.heard.unwrap_or(frame);
+        let ref_frame = e.heard.map_or(frame, |h| h.1);
         let mut recent_by_level = [0usize; LEVELS];
         let mut recent_total = 0usize;
         for (k, &f) in &e.asked {
@@ -1399,6 +1405,7 @@ impl SunPages {
             }
         }
         stats.traced = views.iter().map(|v| v.pages.len()).sum();
+        stats.left = self.epochs[0].todo.len();
         stats.views = views.len();
         stats.resident = self.epochs.iter().map(|e| e.resident.len()).sum();
         self.stats = stats;
@@ -1518,6 +1525,9 @@ pub struct Planned {
     /// Whether its inputs' residency was settled (`PlanJob::settled`): only
     /// such a plan has queued the pages a settled cut traces again.
     pub settled: bool,
+    /// The first and the latest frame whose requests for the current epoch's
+    /// pages the plan knew.
+    pub heard: Option<(u64, u64)>,
     pub parts: [f64; 3],
     pub spent: Vec<Vec<u32>>,
 }
@@ -1579,6 +1589,8 @@ pub(crate) struct SunPlanner {
     /// ([`Planned::settled`]): its stats then count the pages a settled cut
     /// traces again; an earlier plan's do not yet.
     pub planned_settled: bool,
+    /// [`Planned::heard`] of the plan taken last.
+    heard: Option<(u64, u64)>,
     /// Request word buffers to reuse.
     pub spare: Vec<Vec<u32>>,
 }
@@ -1630,6 +1642,7 @@ impl SunPlanner {
                         lod_bias: pages.lod_bias,
                         stats: pages.stats,
                         settled: job.settled,
+                        heard: pages.epochs.first().and_then(|e| e.heard),
                         parts: [t0, t1 - t0, clock.elapsed().as_secs_f64() * 1e3 - t1],
                         spent: job.asked.drain(..).map(|(_, words)| words).collect(),
                     };
@@ -1682,6 +1695,7 @@ impl SunPlanner {
             lod_bias: 0,
             stats: SunPageStats::default(),
             planned_settled: false,
+            heard: None,
             spare: Vec::new(),
         }
     }
@@ -1734,6 +1748,7 @@ impl SunPlanner {
         self.lod_bias = 0;
         self.stats = SunPageStats::default();
         self.planned_settled = false;
+        self.heard = None;
     }
 
     /// Terrain whose finest detail is `voxel` m comes to pages made without
@@ -1827,6 +1842,19 @@ impl SunPlanner {
         self.planned_settled || (!self.in_flight && self.next.is_none())
     }
 
+    /// Whether the plan taken last knew the current epoch's requests of
+    /// `frames` frames from `since` on: requests come back a few frames late,
+    /// so the first plans of a view that just came to rest know only some of
+    /// its pages. (The latest frame heard stands for those before it: marks
+    /// no copy took come with the next, see [`crate::SunPageManager::heard`].
+    /// A planner that stopped for good hears no more: nothing to wait for.)
+    pub fn heard(&self, since: u64, frames: u64) -> bool {
+        self.stopped
+            || self
+                .heard
+                .is_some_and(|(first, last)| last + 1 >= first.max(since) + frames)
+    }
+
     /// The plan on its way, if it is done (never waits): its epochs and
     /// stats kept; the inputs gathered since go to the planner.
     pub fn try_take(&mut self) -> Option<Planned> {
@@ -1854,6 +1882,7 @@ impl SunPlanner {
         self.lod_bias = planned.lod_bias;
         self.stats = planned.stats;
         self.planned_settled = planned.settled;
+        self.heard = planned.heard;
         self.spare.append(&mut planned.spent);
         if let Some(next) = self.next.take() {
             let restarts = self.restarts;
@@ -2108,6 +2137,93 @@ mod tests {
         assert_eq!(views[0].level, 3);
         let eye_page = asking.eye_pages[3];
         assert_eq!(views[0].pages[0].0.page, [eye_page[0] + 10, eye_page[1]]);
+        // The frame that takes the plan traces the page: none is left.
+        assert_eq!((pages.stats.missing, pages.stats.left), (1, 0));
+        // More pages than a frame traces: left until the last are.
+        frame += 1;
+        let row = 3 * (WINDOW * WINDOW) as usize / 32;
+        words[row..row + 8].fill(u32::MAX);
+        pages.asked(&Asking { frame, ..asking }, &words);
+        let mut waited = 0;
+        loop {
+            pages.begin(frame, eye, sun, 0);
+            pages.plan(frame, true);
+            let stats = pages.stats;
+            assert!(stats.missing <= stats.left + stats.traced, "{stats:?}");
+            if stats.left == 0 {
+                break;
+            }
+            waited += 1;
+            frame += 1;
+            assert!(waited < 30, "{stats:?}");
+        }
+        assert!(waited > 1, "{waited} frames for 256 pages");
+    }
+
+    #[test]
+    fn a_round_of_requests_is_heard_once_every_frame_of_it_is() {
+        const ROUND: u64 = 16;
+        let mut thread = SunPlanner::spawn("test", 0.1);
+        let eye = DVec3::new(0.0, 1000.0, 0.0);
+        let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
+        let words = LEVELS * (WINDOW * WINDOW) as usize / 32;
+        // A plan for `frame` that knows the requests `asked` holds.
+        let plan = |thread: &mut SunPlanner, frame, sun, asked: Vec<(Asking, Vec<u32>)>| {
+            thread.queue(PlanJob {
+                frame,
+                eye,
+                sun,
+                turn: TURN,
+                volumes: vec![ball(0, 1000.0, DVec3::ZERO, 0.0)],
+                primary: 0,
+                settled: true,
+                asked,
+                changes: Vec::new(),
+                refined: Vec::new(),
+            });
+            while thread.try_take().is_none() {
+                std::thread::yield_now();
+            }
+        };
+        let ask = |thread: &SunPlanner, frame| Asking {
+            epoch: thread.current().unwrap().id,
+            frame,
+            eye_pages: thread.eye_pages(eye),
+        };
+        assert!(!thread.heard(0, ROUND), "no plan yet");
+        plan(&mut thread, 0, sun, Vec::new());
+        assert!(!thread.heard(0, ROUND), "no requests yet");
+        // The view comes to rest in frame 10.
+        for drawn in 0..10 + ROUND {
+            assert!(!thread.heard(10, ROUND), "before frame {drawn}'s requests");
+            let asking = ask(&thread, drawn);
+            plan(&mut thread, drawn + 1, sun, vec![(asking, vec![0; words])]);
+        }
+        assert!(thread.heard(10, ROUND));
+        // A stray ray's page, asked for and traced later on, changes nothing.
+        let frame = 10 + ROUND;
+        let mut stray = vec![0; words];
+        stray[3 * (WINDOW * WINDOW) as usize / 32] = 1;
+        let asking = ask(&thread, frame);
+        plan(&mut thread, frame + 1, sun, vec![(asking, stray)]);
+        assert_eq!((thread.stats.missing, thread.stats.left), (1, 0));
+        assert!(thread.heard(10, ROUND));
+        // The view moves and rests again; then the sun jumps to a new epoch,
+        // whose own pages are asked for anew.
+        assert!(!thread.heard(frame, ROUND));
+        let sun = glam::DQuat::from_rotation_y(4.0 * JUMP).mul_vec3(sun);
+        // (Its first plan is taken a few frames after the one it was made for.)
+        plan(&mut thread, frame + 2, sun, Vec::new());
+        let begun = frame + 5;
+        for drawn in begun..begun + ROUND {
+            assert!(!thread.heard(10, ROUND), "before frame {drawn}'s requests");
+            let asking = ask(&thread, drawn);
+            plan(&mut thread, drawn + 1, sun, vec![(asking, vec![0; words])]);
+        }
+        assert!(thread.heard(10, ROUND));
+        // A planner that stopped for good hears no more.
+        thread.stopped = true;
+        assert!(thread.heard(u64::MAX - ROUND, ROUND));
     }
 
     #[test]
