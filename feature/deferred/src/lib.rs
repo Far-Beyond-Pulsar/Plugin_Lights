@@ -2341,7 +2341,7 @@ mod layout_tests {
     #[test]
     fn gpu_a_surface_with_no_light_on_it_is_black() {
         let Some((device, queue)) = pollster::block_on(async {
-            let adapter = wgpu::Instance::default()
+            let adapter = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env())
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     force_fallback_adapter: true,
                     ..Default::default()
