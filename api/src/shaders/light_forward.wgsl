@@ -20,7 +20,7 @@ fn light_forward_terrain_sun_occ(world_pos: vec3<f32>, N: vec3<f32>) -> f32 {
 }
 
 fn light_forward_sun_factor(light: GpuLight, terrain_sun_occ: f32) -> f32 {
-    if light.light_type != LIGHT_DIRECTIONAL || sun_occlusion_frame.info.x <= 0.0 {
+    if sun_occlusion_frame.info.x <= 0.0 {
         return 1.0;
     }
     let to_light = normalize(-light.direction_outer.xyz);
@@ -92,33 +92,13 @@ fn light_forward(
     metallic:    f32,
 ) -> ForwardLight {
     let h = light_zbin_header();
-    var out = LIGHT_FORWARD_NONE;
     let surface = light_forward_surface(N, V, F0, albedo, roughness, metallic);
-    if h.dir_count > 0u {
-        let terrain_sun_occ = light_forward_terrain_sun_occ(world_pos, N);
-        for (var i = 0u; i < h.dir_count; i++) {
-            let light = lights[light_zbin_dir_index(i)];
-            let open = light_forward_open(light, world_pos, surface);
-            let sun_occ = light_forward_sun_factor(light, terrain_sun_occ);
-            if sun_occ <= 0.0 || all(open.diffuse + open.specular <= vec3<f32>(0.0)) { continue; }
-            out = light_forward_add(out, open, light_visibility(light, world_pos, N, frag_xy) * sun_occ);
-        }
-    }
-    if h.local_count == 0u || h.num_tiles_x == 0u || h.words_per_tile == 0u {
-        return out;
-    }
+    var terrain_sun_occ = 1.0;
+    if h.dir_count > 0u { terrain_sun_occ = light_forward_terrain_sun_occ(world_pos, N); }
     let view_z = -(cameras[0].view * vec4<f32>(world_pos, 1.0)).z;
-    let range = light_zbin_range(light_zbin_of(h, view_z));
-    if range.x > range.y || range.x >= h.local_count {
-        return out;
-    }
-    let max_s = min(range.y, h.local_count - 1u);
-    let tile = light_zbin_tile(h, frag_xy);
-    let w_first = range.x >> 5u;
-    let w_last = max_s >> 5u;
     // Where visibility has a cost a light (a ray), a point asks for `samples`
-    // lights at most: every light that lights it while they are that few,
-    // else that many drawn by what each would give unoccluded (weighted
+    // local lights at most: every light that lights it while they are that
+    // few, else that many drawn by what each would give unoccluded (weighted
     // reservoirs, so the sum stays right on average), whatever the count of
     // lights here.
     let samples = min(light_visibility_samples(), LIGHT_FORWARD_MAX_SAMPLES);
@@ -128,20 +108,36 @@ fn light_forward(
     var count = 0u;
     var total = 0.0;
     var seed = helio_pcg(u32(frag_xy.x) ^ helio_pcg(u32(frag_xy.y) ^ helio_pcg(u32(cameras[0].jitter_frame.z) ^ bitcast<u32>(view_z))));
-    for (var w = w_first; w <= w_last; w++) {
-        var mask = light_zbin_tile_word(h, tile, w, range.x, max_s);
-        while mask != 0u {
-            let bit = countTrailingZeros(mask);
-            mask &= mask - 1u;
-            let index = light_zbin_sorted_light(h, w * 32u + bit);
-            let light = lights[index];
-            let open = light_forward_open(light, world_pos, surface);
-            let weight = dot(open.diffuse + open.specular, vec3<f32>(0.2126, 0.7152, 0.0722));
-            if weight <= 0.0 { continue; }
-            if samples == 0u {
-                out = light_forward_add(out, open, light_visibility(light, world_pos, N, frag_xy));
-                continue;
+    // The lists' lights, then the chosen ones among them, all lit in this one
+    // loop: a driver writes the lighting out at every place that calls it.
+    var out = LIGHT_FORWARD_NONE;
+    var walk = light_zbin_walk(h, frag_xy, view_z);
+    var chosen = 0u;
+    var choosing = true;
+    loop {
+        var index = LIGHT_ZBIN_END;
+        var share = 1.0;
+        if choosing {
+            index = light_zbin_next(h, &walk);
+            choosing = index != LIGHT_ZBIN_END;
+        }
+        if !choosing {
+            if chosen >= min(count, samples) { break; }
+            index = first[chosen];
+            if count > samples {
+                index = drawn[chosen];
+                share = total / (f32(samples) * drawn_weight[chosen]);
             }
+            chosen++;
+        }
+        let light = lights[index];
+        let open = light_forward_open(light, world_pos, surface);
+        let weight = dot(open.diffuse + open.specular, vec3<f32>(0.2126, 0.7152, 0.0722));
+        if weight <= 0.0 { continue; }
+        if light.light_type == LIGHT_DIRECTIONAL {
+            share = light_forward_sun_factor(light, terrain_sun_occ);
+            if share <= 0.0 { continue; }
+        } else if choosing && samples > 0u {
             if count < samples { first[count] = index; }
             count++;
             total += weight;
@@ -152,13 +148,8 @@ fn light_forward(
                     drawn_weight[k] = weight;
                 }
             }
+            continue;
         }
-    }
-    for (var k = 0u; k < min(count, samples); k++) {
-        let every = count <= samples;
-        let light = lights[select(drawn[k], first[k], every)];
-        let share = select(total / (f32(samples) * drawn_weight[k]), 1.0, every);
-        let open = light_forward_open(light, world_pos, surface);
         out = light_forward_add(out, open, light_visibility(light, world_pos, N, frag_xy) * share);
     }
     return out;
