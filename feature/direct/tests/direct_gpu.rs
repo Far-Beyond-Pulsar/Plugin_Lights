@@ -1840,8 +1840,9 @@ const LACQUER_WGSL: &str = "
 //!use frame_surface
 override ROUGHNESS: f32;
 struct Extensions {
-    @location(0) sss: vec4<f32>,
-    @location(1) extra: vec4<f32>,
+    // The flags, in the alpha (the pipeline masks the rest).
+    @location(0) orm: vec4<f32>,
+    @location(1) lobes: vec2<u32>,
 }
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -1849,22 +1850,27 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 }
 @fragment
 fn fs() -> Extensions {
-    return Extensions(vec4<f32>(1.0, 0.0, 0.0, ROUGHNESS), vec4<f32>(0.0, 0.0, 0.0, f32(SURFACE_FLAG_CLEARCOAT)));
+    var coat = surface_data(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, 0.0, vec3<f32>(0.0));
+    coat.flags = SURFACE_FLAG_CLEARCOAT;
+    coat.subsurface_color = vec3<f32>(1.0, 0.0, 0.0);
+    coat.subsurface_radius = ROUGHNESS;
+    let t = gbuffer_surface_texels(coat);
+    return Extensions(t.orm, t.lobes);
 }
 ";
 
 /// The surface extensions the coat draws over.
 #[derive(Clone, Copy)]
 struct LacquerPorts {
-    sss: Port<Texture>,
-    extra: Port<Texture>,
+    orm: Port<Texture>,
+    lobes: Port<Texture>,
 }
 
 impl Ports for LacquerPorts {
     fn declare(io: &mut Io) -> Self {
         Self {
-            sss: io.draw("sss", helio_frame_api::gbuffer::SSS),
-            extra: io.draw("extra", helio_frame_api::gbuffer::EXTRA),
+            orm: io.draw("orm", helio_frame_api::gbuffer::ORM),
+            lobes: io.draw("lobes", helio_frame_api::gbuffer::LOBES),
         }
     }
 }
@@ -1903,10 +1909,13 @@ impl LacquerPass {
             &[helio_frame_api::gbuffer::SURFACE_SNIPPET],
         );
         let targets = [
-            helio_frame_api::gbuffer::SSS_FORMAT,
-            helio_frame_api::gbuffer::EXTRA_FORMAT,
-        ]
-        .map(|format| Some(format.into()));
+            Some(wgpu::ColorTargetState {
+                format: helio_frame_api::gbuffer::ORM_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALPHA,
+            }),
+            Some(helio_frame_api::gbuffer::LOBES_FORMAT.into()),
+        ];
         #[allow(clippy::disallowed_methods)] // a test's one-off pipeline, not a pass's
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Lacquer"),
@@ -1951,7 +1960,7 @@ impl helio_core::RenderPass for LacquerPass {
     }
 
     fn execute(&mut self, ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
-        let views = [ctx.view(self.ports.sss), ctx.view(self.ports.extra)];
+        let views = [ctx.view(self.ports.orm), ctx.view(self.ports.lobes)];
         let attachments = views.each_ref().map(|view| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
