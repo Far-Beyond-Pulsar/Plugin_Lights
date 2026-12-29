@@ -254,6 +254,14 @@ fn camera() -> Camera {
     )
 }
 
+/// The settings of the sampled method, which is not the default.
+fn resampled_settings() -> DirectSettings {
+    DirectSettings {
+        quality: helio_light_api::DirectQuality::Resampled,
+        ..Default::default()
+    }
+}
+
 struct Run {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -283,7 +291,7 @@ impl Run {
                     block: 1,
                     // These read the signals of rooms whose lights go out.
                     skip_without_local_lights: false,
-                    ..Default::default()
+                    ..resampled_settings()
                 },
             ),
             fill,
@@ -904,7 +912,7 @@ fn deferred_composite_combines_direct_and_respects_view_gating() {
     let primary_cfg = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
         .with_feature(DirectSettings {
             enabled: true,
-            ..Default::default()
+            ..resampled_settings()
         });
     let Some(mut run) = Run::with_config(primary_cfg, |world| {
         lit_room(world);
@@ -942,7 +950,7 @@ fn deferred_composite_combines_direct_and_respects_view_gating() {
     let capture_cfg = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
         .with_feature(DirectSettings {
             enabled: true,
-            ..Default::default()
+            ..resampled_settings()
         })
         .with_feature(helio_frame_api::view::ViewDescription {
             kind: helio_frame_api::view::ViewKind::Capture,
@@ -1004,7 +1012,7 @@ fn the_closed_form_lights_the_sun_as_the_resampled_composite_does() {
             DirectSettings {
                 enabled: true,
                 quality,
-                ..Default::default()
+                ..resampled_settings()
             },
         );
         let mut run = Run::with_config(config, |world| {
@@ -1366,7 +1374,7 @@ fn the_chosen_closed_form_marches_a_traced_sun_s_contact_shadow() {
                     } else {
                         helio_light_api::DirectQuality::Resampled
                     },
-                    ..Default::default()
+                    ..resampled_settings()
                 });
             let mut run = Run::with_features(config, &traced, |world| {
                 floor(world);
@@ -1414,7 +1422,7 @@ fn the_closed_form_setting_shadows_a_sun_without_a_shadow_map() {
             DirectSettings {
                 enabled: true,
                 quality: helio_light_api::DirectQuality::Analytic,
-                ..Default::default()
+                ..resampled_settings()
             },
         );
         let mut run = Run::with_config(config, |world| {
@@ -1541,7 +1549,7 @@ fn tile_presampling_matches_brute_force_across_opposing_normals_and_depth_discon
             block: 1,
             // The zero-light step reads the signals.
             skip_without_local_lights: false,
-            ..Default::default()
+            ..resampled_settings()
         },
     );
     let Some(mut run) = Run::with_config(cfg, |world| {
@@ -1740,6 +1748,75 @@ fn tile_presampling_matches_brute_force_across_opposing_normals_and_depth_discon
             );
         }
     }
+}
+
+/// The most a tile's mean may be off, in what independent texels would leave.
+const SHARED_NOISE: f64 = 1.7;
+
+/// The noise of a tile's texels is their own. Texels that draw from one
+/// presampled set are too bright or too dark together when the set holds a
+/// rare bright sample or misses a lamp, which reads as square clumps of the
+/// tile's size that reuse then holds: the error of a tile's mean is then
+/// several times what independent texels would leave.
+#[test]
+fn a_tile_s_texels_do_not_share_their_noise() {
+    let cfg = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).with_feature(
+        DirectSettings {
+            enabled: true,
+            reuse: false,
+            block: 1,
+            ..resampled_settings()
+        },
+    );
+    // Lamps close over a floor, so a texel is lit by few of the many.
+    let Some(mut run) = Run::with_config(cfg, |world| {
+        floor(world);
+        for x in 0..8 {
+            for z in 0..8 {
+                let at = Vec3::new(-4.2 + 1.2 * x as f32, 0.35, -4.2 + 1.2 * z as f32);
+                light(world, sphere_light(at, 0.0, 2.0, [1.0, 1.0, 1.0]));
+            }
+        }
+    }) else {
+        return;
+    };
+    run.ready();
+    let frames: Vec<Vec<f64>> = (0..PLAIN_FRAMES)
+        .map(|_| {
+            run.frame();
+            let [d0, ..] = run.signals().unwrap();
+            d0.chunks(4).map(|t| f64::from(t[0])).collect()
+        })
+        .collect();
+    let texels = frames[0].len();
+    let side = (texels as f64).sqrt() as usize;
+    let mean: Vec<f64> = (0..texels)
+        .map(|i| frames.iter().map(|f| f[i]).sum::<f64>() / frames.len() as f64)
+        .collect();
+    let tile = helio_pass_light_direct::TILE_SIDE as usize;
+    let (mut together, mut apart) = (0.0, 0.0);
+    for frame in &frames {
+        let error: Vec<f64> = frame.iter().zip(&mean).map(|(v, m)| v - m).collect();
+        // What the whole frame is off by is no tile's.
+        let offset = error.iter().sum::<f64>() / texels as f64;
+        for ty in 0..side / tile {
+            for tx in 0..side / tile {
+                let of_tile: Vec<f64> = (0..tile * tile)
+                    .map(|k| error[(ty * tile + k / tile) * side + tx * tile + k % tile] - offset)
+                    .collect();
+                let n = of_tile.len() as f64;
+                together += (of_tile.iter().sum::<f64>() / n).powi(2);
+                apart += of_tile.iter().map(|e| e * e).sum::<f64>() / n / n;
+            }
+        }
+    }
+    let shared = together / apart;
+    eprintln!("a tile's mean is off {shared:.2} times what independent texels would leave");
+    assert!(apart > 0.0, "no noise to measure");
+    assert!(
+        shared < SHARED_NOISE,
+        "a tile's texels share their noise: {shared}"
+    );
 }
 
 fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Vec<u32> {
@@ -1998,7 +2075,7 @@ fn a_clear_coat_shows_each_lamp_where_it_is() {
                 enabled: true,
                 quality,
                 block: 1,
-                ..Default::default()
+                ..resampled_settings()
             },
         );
         let mut extra = helio_feature_api::FeatureSet::new();

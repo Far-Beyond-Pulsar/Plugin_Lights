@@ -11,17 +11,20 @@
 //! A frame, a traced texel (`shaders/direct.wgsl`), four passes with the
 //! frame's answers between them:
 //!
-//! 1. [`Stage::Candidates`]: presamples 32 light candidates per depth bucket
-//!    per 8x8 traced screen tile (`direct_tile_presample`: 32 unsplit on warp
-//!    0, 32 + 32 across warps 0 and 1 on depth-split tiles) over conservative
-//!    3D AABB(s) with no normal culling (`light_tree_choose_box`), each a
-//!    light and the part of it to draw on (a mesh's triangle,
-//!    `light_evaluate_part`: its tree is walked 32 times a tile, not `C`
-//!    times a pixel), then draws `C` distinct candidates per pixel from the
-//!    tile's shared-memory table, evaluates them inline
-//!    (`light_evaluate_draw_part`) over
-//!    `//!use frame_light_evaluate`, resamples them into 1 kept candidate by
-//!    what the surface reflects of each,
+//! 1. [`Stage::Candidates`]: notes what each 8x8 traced screen tile's
+//!    surfaces span (`direct_tile_bounds`), then presamples a set of 32 light
+//!    candidates per depth bucket a tile (`direct_tile_presample`: 32 unsplit
+//!    on warp 0, 32 + 32 across warps 0 and 1 on depth-split sets) over the
+//!    box(es) holding every surface of the tiles within `DIRECT_SHARE_TILES`,
+//!    with no normal culling (`light_tree_choose_box`), each a light and the
+//!    part of it to draw on (a mesh's triangle, `light_evaluate_part`: its
+//!    tree is walked 32 times a tile, not `C` times a pixel). Each pixel then
+//!    draws `C` candidates, each from the set of a tile picked at random
+//!    within that reach, evaluates them inline (`light_evaluate_draw_part`)
+//!    over `//!use frame_light_evaluate` and resamples them into 1 kept
+//!    candidate by what the surface reflects of each. A set read by its own
+//!    tile alone lights the tile's texels together by its rare bright
+//!    samples (square clumps that reuse holds). It
 //!    evaluates the previous reservoir's light at `x` (`light_evaluate_at`),
 //!    and writes visibility stream `direct_visibility` (2 rays/traced pixel).
 //! 2. [`Stage::Reuse`]: evaluates temporal "at" answers inline, combines
@@ -107,8 +110,9 @@ pub const SPATIAL_RADIUS: f32 = 3.0;
 /// Traced texels per screen tile side for presampled candidate sets (`DIRECT_TILE_SIDE`).
 pub const TILE_SIDE: u32 = 8;
 /// Entries per screen tile in `tile_samples` (`DIRECT_TILE_STRIDE`: 1 header, the
-/// tile's depth split and the change of its light, + 64 presampled lights).
-pub const TILE_STRIDE: u64 = 65;
+/// set's depth split and the change of the tile's light, + what the tile's own
+/// surfaces span + 64 presampled lights).
+pub const TILE_STRIDE: u64 = 70;
 /// Bytes of one entry (`TileSample`: light, part, probability).
 const TILE_SAMPLE_BYTES: u64 = 12;
 
@@ -410,9 +414,9 @@ struct State {
     buffers: Option<Buffers>,
     frame: wgpu::Buffer,
     gpu: GpuDirectFrame,
-    layouts: [wgpu::BindGroupLayout; 6],
+    layouts: [wgpu::BindGroupLayout; 7],
     evaluation: LightEvaluation,
-    pipelines: [helio_core::shader::DeferredCompute; 6],
+    pipelines: [helio_core::shader::DeferredCompute; 7],
     /// [`LAYERED`]'s stages, built with a surface's layers.
     layered: [helio_core::shader::DeferredCompute; LAYERED.len()],
     stand_in: wgpu::TextureView,
@@ -429,7 +433,8 @@ struct State {
 }
 
 /// `direct.wgsl`'s entry points, in the order of [`State::pipelines`].
-const ENTRIES: [&str; 6] = [
+const ENTRIES: [&str; 7] = [
+    "direct_tile_bounds",
     "direct_tile_presample",
     "direct_candidates",
     "direct_temporal",
@@ -441,7 +446,7 @@ const ENTRIES: [&str; 6] = [
 /// The stages of [`ENTRIES`] built twice (`DIRECT_LAYERS` in the shader): with
 /// a surface's sheen and clear coat for where a surface has any, and without
 /// for everywhere else.
-const LAYERED: [usize; 2] = [2, 4];
+const LAYERED: [usize; 2] = [3, 5];
 
 /// Stage-scoped `@group(0)` bind-group layout entries matching each entry
 /// point's static accesses (cuts live storage-buffer bindings from 13 to 2–7
@@ -495,11 +500,11 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
         texture(2, wgpu::TextureSampleType::Depth),
     ];
     match stage {
-        0 => {
-            // direct_tile_presample
+        0 | 1 => {
+            // direct_tile_bounds, direct_tile_presample
             entries.push(storage(25, false));
         }
-        1 => {
+        2 => {
             // direct_candidates
             entries.extend(gbuffer.map(|(b, ty)| texture(b, ty)));
             entries.push(texture(9, float));
@@ -514,7 +519,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
                 storage(26, false),
             ]);
         }
-        2 => {
+        3 => {
             // direct_temporal
             entries.extend(gbuffer.map(|(b, ty)| texture(b, ty)));
             entries.extend([
@@ -526,7 +531,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
                 storage(25, false),
             ]);
         }
-        3 => {
+        4 => {
             // direct_spatial_rows
             entries.extend(gbuffer.map(|(b, ty)| texture(b, ty)));
             entries.extend([
@@ -540,7 +545,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
                 storage(29, false),
             ]);
         }
-        4 => {
+        5 => {
             // direct_combine
             entries.extend(gbuffer.map(|(b, ty)| texture(b, ty)));
             entries.extend([
@@ -590,7 +595,7 @@ impl State {
         let surface_met = light_samples::surface_met_samplers(env);
         let device = env.device;
         let stats = &env.stats;
-        let layouts: [wgpu::BindGroupLayout; 6] = std::array::from_fn(|i| {
+        let layouts: [wgpu::BindGroupLayout; 7] = std::array::from_fn(|i| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(ENTRIES[i]),
                 entries: &layout_entries_for(i),
@@ -792,7 +797,7 @@ impl State {
             resource: wgpu::BindingResource::TextureView(view),
         };
         let bg = match pipeline_idx {
-            0 => {
+            0 | 1 => {
                 let entries = [
                     entry(0, &self.frame),
                     entry(1, ctx.camera),
@@ -802,13 +807,13 @@ impl State {
                 self.cache.bind_group(
                     ctx.device,
                     &wgpu::BindGroupDescriptor {
-                        label: Some(ENTRIES[0]),
-                        layout: &self.layouts[0],
+                        label: Some(ENTRIES[pipeline_idx]),
+                        layout: &self.layouts[pipeline_idx],
                         entries: &entries,
                     },
                 )
             }
-            1 => {
+            2 => {
                 let entries = [
                     entry(0, &self.frame),
                     entry(1, ctx.camera),
@@ -831,32 +836,6 @@ impl State {
                 self.cache.bind_group(
                     ctx.device,
                     &wgpu::BindGroupDescriptor {
-                        label: Some(ENTRIES[1]),
-                        layout: &self.layouts[1],
-                        entries: &entries,
-                    },
-                )
-            }
-            2 => {
-                let entries = [
-                    entry(0, &self.frame),
-                    entry(1, ctx.camera),
-                    view(2, &depth),
-                    view(3, &gbuffer[0]),
-                    view(4, &gbuffer[1]),
-                    view(5, &gbuffer[2]),
-                    view(6, &gbuffer[3]),
-                    view(7, &gbuffer[4]),
-                    entry(10, &buffers.reservoirs[buffers.latest ^ 1]),
-                    entry(11, &buffers.reservoirs[buffers.latest]),
-                    entry(12, buffers.picks.as_ref()?),
-                    entry(13, buffers.texels.as_ref()?),
-                    entry(18, buffers.v1_hits.as_ref()?),
-                    entry(25, buffers.tile_samples.as_ref()?),
-                ];
-                self.cache.bind_group(
-                    ctx.device,
-                    &wgpu::BindGroupDescriptor {
                         label: Some(ENTRIES[2]),
                         layout: &self.layouts[2],
                         entries: &entries,
@@ -873,14 +852,12 @@ impl State {
                     view(5, &gbuffer[2]),
                     view(6, &gbuffer[3]),
                     view(7, &gbuffer[4]),
+                    entry(10, &buffers.reservoirs[buffers.latest ^ 1]),
                     entry(11, &buffers.reservoirs[buffers.latest]),
                     entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),
-                    entry(14, buffers.neighbours.as_ref()?),
-                    entry(19, buffers.v2_rays.as_ref()?),
-                    entry(20, buffers.v2_hits.as_ref()?),
-                    entry(28, &buffers.stream_headers[1]),
-                    entry(29, self.stats.buffer()),
+                    entry(18, buffers.v1_hits.as_ref()?),
+                    entry(25, buffers.tile_samples.as_ref()?),
                 ];
                 self.cache.bind_group(
                     ctx.device,
@@ -905,14 +882,42 @@ impl State {
                     entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),
                     entry(14, buffers.neighbours.as_ref()?),
-                    entry(15, buffers.exact_queries.as_ref()?),
+                    entry(19, buffers.v2_rays.as_ref()?),
                     entry(20, buffers.v2_hits.as_ref()?),
+                    entry(28, &buffers.stream_headers[1]),
+                    entry(29, self.stats.buffer()),
                 ];
                 self.cache.bind_group(
                     ctx.device,
                     &wgpu::BindGroupDescriptor {
                         label: Some(ENTRIES[4]),
                         layout: &self.layouts[4],
+                        entries: &entries,
+                    },
+                )
+            }
+            5 => {
+                let entries = [
+                    entry(0, &self.frame),
+                    entry(1, ctx.camera),
+                    view(2, &depth),
+                    view(3, &gbuffer[0]),
+                    view(4, &gbuffer[1]),
+                    view(5, &gbuffer[2]),
+                    view(6, &gbuffer[3]),
+                    view(7, &gbuffer[4]),
+                    entry(11, &buffers.reservoirs[buffers.latest]),
+                    entry(12, buffers.picks.as_ref()?),
+                    entry(13, buffers.texels.as_ref()?),
+                    entry(14, buffers.neighbours.as_ref()?),
+                    entry(15, buffers.exact_queries.as_ref()?),
+                    entry(20, buffers.v2_hits.as_ref()?),
+                ];
+                self.cache.bind_group(
+                    ctx.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some(ENTRIES[5]),
+                        layout: &self.layouts[5],
                         entries: &entries,
                     },
                 )
@@ -940,8 +945,8 @@ impl State {
                 self.cache.bind_group(
                     ctx.device,
                     &wgpu::BindGroupDescriptor {
-                        label: Some(ENTRIES[5]),
-                        layout: &self.layouts[5],
+                        label: Some(ENTRIES[6]),
+                        layout: &self.layouts[6],
                         entries: &entries,
                     },
                 )
@@ -979,10 +984,14 @@ impl DirectPass {
     /// The stage's GPU scope name and pipeline indices.
     fn scopes(&self) -> &'static [(&'static str, usize)] {
         match self.stage {
-            Stage::Candidates => &[("Direct: tile presample", 0), ("Direct: candidates", 1)],
-            Stage::Reuse => &[("Direct: temporal", 2), ("Direct: spatial rows", 3)],
-            Stage::Combine => &[("Direct: combine", 4)],
-            Stage::Shade => &[("Direct: shade", 5)],
+            Stage::Candidates => &[
+                ("Direct: tile bounds", 0),
+                ("Direct: tile presample", 1),
+                ("Direct: candidates", 2),
+            ],
+            Stage::Reuse => &[("Direct: temporal", 3), ("Direct: spatial rows", 4)],
+            Stage::Combine => &[("Direct: combine", 5)],
+            Stage::Shade => &[("Direct: shade", 6)],
         }
     }
 
@@ -1137,7 +1146,8 @@ impl RenderPass for DirectPass {
             let Some(group0) = state.bind_pipeline(ctx, &self.io, pipeline) else {
                 continue;
             };
-            let dispatch = if pipeline == 0 { tile_groups } else { groups };
+            // The first two stages are a group a tile.
+            let dispatch = if pipeline < 2 { tile_groups } else { groups };
             ctx.begin_gpu_scope(&mut cmds, scope);
             {
                 let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
