@@ -108,49 +108,51 @@ fn light_forward(
     var count = 0u;
     var total = 0.0;
     var seed = helio_pcg(u32(frag_xy.x) ^ helio_pcg(u32(frag_xy.y) ^ helio_pcg(u32(cameras[0].jitter_frame.z) ^ bitcast<u32>(view_z))));
-    // The lists' lights, then the chosen ones among them, all lit in this one
-    // loop: a driver writes the lighting out at every place that calls it.
+    // Two rounds of one loop: the lists' lights, then the chosen ones among
+    // them. One loop, because a driver writes the lighting out at every place
+    // that calls it; two rounds, so that neighbouring pixels whose lists differ
+    // in length still ask for their chosen lights' visibility together.
     var out = LIGHT_FORWARD_NONE;
     var walk = light_zbin_walk(h, frag_xy, view_z);
-    var chosen = 0u;
-    var choosing = true;
-    loop {
-        var index = LIGHT_ZBIN_END;
-        var share = 1.0;
-        if choosing {
-            index = light_zbin_next(h, &walk);
-            choosing = index != LIGHT_ZBIN_END;
-        }
-        if !choosing {
-            if chosen >= min(count, samples) { break; }
-            index = first[chosen];
-            if count > samples {
-                index = drawn[chosen];
-                share = total / (f32(samples) * drawn_weight[chosen]);
-            }
-            chosen++;
-        }
-        let light = lights[index];
-        let open = light_forward_open(light, world_pos, surface);
-        let weight = dot(open.diffuse + open.specular, vec3<f32>(0.2126, 0.7152, 0.0722));
-        if weight <= 0.0 { continue; }
-        if light.light_type == LIGHT_DIRECTIONAL {
-            share = light_forward_sun_factor(light, terrain_sun_occ);
-            if share <= 0.0 { continue; }
-        } else if choosing && samples > 0u {
-            if count < samples { first[count] = index; }
-            count++;
-            total += weight;
-            for (var k = 0u; k < samples; k++) {
-                seed = helio_pcg(seed);
-                if f32(seed >> 8u) / 16777216.0 * total < weight {
-                    drawn[k] = index;
-                    drawn_weight[k] = weight;
+    for (var round = 0u; round < 2u; round++) {
+        let choosing = round == 0u;
+        var chosen = 0u;
+        loop {
+            var index = LIGHT_ZBIN_END;
+            var share = 1.0;
+            if choosing {
+                index = light_zbin_next(h, &walk);
+            } else if chosen < min(count, samples) {
+                index = first[chosen];
+                if count > samples {
+                    index = drawn[chosen];
+                    share = total / (f32(samples) * drawn_weight[chosen]);
                 }
+                chosen++;
             }
-            continue;
+            if index == LIGHT_ZBIN_END { break; }
+            let light = lights[index];
+            let open = light_forward_open(light, world_pos, surface);
+            let weight = dot(open.diffuse + open.specular, vec3<f32>(0.2126, 0.7152, 0.0722));
+            if weight <= 0.0 { continue; }
+            if light.light_type == LIGHT_DIRECTIONAL {
+                share = light_forward_sun_factor(light, terrain_sun_occ);
+                if share <= 0.0 { continue; }
+            } else if choosing && samples > 0u {
+                if count < samples { first[count] = index; }
+                count++;
+                total += weight;
+                for (var k = 0u; k < samples; k++) {
+                    seed = helio_pcg(seed);
+                    if f32(seed >> 8u) / 16777216.0 * total < weight {
+                        drawn[k] = index;
+                        drawn_weight[k] = weight;
+                    }
+                }
+                continue;
+            }
+            out = light_forward_add(out, open, light_visibility(light, world_pos, N, frag_xy) * share);
         }
-        out = light_forward_add(out, open, light_visibility(light, world_pos, N, frag_xy) * share);
     }
     return out;
 }
