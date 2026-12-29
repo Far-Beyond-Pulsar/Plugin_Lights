@@ -39,6 +39,8 @@ lights_editor = { workspace = true, optional = true }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 helio_component = { workspace = true }
 pulsar_settings = { workspace = true }
+# Where the sun is, for whatever follows the hour.
+pulsar_air = { workspace = true }
 pulsar_world_registry = { workspace = true }
 # The editor's extension points.
 ui_level_editor = { workspace = true, optional = true }

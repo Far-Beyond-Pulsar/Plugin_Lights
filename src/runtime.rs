@@ -29,6 +29,12 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         },
     });
 
+    p.add(pulsar_air::sun::SunRegistration {
+        origin: p.origin(),
+        name: "lights.sun",
+        toward: lights_component::toward_the_sun,
+    });
+
     #[cfg(feature = "gpu")]
     crate::rendering::build(p);
 }
