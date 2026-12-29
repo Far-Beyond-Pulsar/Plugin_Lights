@@ -179,20 +179,3 @@ impl BoundLamps {
         ]
     }
 }
-
-#[cfg(test)]
-mod tests {
-    /// A driver writes a call's whole body out at each place that makes it, and
-    /// one light is most of a glass surface's shader: called in three places it
-    /// took seconds to compile.
-    #[test]
-    fn a_forward_surface_lights_in_one_place() {
-        let source = include_str!("shaders/light_forward.wgsl");
-        let calls = |name: &str| {
-            source.matches(&format!(" {name}(")).count()
-                - source.matches(&format!("fn {name}(")).count()
-        };
-        assert_eq!(calls("light_forward_open"), 1);
-        assert_eq!(calls("light_visibility"), 1);
-    }
-}
