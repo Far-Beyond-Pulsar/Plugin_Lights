@@ -376,7 +376,7 @@ impl Run {
                 .and_then(|settings| {
                     helio_frame_api::denoise::TraceBlock::of_pixels(settings.block)
                 })
-                .unwrap_or_else(resampled_settings),
+                .unwrap_or_default(),
             target_tex,
             target,
         })
