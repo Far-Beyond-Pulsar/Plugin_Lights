@@ -224,10 +224,15 @@ fn shadow_map_factor(light: ShadowLight, world_pos: vec3<f32>, N: vec3<f32>, eye
     if light.light_type == 0u {
         let splits = shadow_csm_splits(light.shadow_index);
         let cascades = shadow_csm_select(length(world_pos - eye), splits);
-        let near = shadow_cascade_visibility(light.shadow_index, cascades.cascade_a, world_pos, N, frag_coord, light.size);
-        if cascades.blend <= 0.001 || cascades.cascade_b == cascades.cascade_a { return near; }
-        let far = shadow_cascade_visibility(light.shadow_index, cascades.cascade_b, world_pos, N, frag_coord, light.size);
-        return mix(near, far, cascades.blend);
+        // The cascade, and at its edge the next one too: one call, in a loop.
+        let blends = cascades.blend > 0.001 && cascades.cascade_b != cascades.cascade_a;
+        var seen = 0.0;
+        for (var i = 0u; i < select(1u, 2u, blends); i++) {
+            let cascade = select(cascades.cascade_a, cascades.cascade_b, i == 1u);
+            let visible = shadow_cascade_visibility(light.shadow_index, cascade, world_pos, N, frag_coord, light.size);
+            seen = select(visible, mix(seen, visible, cascades.blend), i == 1u);
+        }
+        return seen;
     }
     var layer = light.shadow_index;
     if light.light_type == 1u || light.light_type == 3u {
