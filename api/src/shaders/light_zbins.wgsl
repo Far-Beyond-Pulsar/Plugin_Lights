@@ -108,59 +108,70 @@ fn light_zbin_remapped_light(h: LightZBinHeader, idx: u32) -> u32 {
     return light_zbin_data[h.remapped_offset + idx];
 }
 
-// What `light_zbin_next` gives after the last light.
-const LIGHT_ZBIN_END: u32 = 0xffffffffu;
-
-// The lights of one point, given one at a time, so that a reader lights it in
-// one loop with one call: a driver writes a call's whole body out at each place
-// that makes it.
+// The lights of one point in words of 32, whichever list they come from, so that
+// a reader lights it in one loop with one call (a driver writes a call's whole
+// body out at each place that makes it):
+//
+//     for (var w = 0u; w < walk.words; w++) {
+//         var mask = light_zbin_walk_word(h, walk, w);
+//         while mask != 0u {
+//             let light = light_zbin_walk_light(h, walk, w, countTrailingZeros(mask));
+//             mask &= mask - 1u;
+//
+// The words are the reader's loop, not a "next light" of the walk: neighbouring
+// pixels run together, and a word is where those with fewer lights wait for the
+// others. Without it they go on apart, each at another light, and pay for every
+// kind of light at every step.
 struct LightZBinWalk {
-    // Of the lights listed one by one: the next, and how many there are.
-    at: u32,
+    // The lights listed one by one, and the words they fill.
     listed: u32,
-    // Of the tile's words: the next and the last, and what is left of the one before.
-    word: u32,
-    last_word: u32,
-    mask: u32,
-    // The tile, and its depth's first and last sorted light.
+    listed_words: u32,
+    // All words: theirs, then the tile's.
+    words: u32,
+    // The tile, its first word, and its depth's first and last sorted light.
     tile: u32,
+    first_word: u32,
     range: vec2<u32>,
 }
 
 // The directional lights, then the local ones of the tile at `frag_xy` and the depth `view_z`.
 fn light_zbin_walk(h: LightZBinHeader, frag_xy: vec2<f32>, view_z: f32) -> LightZBinWalk {
-    var walk = LightZBinWalk(0u, h.dir_count, 1u, 0u, 0u, 0u, vec2<u32>(0u));
+    let listed_words = (h.dir_count + 31u) / 32u;
+    var walk = LightZBinWalk(h.dir_count, listed_words, listed_words, 0u, 0u, vec2<u32>(0u));
     if h.local_count == 0u || h.num_tiles_x == 0u || h.words_per_tile == 0u { return walk; }
     let range = light_zbin_range(light_zbin_of(h, view_z));
     if range.x > range.y || range.x >= h.local_count { return walk; }
     walk.range = vec2<u32>(range.x, min(range.y, h.local_count - 1u));
     walk.tile = light_zbin_tile(h, frag_xy);
-    walk.word = walk.range.x >> 5u;
-    walk.last_word = walk.range.y >> 5u;
+    walk.first_word = walk.range.x >> 5u;
+    walk.words += (walk.range.y >> 5u) - walk.first_word + 1u;
     return walk;
 }
 
 // The directional lights, then every local light a portal's other side may see.
 fn light_zbin_walk_remapped(h: LightZBinHeader) -> LightZBinWalk {
-    return LightZBinWalk(0u, h.dir_count + h.remapped_count, 1u, 0u, 0u, 0u, vec2<u32>(0u));
+    let listed = h.dir_count + h.remapped_count;
+    let words = (listed + 31u) / 32u;
+    return LightZBinWalk(listed, words, words, 0u, 0u, vec2<u32>(0u));
 }
 
-// The walk's next light row, or `LIGHT_ZBIN_END`.
-fn light_zbin_next(h: LightZBinHeader, walk: ptr<function, LightZBinWalk>) -> u32 {
-    let at = (*walk).at;
-    if at < (*walk).listed {
-        (*walk).at = at + 1u;
+// Which of the walk's 32 lights in word `w` there are.
+fn light_zbin_walk_word(h: LightZBinHeader, walk: LightZBinWalk, w: u32) -> u32 {
+    if w < walk.listed_words {
+        let left = walk.listed - w * 32u;
+        return select((1u << left) - 1u, 0xffffffffu, left >= 32u);
+    }
+    return light_zbin_tile_word(h, walk.tile, walk.first_word + w - walk.listed_words, walk.range.x, walk.range.y);
+}
+
+// The row of the light at `bit` of the walk's word `w`.
+fn light_zbin_walk_light(h: LightZBinHeader, walk: LightZBinWalk, w: u32, bit: u32) -> u32 {
+    if w < walk.listed_words {
+        let at = w * 32u + bit;
         if at < h.dir_count { return light_zbin_dir_index(at); }
         return light_zbin_remapped_light(h, at - h.dir_count);
     }
-    while (*walk).mask == 0u {
-        if (*walk).word > (*walk).last_word { return LIGHT_ZBIN_END; }
-        (*walk).mask = light_zbin_tile_word(h, (*walk).tile, (*walk).word, (*walk).range.x, (*walk).range.y);
-        (*walk).word += 1u;
-    }
-    let bit = countTrailingZeros((*walk).mask);
-    (*walk).mask &= (*walk).mask - 1u;
-    return light_zbin_sorted_light(h, ((*walk).word - 1u) * 32u + bit);
+    return light_zbin_sorted_light(h, (walk.first_word + w - walk.listed_words) * 32u + bit);
 }
 
 // Exact count of lights overlapping `(frag_xy, view_z)` (directional + local).

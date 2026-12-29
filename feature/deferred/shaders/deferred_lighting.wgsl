@@ -1049,15 +1049,18 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     let lit = lit_of(g);
     var walk: LightZBinWalk;
     if remapped { walk = light_zbin_walk_remapped(h); } else { walk = light_zbin_walk(h, in.clip_pos.xy, view_z); }
-    loop {
-        let light_idx = light_zbin_next(h, &walk);
-        if light_idx == LIGHT_ZBIN_END { break; }
-        if counts {
-            totals += count_affecting_light(light_idx, world_pos, remapped, content_space);
-            continue;
+    for (var w = 0u; w < walk.words; w++) {
+        var mask = light_zbin_walk_word(h, walk, w);
+        while mask != 0u {
+            let light_idx = light_zbin_walk_light(h, walk, w, countTrailingZeros(mask));
+            mask &= mask - 1u;
+            if counts {
+                totals += count_affecting_light(light_idx, world_pos, remapped, content_space);
+                continue;
+            }
+            if globals.infinite_separate != 0u && !remapped && lights[light_idx].light_type == 0u && is_listed_light(light_idx) { continue; }
+            lo += shade_deferred_light(light_idx, g, lit, in.clip_pos.xy, sun_seen);
         }
-        if globals.infinite_separate != 0u && !remapped && lights[light_idx].light_type == 0u && is_listed_light(light_idx) { continue; }
-        lo += shade_deferred_light(light_idx, g, lit, in.clip_pos.xy, sun_seen);
     }
 
     if counts {

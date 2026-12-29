@@ -1,4 +1,4 @@
-//! The walk over a point's lights (`light_zbin_walk`, `light_zbin_next`)
+//! The walk over a point's lights (`light_zbin_walk`)
 //! against the lists it reads: each light of the tile and the depth once, in
 //! order, whatever words they fall in.
 
@@ -16,11 +16,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var walk: LightZBinWalk;
     if at.remapped != 0u { walk = light_zbin_walk_remapped(h); } else { walk = light_zbin_walk(h, at.xy, at.view_z); }
     var count = 0u;
-    loop {
-        let light = light_zbin_next(h, &walk);
-        if light == LIGHT_ZBIN_END || count >= 126u { break; }
-        count += 1u;
-        out[id.x][count] = light;
+    for (var w = 0u; w < walk.words; w++) {
+        var mask = light_zbin_walk_word(h, walk, w);
+        while mask != 0u && count < 126u {
+            count += 1u;
+            out[id.x][count] = light_zbin_walk_light(h, walk, w, countTrailingZeros(mask));
+            mask &= mask - 1u;
+        }
     }
     out[id.x][0] = count;
 }
@@ -184,6 +186,11 @@ fn a_walk_gives_each_light_of_the_point_once() {
     assert_eq!(got[3], with_suns(&|i| i % 3 == 0 && i >= 32));
     assert_eq!(got[4], [7, 9]);
     assert_eq!(got[5], [7, 9, 400, 401, 402]);
+
+    // More listed lights than a word holds.
+    let many: Vec<u32> = (400..433).collect();
+    let got = walked(&lists(&[7, 9], LOCALS, &many), &points).unwrap();
+    assert_eq!(got[5], [&[7, 9][..], &many].concat());
 
     // With no light of a kind the walk goes on to the next, and it ends.
     let got = walked(&lists(&[], 0, &[]), &points).unwrap();
