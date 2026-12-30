@@ -3,6 +3,7 @@
 //! values back into [`ShadowSettings`] ([`ShadowSettings::from_settings`]).
 
 use helio_settings::{choice, integer, number, pick, toggle, Choice, Group, Resolved};
+use helio_settings::{following, quality_preset};
 
 use crate::shadows::{ShadowQuality, ShadowSettings, SunMode};
 
@@ -20,23 +21,23 @@ pub const SHADOWS: Group = Group {
     title: "Shadows",
     description: "The lights' shadow maps: their filtering and their atlas budget",
     settings: &[
-        pick(
+        following(quality_preset!(Text: "low", "medium", "high", "ultra"), pick(
             "quality",
             "Shadow Quality",
             "Shadows",
             QUALITY_TIERS,
             "medium",
             "Shadow filtering quality",
-        ),
-        number(
+        )),
+        following(quality_preset!(Number: 96.0, 160.0, 256.0, 384.0), number(
             "memory_mb",
             "Shadow Memory (MB)",
             "Shadows",
             (16.0, 2048.0, 16.0),
             160.0,
             "GPU memory of the shadow atlases; sets their size",
-        ),
-        pick(
+        )),
+        following(quality_preset!(Text: "1024", "2048", "2048", "2048"), pick(
             "max_resolution",
             "Shadow Max Resolution",
             "Shadows",
@@ -47,15 +48,15 @@ pub const SHADOWS: Group = Group {
             ],
             "2048",
             "Largest shadow tile a light gets",
-        ),
-        integer(
+        )),
+        following(quality_preset!(Number: 16.0, 32.0, 32.0, 64.0), integer(
             "updates_per_frame",
             "Shadow Updates per Frame",
             "Shadows",
             (3, 1024),
             32,
             "Shadow faces redrawn a frame at most",
-        ),
+        )),
         number(
             "update_megatexels",
             "Shadow Update Texels (M)",
@@ -72,14 +73,14 @@ pub const SHADOWS: Group = Group {
             150,
             "Millions of caster triangles a frame redraws of a cached shadow; a larger redraw is spread over frames while the old shadow stays (0: never)",
         ),
-        number(
+        following(quality_preset!(Number: 250.0, 500.0, 800.0, 1500.0), number(
             "max_distance",
             "Shadow Distance",
             "Shadows",
             (10.0, 100_000.0, 10.0),
             500.0,
             "Metres from the eye that local lights cast shadows",
-        ),
+        )),
         integer(
             "fade_frames",
             "Shadow Fade Frames",
@@ -96,14 +97,14 @@ pub const SHADOWS: Group = Group {
             0.2,
             "How much a light's shadow resolution must change before its tile is reallocated",
         ),
-        pick(
+        following(quality_preset!(Text: "maps", "rays", "rays", "rays"), pick(
             "sun_mode",
             "Sun Shadow",
             "Shadows",
             &[choice("maps", "Shadow maps"), choice("rays", "Ray traced")],
             "rays",
             "What shadows the sun: rays from each pixel to the sun's disk (the default), or its cascaded shadow maps, as on a device without hardware ray queries: cheaper on a slow GPU, coarser and only as far as the cascades reach. Voxel terrain is traced either way",
-        ),
+        )),
         toggle(
             "sun_far_cover",
             "Far Sun From Canopy Cover",

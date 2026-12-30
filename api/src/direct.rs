@@ -4,6 +4,7 @@
 //! contract (`helio-pass-light-direct`).
 
 use helio_settings::{choice, integer, pick, toggle, Group, Resolved};
+use helio_settings::{following, quality_preset};
 
 /// What the direct pass built into the graph (`None`: nothing), shared via
 /// `BuildEnv::shared` with the passes round it. Either way it owns the
@@ -123,14 +124,14 @@ pub const DIRECT: Group = Group {
             "analytic",
             "Resample lights through the light tree (ReSTIR DI) or evaluate z-binned lights analytically with LTC and shadow maps",
         ),
-        pick(
+        following(quality_preset!(Text: "4", "8", "8", "16"), pick(
             "candidates",
             "Light Candidates",
             "Direct Light",
             &[choice("4", "4"), choice("8", "8"), choice("16", "16")],
             "8",
             "Light samples drawn a traced pixel a frame before one is kept",
-        ),
+        )),
         toggle(
             "reuse",
             "Sample Reuse",
@@ -154,7 +155,7 @@ pub const DIRECT: Group = Group {
             20,
             "The most frames' worth of samples a pixel's reservoir keeps",
         ),
-        pick(
+        following(quality_preset!(Text: "16", "4", "4", "1"), pick(
             "block",
             "Traced Pixels",
             "Direct Light",
@@ -165,7 +166,7 @@ pub const DIRECT: Group = Group {
             ],
             "4",
             "Internal pixels one traced light sample stands for",
-        ),
+        )),
         integer(
             "infinite_budget",
             "Infinite Light Budget",
@@ -181,7 +182,7 @@ pub const DIRECT: Group = Group {
             true,
             "Leave the sampled lighting and its denoisers dormant while the scene has no local light and at most one directional light; the sun keeps its shadow. The picture is the same",
         ),
-        pick(
+        following(quality_preset!(Text: "4", "1", "1", "1"), pick(
             "sun_block",
             "Sun Traced Pixels",
             "Sun",
@@ -192,7 +193,7 @@ pub const DIRECT: Group = Group {
             ],
             "1",
             "Internal pixels one denoised sun ray stands for: fewer rays, softer shadow detail",
-        ),
+        )),
         toggle(
             "sun_slots_follow_scene",
             "Sun Slots Follow The Scene",
