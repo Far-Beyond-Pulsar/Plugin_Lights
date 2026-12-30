@@ -103,7 +103,7 @@ fn the_light_row_is_the_same_in_rust_and_wgsl() {
         flare_enabled,
         flare_type,
         flare_intensity,
-        flare_scale,
+        indirect_intensity,
         flare_tint_r,
         flare_tint_g,
         flare_tint_b,

@@ -72,7 +72,7 @@ pub struct LightSourceRow {
     #[gpu]
     pub flare_intensity: f32,
     #[gpu]
-    pub flare_scale: f32,
+    pub indirect_intensity: f32,
     #[gpu]
     pub flare_tint_r: f32,
     #[gpu]
@@ -161,8 +161,23 @@ impl LightSourceRow {
             glam::Quat::from_euler(glam::EulerRot::XYZ, rotation[0], rotation[1], rotation[2]);
         row.direction_outer[..3].copy_from_slice(&(turn * glam::Vec3::NEG_Y).to_array());
         row.tangent[..3].copy_from_slice(&(turn * glam::Vec3::X).to_array());
-        row.ies_angle_scale = light.light_function.ies_angle_scale.max(0.05);
-        row.ies_angle_offset = light.light_function.ies_angle_offset;
+        if light.color.use_temperature {
+            let hue = super::temperature::color(
+                light.color.temperature_kelvin,
+                light.color.temperature_tint,
+            );
+            for (channel, hue) in row.color_intensity.iter_mut().zip(hue) {
+                *channel *= hue;
+            }
+        }
+        let exposure = light.intensity.exposure_compensation;
+        if exposure.is_finite() {
+            row.color_intensity[3] =
+                (row.color_intensity[3] * exposure.clamp(-32.0, 32.0).exp2()).min(f32::MAX);
+        }
+        row.indirect_intensity = finite_share(light.intensity.indirect_intensity, 16.0);
+        // The visibility strength of the fog's contract (`to_helio_gpu_light`).
+        row.god_rays_decay *= finite_share(light.volumetrics.volumetric_shadow_intensity, 1.0);
         if light.emitter_disk.disk_enabled {
             row.flare_enabled = 1;
             row.flare_type = match light.emitter_disk.texture {
@@ -185,6 +200,15 @@ impl LightSourceRow {
             row.enabled |= LIGHT_SOURCE_NO_ICON_BIT;
         }
         row
+    }
+}
+
+/// An authored multiplier, 0 to `most`; 1 for a value that is no number.
+fn finite_share(value: f32, most: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, most)
+    } else {
+        1.0
     }
 }
 
@@ -264,6 +288,28 @@ mod tests {
         moon.emitter_disk.disk_enabled = true;
         moon.emitter_disk.angular_radius_degrees = 2.5;
         assert!((radius(&moon) - 2.5_f32.to_radians()).abs() < 1e-7);
+    }
+
+    #[test]
+    fn the_settings_a_mirror_does_not_carry_reach_the_row() {
+        let plain = LightSourceRow::of(&LightComponent::default());
+        assert_eq!(plain.indirect_intensity, 1.0);
+        let mut light = LightComponent::default();
+        light.color.color = [0.5, 1.0, 1.0, 1.0];
+        light.color.use_temperature = true;
+        light.color.temperature_kelvin = 2700.0;
+        light.intensity.exposure_compensation = 1.0;
+        light.intensity.indirect_intensity = 3.0;
+        light.volumetrics.volumetric_shadow_intensity = 0.25;
+        let row = LightSourceRow::of(&light);
+        let warm = crate::light::temperature::color(2700.0, 0.0);
+        assert_eq!(row.color_intensity[..3], [0.5 * warm[0], warm[1], warm[2]]);
+        assert!((row.color_intensity[3] / plain.color_intensity[3] - 2.0).abs() < 1e-5);
+        assert_eq!(row.indirect_intensity, 3.0);
+        assert_eq!(row.god_rays_decay, 0.25);
+        // Off, it can not be more than off.
+        light.shadows.cast_volumetric_shadow = false;
+        assert_eq!(LightSourceRow::of(&light).god_rays_decay, 0.0);
     }
 
     #[test]
