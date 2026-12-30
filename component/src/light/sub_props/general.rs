@@ -14,8 +14,6 @@ pub struct GeneralLightProps {
     #[property(category = "General", replicated)]
     #[gpu(as = u32, with = enabled_to_gpu_u32)]
     pub enabled: bool,
-    #[property(category = "General")]
-    pub affects_world: bool,
     /// Whether the editor's viewports mark the light with its icon (which
     /// also selects it on a click). Off, it lights the scene and nothing else.
     #[property(category = "General")]
@@ -30,28 +28,15 @@ pub struct GeneralLightProps {
     #[property(category = "General")]
     #[serde(default)]
     pub movability: ObjectMovability,
-    #[property(min = 0.0, max = 255.0, step = 1.0, category = "General")]
-    pub light_channels: u64,
-    #[property(category = "General")]
-    pub lighting_channel_0: bool,
-    #[property(category = "General")]
-    pub lighting_channel_1: bool,
-    #[property(category = "General")]
-    pub lighting_channel_2: bool,
 }
 
 impl Default for GeneralLightProps {
     fn default() -> Self {
         Self {
             enabled: true,
-            affects_world: true,
             editor_icon: true,
             light_type: LightType::Point,
             movability: ObjectMovability::Static,
-            light_channels: 0xFF,
-            lighting_channel_0: true,
-            lighting_channel_1: false,
-            lighting_channel_2: false,
         }
     }
 }
@@ -64,9 +49,6 @@ impl GeneralLightProps {
     pub(crate) fn apply_from_component_data(&mut self, obj: &serde_json::Map<String, Value>) {
         if let Some(v) = obj.get("enabled").and_then(|v| v.as_bool()) {
             self.enabled = v;
-        }
-        if let Some(v) = obj.get("affects_world").and_then(|v| v.as_bool()) {
-            self.affects_world = v;
         }
         if let Some(v) = obj.get("editor_icon").and_then(|v| v.as_bool()) {
             self.editor_icon = v;
@@ -85,18 +67,6 @@ impl GeneralLightProps {
             .and_then(|v| serde_json::from_value::<ObjectMovability>(v.clone()).ok())
         {
             self.movability = v;
-        }
-        if let Some(v) = obj.get("light_channels").and_then(|v| v.as_u64()) {
-            self.light_channels = v;
-        }
-        if let Some(v) = obj.get("lighting_channel_0").and_then(|v| v.as_bool()) {
-            self.lighting_channel_0 = v;
-        }
-        if let Some(v) = obj.get("lighting_channel_1").and_then(|v| v.as_bool()) {
-            self.lighting_channel_1 = v;
-        }
-        if let Some(v) = obj.get("lighting_channel_2").and_then(|v| v.as_bool()) {
-            self.lighting_channel_2 = v;
         }
     }
 }

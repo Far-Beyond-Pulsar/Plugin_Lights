@@ -141,8 +141,9 @@ pub struct GpuLight {
     pub flare_type: u32,
     /// Overall intensity multiplier for the flare.
     pub flare_intensity: f32,
-    /// Overall size multiplier for the flare.
-    pub flare_scale: f32,
+    /// What of this light's light goes on from the surfaces it lights, against
+    /// the physical 1 (`light_query_bounced`'s points take it).
+    pub indirect_intensity: f32,
     /// Flare tint (RGB).
     pub flare_tint_r: f32,
     pub flare_tint_g: f32,
@@ -253,7 +254,7 @@ impl Default for GpuLight {
             flare_enabled: 0,
             flare_type: 0,
             flare_intensity: 1.0,
-            flare_scale: 1.0,
+            indirect_intensity: 1.0,
             flare_tint_r: 1.0,
             flare_tint_g: 1.0,
             flare_tint_b: 1.0,
