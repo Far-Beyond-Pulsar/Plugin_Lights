@@ -804,10 +804,20 @@ fn is_listed_light(light_idx: u32) -> bool {
     return false;
 }
 
+// What a directional light's rays let reach the surface (`arrives`), less its
+// contact shadow: the march sees what no ray tests (grass on the ground). A thin
+// surface that lets light through (a leaf, a blade) takes none: the march meets
+// the leaf itself, which its rays pass, and shadows it with its own depth.
+fn with_traced_contact(light: GpuLight, g: DeferredGeometry, arrives: vec3<f32>) -> vec3<f32> {
+    if g.two_sided || all(arrives <= vec3<f32>(0.0)) || !light_traces_shadows(light) { return arrives; }
+    return min(arrives, vec3<f32>(contact_visibility(light, g.world_pos, g.N_plane)));
+}
+
 // The budgeted infinite lights' analytic terms, each times its traced
 // visibility (`sun_visibility` for the sky's sun, else its layer of
 // `directional_visibility`). `march_contact`: the closed form's screen-space
-// contact shadows as well, the only shadow of blades no ray tests.
+// contact shadows as well (`with_traced_contact`), the only shadow of blades no
+// ray tests.
 fn listed_infinite_lights(
     g: DeferredGeometry,
     pix: vec2<i32>,
@@ -840,9 +850,7 @@ fn listed_infinite_lights(
             var term = sun_visibility_at(light_idx, sun_seen);
             if term.a <= 0.5 { term = textureLoad(directional_visibility, vis_pix, i32(layer), 0); }
             if term.a > 0.5 { arrives = saturate(term.rgb); }
-            if march_contact && any(arrives > vec3<f32>(0.0)) && light_traces_shadows(light) {
-                arrives = min(arrives, vec3<f32>(contact_visibility(light, g.world_pos, select(g.N_plane, -g.N_plane, back))));
-            }
+            if march_contact { arrives = with_traced_contact(light, g, arrives); }
         }
         let incidence = light_directional_incidence(light, g.world_pos, g.eye);
         lo += bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * arrives;
@@ -911,10 +919,7 @@ fn shade_deferred_light(
     let sun_term = sun_visibility_at(light_idx, sun_seen);
     let sun_is_traced = !g.remapped && light.light_type == 0u && globals.sun_traced != 0u && sun_term.a > 0.5;
     if sun_is_traced {
-        transmit = sun_term.rgb;
-        if !g.two_sided {
-            transmit = min(transmit, vec3<f32>(contact_visibility(light, g.world_pos, N_receiver)));
-        }
+        transmit = with_traced_contact(light, g, sun_term.rgb);
     } else if !g.remapped {
         sf = shadow_factor(light_idx, g.world_pos, N_receiver, clip_xy, globals.frame);
     } else if g.content_space == 0u && light.light_type != 0u {
