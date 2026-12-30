@@ -119,11 +119,10 @@ const TEXEL_COMBINE_LAYERS: u32 = 4u;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera>;
 @group(0) @binding(2) var gbuf_depth: texture_depth_2d;
 @group(0) @binding(3) var gbuf_albedo: texture_2d<f32>;
-@group(0) @binding(4) var gbuf_normal: texture_2d<f32>;
+@group(0) @binding(4) var gbuf_normal: texture_2d<u32>;
 @group(0) @binding(5) var gbuf_orm: texture_2d<f32>;
-@group(0) @binding(6) var gbuf_emissive: texture_2d<f32>;
-@group(0) @binding(7) var gbuf_sss: texture_2d<f32>;
-@group(0) @binding(8) var gbuf_extra: texture_2d<f32>;
+@group(0) @binding(6) var gbuf_specular: texture_2d<u32>;
+@group(0) @binding(7) var gbuf_lobes: texture_2d<u32>;
 @group(0) @binding(9) var history_pixels: texture_2d<f32>;
 @group(0) @binding(27) var guide_face: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read_write> previous: array<DirectReservoir>;
@@ -230,14 +229,19 @@ fn block_width(x: vec3<f32>) -> f32 {
     return f32(side()) * footprint_at(x);
 }
 
+// The lit surface: its emission is not a light's to read, and its lobes only
+// where its flags give it any.
 fn surface_at(q: vec2<i32>) -> SurfaceData {
+    let orm = textureLoad(gbuf_orm, q, 0);
+    var lobes = vec2<u32>(0u);
+    if gbuffer_has_lobes(orm) { lobes = textureLoad(gbuf_lobes, q, 0).xy; }
     return gbuffer_surface_at(GBufferSurfaceTexels(
         textureLoad(gbuf_albedo, q, 0),
-        textureLoad(gbuf_normal, q, 0),
-        textureLoad(gbuf_orm, q, 0),
-        textureLoad(gbuf_emissive, q, 0),
-        textureLoad(gbuf_sss, q, 0),
-        textureLoad(gbuf_extra, q, 0),
+        textureLoad(gbuf_normal, q, 0).x,
+        orm,
+        0u,
+        lobes,
+        textureLoad(gbuf_specular, q, 0).x,
     ));
 }
 
@@ -473,7 +477,7 @@ fn receiver_of(b: vec2<u32>) -> Receiver {
     let at = position_at(r.p);
     r.found = at.w > 0.0;
     r.x = at.xyz;
-    r.n = helio_gbuffer_normal(textureLoad(gbuf_normal, r.p, 0).xyz);
+    r.n = helio_gbuffer_normal(textureLoad(gbuf_normal, r.p, 0));
     r.width = block_width(at.xyz);
     return r;
 }

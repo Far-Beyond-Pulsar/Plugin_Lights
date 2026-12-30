@@ -44,12 +44,8 @@ struct InfiniteSelection {
 @group(0) @binding(0) var<uniform> inf: DirectInfiniteFrame;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera>;
 @group(0) @binding(2) var gbuf_depth: texture_depth_2d;
-@group(0) @binding(3) var gbuf_albedo: texture_2d<f32>;
-@group(0) @binding(4) var gbuf_normal: texture_2d<f32>;
+@group(0) @binding(4) var gbuf_normal: texture_2d<u32>;
 @group(0) @binding(5) var gbuf_orm: texture_2d<f32>;
-@group(0) @binding(6) var gbuf_emissive: texture_2d<f32>;
-@group(0) @binding(7) var gbuf_sss: texture_2d<f32>;
-@group(0) @binding(8) var gbuf_extra: texture_2d<f32>;
 @group(0) @binding(9) var<storage, read> dir_lights: DirectionalLights;
 @group(0) @binding(10) var<storage, read_write> selection: InfiniteSelection;
 @group(0) @binding(11) var<storage, read_write> dir_vis_lights: array<u32>;
@@ -87,17 +83,6 @@ fn position_at(q: vec2<i32>) -> vec4<f32> {
 fn block_width(x: vec3<f32>) -> f32 {
     let footprint = inf.forward.w * max(dot(x - inf.eye.xyz, inf.forward.xyz), 0.0);
     return f32(inf.info.x) * footprint;
-}
-
-fn surface_at(q: vec2<i32>) -> SurfaceData {
-    return gbuffer_surface_at(GBufferSurfaceTexels(
-        textureLoad(gbuf_albedo, q, 0),
-        textureLoad(gbuf_normal, q, 0),
-        textureLoad(gbuf_orm, q, 0),
-        textureLoad(gbuf_emissive, q, 0),
-        textureLoad(gbuf_sss, q, 0),
-        textureLoad(gbuf_extra, q, 0),
-    ));
 }
 
 // Traced pixel `id.xy` under light slot `id.z`, among all of them.
@@ -196,9 +181,8 @@ fn ask_of(id: vec3<u32>) -> InfiniteAsk {
     if at.w <= 0.0 {
         return unlit();
     }
-    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0).xyz);
-    let surface = surface_at(p);
-    let two_sided = (surface.flags & SURFACE_FLAG_TWO_SIDED) != 0u;
+    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, p, 0));
+    let two_sided = (gbuffer_flags(textureLoad(gbuf_orm, p, 0)) & SURFACE_FLAG_TWO_SIDED) != 0u;
     let sel = selection.lights[slot];
     let toward = sel.toward.xyz;
     let alpha = sel.disk.x;
