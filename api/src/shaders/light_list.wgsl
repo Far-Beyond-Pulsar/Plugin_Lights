@@ -28,7 +28,8 @@ struct GpuLight {
     flare_enabled:   u32,
     flare_type:      u32,
     flare_intensity: f32,
-    flare_scale:     f32,
+    // Of its light, what bounces on (`light_query_bounced`).
+    indirect_intensity: f32,
     flare_tint_r:    f32,
     flare_tint_g:    f32,
     flare_tint_b:    f32,

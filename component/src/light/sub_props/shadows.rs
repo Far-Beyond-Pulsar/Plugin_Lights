@@ -36,29 +36,17 @@ pub struct ShadowLightProps {
     #[property(category = "Shadows")]
     #[gpu(as = u32, with = shadow_bool)]
     pub cast_contact_shadows: bool,
-    #[property(min = 0.0, max = 10.0, step = 0.01, category = "Shadows")]
-    pub shadow_bias: f32,
     #[property(min = 0.0625, max = 15.9375, step = 0.0625, category = "Shadows")]
     #[gpu]
     pub shadow_priority: f32,
     #[property(min = 128, max = 2048, category = "Shadows")]
     #[gpu]
     pub shadow_max_resolution: u32,
-    #[property(min = 0.0, max = 10.0, step = 0.01, category = "Shadows")]
-    pub shadow_normal_bias: f32,
-    #[property(min = 0.0, max = 10.0, step = 0.01, category = "Shadows")]
-    pub shadow_slope_bias: f32,
-    #[property(min = 0.0, max = 10.0, step = 0.05, category = "Shadows")]
-    pub shadow_filter_sharpen: f32,
     /// Scales a directional light's size (`source_radius`, the real sun's when 0), and so its penumbra
     /// and its highlight: 1 is the physical size, 0 a point with a hard edge. A light that shows its
     /// Emitter Disk is as wide as the disk, whatever this is. No other light reads it.
     #[property(min = 0.0, max = 10.0, step = 0.05, category = "Shadows")]
     pub shadow_softness: f32,
-    #[property(min = 0.25, max = 4.0, step = 0.05, category = "Shadows")]
-    pub shadow_resolution_scale: f32,
-    #[property(min = 0.0, max = 5.0, step = 0.01, category = "Shadows")]
-    pub contact_shadow_non_shadow_casting_intensity: f32,
 }
 
 pub fn volumetric_shadow_strength(enabled: bool) -> f32 {
@@ -73,15 +61,9 @@ impl Default for ShadowLightProps {
             cast_dynamic_shadows: true,
             cast_volumetric_shadow: true,
             cast_contact_shadows: false,
-            shadow_bias: 0.5,
             shadow_priority: 1.0,
             shadow_max_resolution: 2048,
-            shadow_normal_bias: 0.5,
-            shadow_slope_bias: 0.5,
-            shadow_filter_sharpen: 0.0,
             shadow_softness: 1.0,
-            shadow_resolution_scale: 1.0,
-            contact_shadow_non_shadow_casting_intensity: 0.0,
         }
     }
 }
@@ -109,29 +91,8 @@ impl ShadowLightProps {
         if let Some(v) = obj.get("shadow_max_resolution").and_then(Value::as_u64) {
             self.shadow_max_resolution = v.min(2048).max(128) as u32;
         }
-        if let Some(v) = obj.get("shadow_bias").and_then(|v| v.as_f64()) {
-            self.shadow_bias = v as f32;
-        }
-        if let Some(v) = obj.get("shadow_normal_bias").and_then(|v| v.as_f64()) {
-            self.shadow_normal_bias = v as f32;
-        }
-        if let Some(v) = obj.get("shadow_slope_bias").and_then(|v| v.as_f64()) {
-            self.shadow_slope_bias = v as f32;
-        }
-        if let Some(v) = obj.get("shadow_filter_sharpen").and_then(|v| v.as_f64()) {
-            self.shadow_filter_sharpen = v as f32;
-        }
         if let Some(v) = obj.get("shadow_softness").and_then(|v| v.as_f64()) {
             self.shadow_softness = v as f32;
-        }
-        if let Some(v) = obj.get("shadow_resolution_scale").and_then(|v| v.as_f64()) {
-            self.shadow_resolution_scale = v as f32;
-        }
-        if let Some(v) = obj
-            .get("contact_shadow_non_shadow_casting_intensity")
-            .and_then(|v| v.as_f64())
-        {
-            self.contact_shadow_non_shadow_casting_intensity = v as f32;
         }
     }
 }

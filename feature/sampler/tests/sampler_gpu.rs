@@ -39,7 +39,7 @@ use helio_core::{
 use helio_feature_api::{BuildEnv, FrameDesc, NodeBuild};
 use helio_frame_api::rays::light_samples::{
     self, LightBatch, LightBatchBuffers, LightBatchPorts, LightQuery, LightSample, QUERY_ANY_SIDE,
-    QUERY_AT, QUERY_NO_DIRECT_INFINITE,
+    QUERY_AT, QUERY_BOUNCED, QUERY_NO_DIRECT_INFINITE,
 };
 use helio_frame_api::rays::stream::{self, pack_unit, unpack_unit, StreamHeader};
 use helio_light_api::{DirectSettings, GpuLight};
@@ -1062,6 +1062,48 @@ fn a_batch_past_the_widest_dispatch_is_answered_whole() {
 /// dimmer infinite light (`row 0`) and local light (`row 2`) do not. Queries
 /// carrying `QUERY_NO_DIRECT_INFINITE` skip only `row 1`, whereas normal
 /// queries still draw from all three.
+/// A point that passes its light on gets the light's indirect intensity of it, of a
+/// drawn and of a named point; any other point gets the light as it is.
+#[test]
+fn only_a_bounced_query_takes_the_indirect_intensity() {
+    let Some(gpu) = gpu() else { return };
+    let light = GpuLight {
+        indirect_intensity: 0.25,
+        ..point_light(Vec3::new(0.0, 2.0, 0.0), Vec3::ONE, 20.0, 10.0)
+    };
+    let query = |space: u32, pick: u32| LightQuery {
+        position: [0.0; 3],
+        width: 0.0,
+        normal: pack_unit([0.0, 1.0, 0.0]),
+        random: 0,
+        pick,
+        space,
+    };
+    let (drawn, _) = answer(
+        gpu,
+        &[light],
+        &[query(0, 1), query(QUERY_BOUNCED, 1)],
+        Vec3::ZERO,
+    );
+    let (named, _) = answer(
+        gpu,
+        &[light],
+        &[
+            query(QUERY_AT, drawn[0].light),
+            query(QUERY_AT | QUERY_BOUNCED, drawn[0].light),
+        ],
+        Vec3::ZERO,
+    );
+    for pair in [drawn, named] {
+        let [whole, bounced] = [0, 1].map(|i| Vec3::from(pair[i].radiance));
+        assert!(whole.min_element() > 0.0);
+        assert!(
+            (bounced / whole - 0.25).abs().max_element() < 0.01,
+            "{bounced} of {whole}"
+        );
+    }
+}
+
 #[test]
 fn query_no_direct_infinite_skips_budgeted_infinite_lights_only() {
     let Some(gpu) = gpu() else { return };
