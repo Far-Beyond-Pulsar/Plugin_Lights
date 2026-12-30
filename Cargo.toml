@@ -57,6 +57,7 @@ meshes_component = { workspace = true }
 helio-mesh-api = { workspace = true }
 helio-pass-object-batch = { workspace = true }
 helio-pass-billboard = { workspace = true }
+helio-pass-deferred-light = { workspace = true }
 helio = { workspace = true }
 pulsar_class = { workspace = true }
 pulsar_events = { workspace = true }

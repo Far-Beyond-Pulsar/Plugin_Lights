@@ -234,22 +234,22 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
 @group(2) @binding(26) var direct_specular_0: texture_2d<f32>;
 @group(2) @binding(27) var directional_visibility: texture_2d_array<f32>;
 
-// Reflection captures, uploaded sorted by influence volume, largest first.
-// The blend below runs front-to-back and saturates, so ordering is what lets a
-// small capture override the larger one it sits inside.
+// Reflection captures (`ReflectionCaptureRow`), in no order.
 struct GpuReflectionCapture {
     position_radius:    vec4<f32>,   // xyz = world position, w = influence radius
     extents_transition: vec4<f32>,   // xyz = local half-extents (box), w = transition distance
     world_to_local:     mat4x4<f32>, // box parallax; identity for spheres
-    cubemap_index:      i32,         // cube array layer, -1 = no cubemap
+    cubemap_index:      i32,         // cube array layer, < 1 = no cubemap
     shape:              u32,         // 0 = sphere, 1 = box
-    mobility:           u32,         // 0 = static, 1 = dynamic
+    _pad:               u32,
     brightness:         f32,
 }
 @group(2) @binding(15) var<storage, read> reflection_captures: array<GpuReflectionCapture>;
 
 const CAPTURE_SHAPE_SPHERE: u32 = 0u;
 const CAPTURE_SHAPE_BOX:    u32 = 1u;
+// Captures blended at one point, the smallest that cover it.
+const MAX_OVERLAPPING_CAPTURES: u32 = 4u;
 
 // Highest mip of the prefiltered reflection cubes (roughness 1 maps here).
 const ENV_MAX_LOD: f32 = 8.0;
@@ -401,6 +401,12 @@ fn capture_weight(P: vec3<f32>, cap: GpuReflectionCapture) -> f32 {
     return clamp((radius - dist) / fade, 0.0, 1.0);
 }
 
+// How large a capture's influence is, to order the overlapping ones: a box by
+// its half diagonal, which a sphere's radius compares with.
+fn capture_size(cap: GpuReflectionCapture) -> f32 {
+    return select(cap.position_radius.w, length(cap.extents_transition.xyz), cap.shape == CAPTURE_SHAPE_BOX);
+}
+
 // The frame's indirect irradiance / pi at pixel `pix` of `width` (`w` how much
 // it holds the pixel, 0 where nothing publishes it).
 fn bounced_at(pix: vec2<i32>, width: u32) -> vec4<f32> {
@@ -413,9 +419,8 @@ fn bounced_at(pix: vec2<i32>, width: u32) -> vec4<f32> {
 // is left over, as far as it reaches the surface (`surface_sky_share`; N its
 // normal, `bounced` its indirect light).
 //
-// Captures arrive sorted smallest-influence-first, so accumulating front-to-back
-// gives a small capture first claim on the pixel and lets the loop stop early
-// once coverage saturates.
+// They blend front-to-back, the smallest influence first (the first of equals),
+// so a small capture covers the larger one it sits inside.
 fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f32>, N: vec3<f32>, roughness: f32, under_sky: bool, bounced: vec4<f32>) -> vec3<f32> {
     let lod = roughness * ENV_MAX_LOD;
     var accum   = vec3<f32>(0.0);
@@ -427,20 +432,34 @@ fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f
         return accum;
     }
 
-    let count = min(globals.reflection_capture_count, 64u);
+    // The smallest captures covering P, by size.
+    var nearest: array<u32, MAX_OVERLAPPING_CAPTURES>;
+    var weights: array<f32, MAX_OVERLAPPING_CAPTURES>;
+    var sizes: array<f32, MAX_OVERLAPPING_CAPTURES>;
+    var covering = 0u;
+    let count = min(globals.reflection_capture_count, arrayLength(&reflection_captures));
     for (var i = 0u; i < count; i = i + 1u) {
-        if accum_a >= 0.999 {
-            break;
-        }
         let cap = reflection_captures[i];
-        if cap.cubemap_index < 0 {
-            continue;  // no cubemap resident yet (unbaked, or awaiting capture)
-        }
+        if cap.cubemap_index < 1 { continue; }  // no baked cube
         let w = capture_weight(P, cap);
-        if w <= 0.0 {
-            continue;
+        if w <= 0.0 { continue; }
+        let size = capture_size(cap);
+        var at = covering;
+        while at > 0u && sizes[at - 1u] > size { at -= 1u; }
+        if at == MAX_OVERLAPPING_CAPTURES { continue; }
+        covering = min(covering + 1u, MAX_OVERLAPPING_CAPTURES);
+        for (var k = covering - 1u; k > at; k -= 1u) {
+            nearest[k] = nearest[k - 1u];
+            weights[k] = weights[k - 1u];
+            sizes[k] = sizes[k - 1u];
         }
-
+        nearest[at] = i;
+        weights[at] = w;
+        sizes[at] = size;
+    }
+    for (var c = 0u; c < covering && accum_a < 0.999; c = c + 1u) {
+        let cap = reflection_captures[nearest[c]];
+        let w = weights[c];
         var dir: vec3<f32>;
         if cap.shape == CAPTURE_SHAPE_BOX {
             dir = parallax_box(P, R, cap);

@@ -21,11 +21,11 @@ pub struct ReflectionCaptureComponent {
     #[gpu]
     pub shape: u32,
     #[gpu]
-    pub mobility: u32,
+    pub _pad: u32,
     #[gpu]
     pub brightness: f32,
 }
-same_layout!(ReflectionCaptureComponent, crate::ReflectionCaptureRow, crate::REFLECTION_CAPTURES, "environment_probes"; position_radius, extents_transition, world_to_local, cubemap_index, shape, mobility, brightness);
+same_layout!(ReflectionCaptureComponent, crate::ReflectionCaptureRow, crate::REFLECTION_CAPTURES, "environment_probes"; position_radius, extents_transition, world_to_local, cubemap_index, shape, _pad, brightness);
 
 impl From<crate::GpuReflectionCapture> for ReflectionCaptureComponent {
     fn from(value: crate::GpuReflectionCapture) -> Self {

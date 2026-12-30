@@ -134,6 +134,11 @@ fn light_space(light: GpuLight) -> u32 {
     return (light._pad >> LIGHT_SPACE_SHIFT) & LIGHT_SPACE_MASK;
 }
 
+// Whether `light` may move (`GpuLight::MOVABLE`).
+fn light_is_movable(light: GpuLight) -> bool {
+    return (light._pad & 0x100000u) != 0u;
+}
+
 fn light_flags_with_space(flags: u32, space: u32) -> u32 {
     return (flags & ~(LIGHT_SPACE_MASK << LIGHT_SPACE_SHIFT))
         | ((space & LIGHT_SPACE_MASK) << LIGHT_SPACE_SHIFT);

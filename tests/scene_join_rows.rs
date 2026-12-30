@@ -1,6 +1,7 @@
 //! The engine's object joins with the lights' installed: the light list
 //! follows the authored light instances and their owners (moved from
-//! engine_backend's scene_join_rows with the light component).
+//! engine_backend's scene_join_rows with the light component), and the
+//! reflection captures' rows their instances and owners.
 
 // The plugin as a game links it: its root, with every registration.
 use lights_plugin as _;
@@ -17,7 +18,7 @@ use helio_pass_object_batch::scene_join::{
     BufferHandle, BufferKey, ENTITY_GENERATIONS_KEY, SceneBufferProjection, SceneDerivation,
     SceneDerivationContext,
 };
-use lights_component::LightComponent;
+use lights_component::{LightComponent, ReflectionCaptureComponent, ReflectionCaptureShape};
 use meshes_component::components::{MeshAssetPath, StaticMeshComponent};
 use pulsar_scenedb::{Entity, SceneDb};
 
@@ -630,4 +631,92 @@ fn parented_lights_are_offset_by_the_origin_once() {
     // Its editor icon sits with it, in the frame's space.
     let billboard = join.read::<[f32; 12]>(&out, "billboard_instances")[light.index() as usize];
     assert_eq!(&billboard[..3], &[0.25, 2.0, 0.0]);
+}
+
+/// The captures with a baked cube are packed into the leading rows, each
+/// placed, turned and scaled by its owner in the frame's space.
+#[test]
+fn reflection_captures_with_a_cube_are_placed_and_packed() {
+    use helio_pass_deferred_light::{
+        REFLECTION_CAPTURES, ReflectionCaptureRow, ReflectionCaptureShape as Shape,
+    };
+    let Some((device, queue)) = device() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let mut scene = SceneDb::new();
+    let mut capture = |transform: TransformValue, capture: ReflectionCaptureComponent| {
+        let object = place(&mut scene, "capture", transform.position);
+        *scene.world.get_mut::<Transform>(object).unwrap() = Transform::new(transform);
+        pulsar_world_registry::attach_value(&mut scene.world, object, capture).unwrap()
+    };
+    let at = |position| TransformValue {
+        position,
+        ..Default::default()
+    };
+    capture(at([9.0; 3]), ReflectionCaptureComponent::default());
+    let ball = capture(
+        TransformValue {
+            scale: [1.0, 3.0, 2.0],
+            ..at([1001.0, 2.0, 3.0])
+        },
+        ReflectionCaptureComponent {
+            influence_radius: 4.0,
+            brightness: 0.5,
+            layer: 2,
+            ..Default::default()
+        },
+    );
+    capture(
+        TransformValue {
+            // A quarter turn about up: the box's x axis is the world's -z.
+            rotation: [0.0, 90.0, 0.0],
+            scale: [2.0, 1.0, 1.0],
+            ..at([1010.0, 0.0, 0.0])
+        },
+        ReflectionCaptureComponent {
+            shape: ReflectionCaptureShape::Box,
+            extents: [1.0, 2.0, 3.0],
+            transition_distance: 0.25,
+            layer: 1,
+            ..Default::default()
+        },
+    );
+    engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
+    let mut join = Join {
+        join: engine_backend::scene::environment_join(&device),
+        ..join_for(&device, &queue)
+    };
+    let origin = glam::DVec3::new(1000.0, 0.0, 0.0);
+    let out = join.run_at(&mut scene, origin);
+    let rows: Vec<ReflectionCaptureRow> = join.read(&out, REFLECTION_CAPTURES.name());
+
+    assert_eq!(rows[0].position_radius, [1.0, 2.0, 3.0, 12.0]);
+    assert_eq!(
+        (rows[0].cubemap_index, rows[0].shape, rows[0].brightness),
+        (2, Shape::Sphere as u32, 0.5)
+    );
+    assert_eq!(rows[1].position_radius[..3], [10.0, 0.0, 0.0]);
+    assert_eq!(rows[1].extents_transition, [2.0, 2.0, 3.0, 0.25]);
+    assert_eq!(
+        (rows[1].cubemap_index, rows[1].shape),
+        (1, Shape::Box as u32)
+    );
+    let to_local = glam::Mat4::from_cols_array_2d(&rows[1].world_to_local);
+    let local = to_local.transform_point3(glam::vec3(10.0, 0.0, -2.0));
+    assert!(
+        local.abs_diff_eq(glam::vec3(2.0, 0.0, 0.0), 1e-5),
+        "{local}"
+    );
+    assert!(rows[2..].iter().all(|row| row.cubemap_index == 0));
+
+    // One that loses its cube, or is hidden with its owner, gives up its row.
+    scene
+        .world
+        .get_mut::<ReflectionCaptureComponent>(ball)
+        .unwrap()
+        .layer = 0;
+    let out = join.run_at(&mut scene, origin);
+    let rows: Vec<ReflectionCaptureRow> = join.read(&out, REFLECTION_CAPTURES.name());
+    assert_eq!((rows[0].cubemap_index, rows[1].cubemap_index), (1, 0));
 }

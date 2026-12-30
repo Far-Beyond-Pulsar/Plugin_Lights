@@ -184,6 +184,9 @@ impl LightSourceRow {
         if !light.general.editor_icon {
             row.enabled |= LIGHT_SOURCE_NO_ICON_BIT;
         }
+        if light.general.movability.can_move() {
+            row.enabled |= helio_light_api::GpuLight::MOVABLE;
+        }
         row
     }
 }
@@ -292,5 +295,17 @@ mod tests {
             LightSourceRow::of(&light).enabled & LIGHT_SOURCE_ENABLED_BIT,
             0
         );
+    }
+
+    #[test]
+    fn a_light_that_may_move_says_so() {
+        use helio_component::components::ObjectMovability;
+        let mut light = LightComponent::default();
+        let movable = |light: &LightComponent| {
+            LightSourceRow::of(light).enabled & helio_light_api::GpuLight::MOVABLE != 0
+        };
+        assert!(!movable(&light));
+        light.general.movability = ObjectMovability::Movable;
+        assert!(movable(&light));
     }
 }

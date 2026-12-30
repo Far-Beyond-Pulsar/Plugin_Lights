@@ -1,7 +1,7 @@
 //! What the lights plugin registers for a game that draws (and the editor). A
 //! dedicated server is built without it.
 
-use engine_backend::scene::ObjectJoinRegistration;
+use engine_backend::scene::{ObjectJoinRegistration, SceneRowsRegistration};
 use engine_backend::subsystems::render::RenderFeatureRegistration;
 use engine_backend::subsystems::render::helio_renderer::{
     ViewIconImageRegistration, ViewIconRegistration,
@@ -48,6 +48,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         owner_bounds: None,
         register_columns: lights_component::register_columns,
         derivation: lights_component::light_join,
+    });
+
+    // The reflection captures' source rows and the row join that places them.
+    p.add(SceneRowsRegistration {
+        origin: p.origin(),
+        name: "lights.reflection_captures",
+        register_columns: lights_component::register_capture_columns,
+        derivation: Some(lights_component::capture_derivation),
     });
 
     // The light icons' image, drawn over the rows the lights' join publishes.

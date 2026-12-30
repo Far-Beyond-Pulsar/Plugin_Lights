@@ -16,6 +16,7 @@ fn lights_draw(q: LightQuery, light_id_val: u32) -> LightDraw {
     let row = light_id_local(light_id_val);
     if row >= arrayLength(&lights) { return light_draw_none(); }
     let light = lights[row];
+    if !light_query_takes(q, light_is_movable(light)) { return light_draw_none(); }
     let p = q.position;
     let air = lights_air(light, p);
     let drawn = light_sample_evaluate(light, p, q.random, light_evaluate_eye());
@@ -27,6 +28,7 @@ fn lights_at(q: LightQuery, light_id_val: u32, point: u32) -> LightDraw {
     let row = light_id_local(light_id_val);
     if row >= arrayLength(&lights) { return light_draw_none(); }
     let light = lights[row];
+    if !light_query_takes(q, light_is_movable(light)) { return light_draw_none(); }
     let p = q.position;
     let air = lights_air(light, p);
     let at = light_shape_at(light, p, point, light_evaluate_eye());

@@ -29,6 +29,7 @@ pub mod feature;
 pub mod gpu_types;
 #[cfg(feature = "host-rows")]
 pub mod host_rows;
+pub mod scene_rows;
 pub use components::REFLECTION_CAPTURES;
 pub use components::{ReflectionCaptureRow, MAX_REFLECTION_CAPTURES};
 pub use feature::DeferredLightingFeature;

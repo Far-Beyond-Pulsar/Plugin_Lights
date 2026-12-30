@@ -119,6 +119,7 @@ pub struct GpuLight {
     /// Bits 2-3 belong to the GPU caster allocation: bit 3 marks a row it has
     /// rewritten, bit 2 the shadow-map request it replaced. Authors leave
     /// them clear; a SceneDB re-upload of the row clears them.
+    /// Bit 20 is [`Self::MOVABLE`].
     /// Bits 23–30 carry the originating coordinate-space slot, set by the
     /// scene join (zero for standalone/ordinary world-space rows).
     pub _pad: u32,
@@ -179,6 +180,10 @@ const _: () = assert!(std::mem::size_of::<GpuLight>() == GPU_LIGHT_BYTES);
 const _: () = assert!(std::mem::size_of::<GpuLight>().is_multiple_of(16));
 
 impl GpuLight {
+    /// `_pad`'s bit of a light that may move (its movability): a bake's rays and
+    /// light queries leave it out.
+    pub const MOVABLE: u32 = 1 << 20;
+
     /// Encode author policy in the shadow-intent word (`_pad`).
     /// Priority is quantized in sixteenths; zero encoding means the default 1.
     pub fn shadow_policy_bits(
