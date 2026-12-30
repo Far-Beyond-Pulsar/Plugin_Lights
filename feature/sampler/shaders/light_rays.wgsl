@@ -224,5 +224,7 @@ fn light_rays_density(@builtin(global_invocation_id) id: vec3<u32>) {
     let chosen = light_tree_probability(q, light_tree_record(params.info.y, row));
     let ray = rays[question.row];
     densities[i] = chosen * light_shape_pdf(lights[row], q.position, ray.dir);
-    pdf_radiances[i] = vec4<f32>(seen_radiance(row, ray.origin, ray.dir), 1.0);
+    // As the sampler's own draws give it to the point (`lights_share`).
+    let share = select(1.0, lights[row].indirect_intensity, light_query_is_bounced(q));
+    pdf_radiances[i] = vec4<f32>(seen_radiance(row, ray.origin, ray.dir) * share, 1.0);
 }
