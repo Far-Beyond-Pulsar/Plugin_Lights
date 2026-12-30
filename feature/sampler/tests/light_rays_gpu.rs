@@ -1042,6 +1042,7 @@ fn render_reference_scene(
         roulette_depth: 3,
         light_samples,
         bsdf_samples,
+        starts: false,
     })
     .with_setting(LightingSettings {
         debug_mode: REFERENCE_VIEW,
