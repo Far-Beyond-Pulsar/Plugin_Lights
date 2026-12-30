@@ -14,6 +14,11 @@ use crate::{AreaShape, IntensityUnits, LightComponent, LightType};
 /// Lux at which a light ends: a five hundredth of a dim room's.
 const LEAST: f32 = 0.05;
 
+/// How far a lamp of `candela` reaches: to where it gives [`LEAST`] lux.
+pub fn reach(candela: f32) -> f32 {
+    (candela.max(0.0) / LEAST).sqrt()
+}
+
 /// Makes `light` shine as `live` does. False when it does already.
 fn set(light: &mut LightComponent, live: &LiveLight) -> bool {
     let light_type = if live.is_surface {
@@ -36,7 +41,7 @@ fn set(light: &mut LightComponent, live: &LiveLight) -> bool {
         light_type,
         intensity,
         [r, g, b, 1.0],
-        (intensity / LEAST).sqrt(),
+        reach(intensity),
         live.radius,
     );
     (
