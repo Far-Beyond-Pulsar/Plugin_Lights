@@ -17,34 +17,6 @@ impl Default for IntensityUnits {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Reflectable)]
-pub enum MobileQualityLevel {
-    Low,
-    Medium,
-    High,
-    Epic,
-}
-
-impl Default for MobileQualityLevel {
-    fn default() -> Self {
-        Self::High
-    }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Reflectable)]
-pub enum ShadowCacheMode {
-    Auto,
-    StaticOnly,
-    DynamicOnly,
-    Disabled,
-}
-
-impl Default for ShadowCacheMode {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Reflectable)]
 pub enum LightType {
     Directional,
     Point,

@@ -59,7 +59,12 @@ impl super::LightComponentGpuMirror {
             ],
             shadow_index: self.shadows.cast_shadows.0,
             light_type: self.general.light_type.0,
-            inner_angle: self.attenuation.inner_cone_angle.0,
+            // `smoothstep` between them needs the inner cone inside the outer one.
+            inner_angle: self
+                .attenuation
+                .inner_cone_angle
+                .0
+                .max(self.attenuation.outer_cone_angle.0 + LEAST_CONE_EDGE),
             _pad: GpuLight::shadow_policy_bits(
                 self.shadows.shadow_priority.0,
                 self.shadows.shadow_max_resolution.0,
@@ -113,6 +118,9 @@ impl super::LightComponentGpuMirror {
         }
     }
 }
+
+/// The least difference of a spot's two cosines: a hard edge.
+const LEAST_CONE_EDGE: f32 = 1e-4;
 
 fn nonnegative(value: f32) -> f32 {
     if value.is_finite() {
@@ -217,6 +225,20 @@ mod tests {
             [0.25, 0.5, 0.75, 42.0],
             "candela pass through"
         );
+    }
+
+    #[test]
+    fn an_inner_cone_wider_than_the_outer_is_a_hard_edge_at_the_outer() {
+        let mut light = LightComponent::default();
+        light.general.light_type = LightType::Spot;
+        light.attenuation.inner_cone_angle = 30.0;
+        for outer in [20.0_f32, 30.0] {
+            light.attenuation.outer_cone_angle = outer;
+            let row = light.to_gpu_mirror().to_helio_gpu_light();
+            assert_eq!(row.direction_outer[3], outer.to_radians().cos());
+            assert!(row.inner_angle > row.direction_outer[3]);
+            assert!(row.inner_angle < row.direction_outer[3] + 1e-3);
+        }
     }
 
     #[test]

@@ -11,10 +11,6 @@ pub struct AttenuationLightProps {
     #[property(min = 0.0, max = 5000.0, step = 1.0, category = "Attenuation")]
     #[gpu]
     pub range: f32,
-    #[property(min = 0.0, max = 5000.0, step = 1.0, category = "Attenuation")]
-    pub falloff_start: f32,
-    #[property(min = 0.1, max = 16.0, step = 0.1, category = "Attenuation")]
-    pub attenuation_exponent: f32,
     /// The emitter's size. A point or spot light: its radius in metres (the
     /// selection guide; with `source_length`, its tube). A directional light:
     /// the angular radius of its disk in degrees (the sun is 0.27), which sizes
@@ -83,8 +79,6 @@ impl Default for AttenuationLightProps {
     fn default() -> Self {
         Self {
             range: 1000.0,
-            falloff_start: 0.0,
-            attenuation_exponent: 2.0,
             source_radius: 0.0,
             source_length: 0.0,
             area_shape: AreaShape::Sphere,
@@ -101,12 +95,6 @@ impl AttenuationLightProps {
     pub(crate) fn apply_from_component_data(&mut self, obj: &serde_json::Map<String, Value>) {
         if let Some(v) = obj.get("range").and_then(|v| v.as_f64()) {
             self.range = v as f32;
-        }
-        if let Some(v) = obj.get("falloff_start").and_then(|v| v.as_f64()) {
-            self.falloff_start = v as f32;
-        }
-        if let Some(v) = obj.get("attenuation_exponent").and_then(|v| v.as_f64()) {
-            self.attenuation_exponent = v as f32;
         }
         if let Some(v) = obj.get("source_radius").and_then(|v| v.as_f64()) {
             self.source_radius = v as f32;

@@ -17,6 +17,8 @@
 //! - The lights other plugins' objects give ([`live`]).
 //! - Which light is the level's sun, for what follows the hour
 //!   ([`toward_the_sun`]).
+//! - The level's time of day, which stands that sun
+//!   ([`TimeOfDayComponent`]).
 //!
 //! This crate registers nothing itself: the plugin's root crate
 //! (`lights_plugin`) submits the component classes, the join, the features,
@@ -31,10 +33,16 @@ mod light;
 pub mod live;
 mod reflection_capture;
 mod sun;
+mod time_of_day;
+#[cfg(feature = "editor")]
+mod time_of_day_editor;
 
 pub use light::*;
 pub use reflection_capture::*;
 pub use sun::{sun, toward_the_sun};
+pub use time_of_day::{
+    DayHour, TIME_OF_DAY_CLASS, TimeOfDayComponent, step as step_time_of_day, sun_direction,
+};
 
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};
