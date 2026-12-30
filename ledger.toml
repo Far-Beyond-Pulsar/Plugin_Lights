@@ -242,6 +242,17 @@ target_contract = "Phase 4; 03-gpu-reflection-and-rendering.md"
 test = "plugins/vendor/lights/tests/unfinished_components.rs; tracked in #1054"
 status = "unfinished"
 
+[[class]]
+name = "TimeOfDayComponent"
+category = "Rendering"
+world_registered = true
+own_gpu_columns = false
+owner = "lights_component::time_of_day"
+disposition = "no rows of its own: it turns the level's sun light, whose LightComponent write is joined as any other"
+target_contract = "Phase 3; 02-typed-reflection-and-writes.md"
+test = "plugins/vendor/lights/component/src/time_of_day.rs"
+status = "verified"
+
 # ── Standalone-host rows linked by the meshes editor's thumbnails ──
 
 [[schema]]

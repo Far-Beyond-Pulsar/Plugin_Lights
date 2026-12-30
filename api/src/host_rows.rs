@@ -44,7 +44,7 @@ pub struct LightComponent {
     #[gpu]
     pub flare_intensity: f32,
     #[gpu]
-    pub flare_scale: f32,
+    pub indirect_intensity: f32,
     #[gpu]
     pub flare_tint_r: f32,
     #[gpu]
@@ -64,4 +64,4 @@ pub struct LightComponent {
     #[gpu]
     pub tangent: [f32; 4],
 }
-same_layout!(LightComponent, crate::LightRow, crate::SCENE_LIGHTS, "scene_lights"; position_range, direction_outer, color_intensity, shadow_index, light_type, inner_angle, _pad, god_rays_enabled, god_rays_density, god_rays_weight, god_rays_decay, god_rays_exposure, flare_enabled, flare_type, flare_intensity, flare_scale, flare_tint_r, flare_tint_g, flare_tint_b, ies_profile_index, light_function_index, ies_angle_scale, ies_angle_offset, shape, tangent);
+same_layout!(LightComponent, crate::LightRow, crate::SCENE_LIGHTS, "scene_lights"; position_range, direction_outer, color_intensity, shadow_index, light_type, inner_angle, _pad, god_rays_enabled, god_rays_density, god_rays_weight, god_rays_decay, god_rays_exposure, flare_enabled, flare_type, flare_intensity, indirect_intensity, flare_tint_r, flare_tint_g, flare_tint_b, ies_profile_index, light_function_index, ies_angle_scale, ies_angle_offset, shape, tangent);

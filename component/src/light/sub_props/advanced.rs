@@ -11,27 +11,12 @@ pub struct AdvancedLightProps {
     /// inheriting the object's world rotation.
     #[property(category = "Advanced")]
     pub rotation_offset: [f32; 3],
-    #[property(category = "Advanced")]
-    pub affects_translucency: bool,
-    #[property(category = "Advanced")]
-    pub affects_reflections: bool,
-    #[property(category = "Advanced")]
-    pub affects_global_illumination: bool,
-    #[property(min = 0.0, max = 8.0, step = 0.01, category = "Advanced")]
-    pub specular_scale: f32,
-    #[property(min = 0.0, max = 8.0, step = 0.01, category = "Advanced")]
-    pub diffuse_scale: f32,
 }
 
 impl Default for AdvancedLightProps {
     fn default() -> Self {
         Self {
             rotation_offset: [0.0; 3],
-            affects_translucency: true,
-            affects_reflections: true,
-            affects_global_illumination: true,
-            specular_scale: 1.0,
-            diffuse_scale: 1.0,
         }
     }
 }
@@ -46,24 +31,6 @@ impl AdvancedLightProps {
                 arr[1].as_f64().unwrap_or(0.0) as f32,
                 arr[2].as_f64().unwrap_or(0.0) as f32,
             ];
-        }
-        if let Some(v) = obj.get("affects_translucency").and_then(|v| v.as_bool()) {
-            self.affects_translucency = v;
-        }
-        if let Some(v) = obj.get("affects_reflections").and_then(|v| v.as_bool()) {
-            self.affects_reflections = v;
-        }
-        if let Some(v) = obj
-            .get("affects_global_illumination")
-            .and_then(|v| v.as_bool())
-        {
-            self.affects_global_illumination = v;
-        }
-        if let Some(v) = obj.get("specular_scale").and_then(|v| v.as_f64()) {
-            self.specular_scale = v as f32;
-        }
-        if let Some(v) = obj.get("diffuse_scale").and_then(|v| v.as_f64()) {
-            self.diffuse_scale = v as f32;
         }
     }
 }

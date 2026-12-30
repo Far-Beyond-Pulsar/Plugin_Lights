@@ -6,6 +6,8 @@ mod scene_props;
 #[cfg(feature = "gpu")]
 mod source_row;
 mod sub_props;
+#[cfg(feature = "gpu")]
+mod temperature;
 mod types;
 
 pub use component::LightComponent;
@@ -16,11 +18,10 @@ pub use source_row::{
     LIGHT_SOURCE_ENABLED_BIT, LIGHT_SOURCE_NO_ICON_BIT, LIGHT_SOURCES_BUFFER, LightSourceRow,
     MAX_SUN_ANGULAR_RADIUS_DEGREES, sun_angular_radius,
 };
-pub use sub_props::{EmitterDiskTexture, IesProfilePath, LightFunctionMaterialPath};
+pub use sub_props::EmitterDiskTexture;
 
 /// The light's emission axis before its owner's world rotation.
 pub const LOCAL_LIGHT_DIRECTION: [f32; 3] = [0.0, -1.0, 0.0];
 pub use types::{
-    AreaShape, IntensityUnits, LightType, MobileQualityLevel, ShadowCacheMode,
-    area_shape_to_gpu_u32, light_type_to_gpu_u32,
+    AreaShape, IntensityUnits, LightType, area_shape_to_gpu_u32, light_type_to_gpu_u32,
 };
