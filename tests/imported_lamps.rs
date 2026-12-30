@@ -183,13 +183,21 @@ fn importing_again_follows_the_file_and_keeps_the_user_s_changes() {
         slots.collect::<Vec<_>>()
     };
 
-    // The user paints the spot red in the class.
+    // The user paints the spot red in the class, whose editor shows and sets
+    // each property where the import put it.
     let mut prefab = PrefabAsset::load_from_dir(&class).unwrap();
     let spot = first
         .iter()
         .position(|c| c.data["general"]["light_type"] == "Spot")
         .unwrap();
-    prefab.components[spot].data["color"]["color"] = serde_json::json!([1.0, 0.0, 0.0, 1.0]);
+    let layout = pulsar_class::template::layout("LightComponent");
+    let data = &mut prefab.components[spot].data;
+    assert_eq!(layout.value_in(data, "light_type").unwrap(), "Spot");
+    assert_eq!(layout.value_in(data, "intensity").unwrap(), 300.0);
+    layout.set_value_in(data, "color", serde_json::json!([1.0, 0.0, 0.0, 1.0]));
+    // A property field gives an enum's number; the class keeps its name.
+    layout.set_value_in(data, "light_type", serde_json::json!(2));
+    assert_eq!(data["general"]["light_type"], "Spot");
     prefab.save_to_dir(&class).unwrap();
 
     // The file's spot and bulb become brighter.
