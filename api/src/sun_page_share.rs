@@ -176,6 +176,12 @@ impl SunPagesSlot {
         SunPages::new(shared, layer)
     }
 
+    /// The pages' resources for a reader, without holding them; none while no
+    /// filler does.
+    pub fn resources(&self) -> Option<SunPageResources> {
+        self.held().upgrade().map(|shared| shared.resources.clone())
+    }
+
     /// Puts pages a filler kept through a graph rebuild into the new graph's
     /// slot, so its other fillers find them.
     pub fn adopt(&self, pages: &SunPages) {
@@ -219,6 +225,9 @@ mod tests {
         assert_eq!(atlas.size(), terrain.atlas().size());
         // Terrain's hold, handed out before, sees it too.
         assert_eq!(terrain.mesh_atlas().map(|m| m.0), Some(atlas));
+        assert!(slot.resources().is_some_and(|r| r.mesh_atlas().is_some()));
+        drop(meshes);
+        assert!(terrain.mesh_atlas().is_none());
     }
 
     #[test]

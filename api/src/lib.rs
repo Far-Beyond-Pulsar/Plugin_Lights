@@ -73,6 +73,8 @@ mod signals;
 #[cfg(feature = "gpu")]
 pub mod sun_occlusion;
 #[cfg(feature = "gpu")]
+mod sun_occlusion_tier;
+#[cfg(feature = "gpu")]
 mod sun_page_draw;
 #[cfg(feature = "gpu")]
 mod sun_page_layers;
@@ -107,6 +109,8 @@ pub use shadows::*;
 pub use signals::{diffuse_signal, specular_signal};
 #[cfg(feature = "gpu")]
 pub use sun_occlusion::*;
+#[cfg(feature = "gpu")]
+pub use sun_occlusion_tier::sun_reads_shadow_maps;
 #[cfg(feature = "gpu")]
 pub use sun_page_draw::{SunDrawPage, SunPageDraw, SunPageResolve, SUN_DRAW_SIDE};
 #[cfg(feature = "gpu")]

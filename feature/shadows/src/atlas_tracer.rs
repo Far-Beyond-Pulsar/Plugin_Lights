@@ -18,9 +18,10 @@ use helio_core::{
 use helio_frame_api::rays::light_samples;
 use helio_frame_api::rays::stream::{RayClass, StreamPorts, Tracer, TracerId};
 use helio_light_api::{
-    ShadowSettings, SunMode, LIGHT_LIST_SNIPPET, SCENE_LIGHTS, SHADOW_ATLAS, SHADOW_ATLAS_SNIPPET,
-    SHADOW_LOOKUP_SNIPPET, SHADOW_MATRICES, SHADOW_TRANSMITTANCE, STATIC_SHADOW_ATLAS,
-    SUN_SHADOW_MAPS,
+    sun_occlusion_stand_in, sun_reads_shadow_maps, SunPageResources, SunPagesSlot,
+    LIGHT_LIST_SNIPPET, SCENE_LIGHTS, SHADOW_ATLAS, SHADOW_ATLAS_SNIPPET, SHADOW_LOOKUP_SNIPPET,
+    SHADOW_MATRICES, SHADOW_TRANSMITTANCE, STATIC_SHADOW_ATLAS, SUN_OCCLUSION_REQUESTS_SNIPPET,
+    SUN_OCCLUSION_SNIPPET, SUN_SHADOW_MAPS,
 };
 
 pub const TRACER: &str = "lights_atlas_occlusion";
@@ -39,6 +40,10 @@ struct SharedPipeline {
     no_transmittance: wgpu::TextureView,
     no_matrices: wgpu::Buffer,
     no_lights: wgpu::Buffer,
+    /// Without the sun's mesh pages: maps, table, frame and requests that
+    /// hold and ask for nothing.
+    no_pages: (wgpu::TextureView, wgpu::Buffer, wgpu::Buffer),
+    no_requests: wgpu::Buffer,
 }
 
 impl SharedPipeline {
@@ -93,6 +98,29 @@ impl SharedPipeline {
                 },
                 count: None,
             },
+            // The sun's mesh pages: frame, maps, table, requests.
+            wgpu::BindGroupLayoutEntry {
+                binding: 10,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            ro_buf(12),
+            rw_buf(13),
         ]
     }
 
@@ -110,6 +138,8 @@ impl SharedPipeline {
                 LIGHT_LIST_SNIPPET,
                 SHADOW_ATLAS_SNIPPET,
                 SHADOW_LOOKUP_SNIPPET,
+                SUN_OCCLUSION_SNIPPET,
+                SUN_OCCLUSION_REQUESTS_SNIPPET,
             ],
         );
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -172,6 +202,15 @@ impl SharedPipeline {
             ),
             no_matrices,
             no_lights,
+            no_pages: sun_occlusion_stand_in(device),
+            // A header and one word of the bitmap, never written: the zeroed
+            // frame has no epoch.
+            no_requests: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("AtlasOcclusion no sun requests"),
+                size: 256,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
         }
     }
 }
@@ -188,6 +227,8 @@ type AtlasBindKey = (
     wgpu::TextureView,
     wgpu::TextureView,
     wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::Buffer,
 );
 
 /// The tracer's pins beside its stream's.
@@ -209,6 +250,7 @@ struct AtlasOcclusionPass {
     shared: Arc<SharedPipeline>,
     params_buf: wgpu::Buffer,
     lights_sampler_id: u32,
+    sun_pages: SunPagesSlot,
     bind_group: Option<wgpu::BindGroup>,
     bind_key: Option<AtlasBindKey>,
 }
@@ -258,6 +300,27 @@ impl RenderPass for AtlasOcclusionPass {
             .try_view(self.io.transmittance)
             .unwrap_or_else(|| self.shared.no_transmittance.clone());
 
+        // The sun's mesh pages, where the meshes fill them.
+        let pages: Option<SunPageResources> = self
+            .sun_pages
+            .resources()
+            .filter(|pages| pages.mesh_atlas().is_some());
+        let (page_frame, page_maps, page_table, page_requests) = match &pages {
+            Some(p) => (
+                p.frame_buffer().clone(),
+                p.mesh_atlas()
+                    .map_or_else(|| self.shared.no_pages.0.clone(), |(_, view)| view.clone()),
+                p.pages_buffer().clone(),
+                p.requests_buffer().clone(),
+            ),
+            None => (
+                self.shared.no_pages.2.clone(),
+                self.shared.no_pages.0.clone(),
+                self.shared.no_pages.1.clone(),
+                self.shared.no_requests.clone(),
+            ),
+        };
+
         let key = (
             header.clone(),
             rays.clone(),
@@ -268,6 +331,8 @@ impl RenderPass for AtlasOcclusionPass {
             dyn_atlas.clone(),
             sta_atlas.clone(),
             trans.clone(),
+            page_maps.clone(),
+            page_frame.clone(),
         );
         if self.bind_key.as_ref() != Some(&key) {
             self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -314,6 +379,22 @@ impl RenderPass for AtlasOcclusionPass {
                         binding: 9,
                         resource: self.params_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: page_frame.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::TextureView(&page_maps),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: page_table.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: page_requests.as_entire_binding(),
+                    },
                 ],
             }));
             self.bind_key = Some(key);
@@ -339,10 +420,7 @@ impl RenderPass for AtlasOcclusionPass {
 /// Whether the atlas answers any stream of this graph: the device has no ray
 /// queries, or the sun is set to its shadow maps.
 fn supported(env: &helio_feature_api::BuildEnv<'_>) -> bool {
-    !helio_feature_api::ray_queries_supported(env)
-        || env
-            .setting::<ShadowSettings>()
-            .is_some_and(|shadows| shadows.sun_mode == SunMode::Maps)
+    sun_reads_shadow_maps(env)
 }
 
 /// The shadow-atlas occlusion tracer registered by `ShadowViewsFeature`.
@@ -389,6 +467,7 @@ pub fn tracer() -> Tracer {
                 shared,
                 params_buf,
                 lights_sampler_id,
+                sun_pages: build.env.shared(SunPagesSlot::default).clone(),
                 bind_group: None,
                 bind_key: None,
             }));
@@ -412,6 +491,8 @@ mod tests {
                 LIGHT_LIST_SNIPPET,
                 SHADOW_ATLAS_SNIPPET,
                 SHADOW_LOOKUP_SNIPPET,
+                SUN_OCCLUSION_SNIPPET,
+                SUN_OCCLUSION_REQUESTS_SNIPPET,
             ],
         );
         let module = naga::front::wgsl::parse_str(&source)

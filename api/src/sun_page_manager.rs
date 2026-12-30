@@ -199,6 +199,8 @@ pub struct SunPageResources {
     atlas_view: wgpu::TextureView,
     /// Shared by every clone: it comes after the first of them is handed out.
     mesh: Arc<OnceLock<(wgpu::Texture, wgpu::TextureView)>>,
+    /// Whether a filler of the mesh layer holds the pages.
+    mesh_filled: Arc<AtomicBool>,
     pages: wgpu::Buffer,
     frame: wgpu::Buffer,
     requests: wgpu::Buffer,
@@ -216,9 +218,12 @@ impl SunPageResources {
     }
 
     /// The mesh casters' layer of the physical pages and its view, which
-    /// [`crate::SunPageResolve`] writes; none until a filler of theirs has
-    /// held the pages. It stays for the pages' life.
+    /// [`crate::SunPageResolve`] writes; none while no filler of theirs holds
+    /// the pages (what it held is then stale).
     pub fn mesh_atlas(&self) -> Option<(&wgpu::Texture, &wgpu::TextureView)> {
+        if !self.mesh_filled.load(Ordering::Acquire) {
+            return None;
+        }
         self.mesh.get().map(|(texture, view)| (texture, view))
     }
 
@@ -302,6 +307,7 @@ impl SunPageManager {
             atlas_view: atlas.create_view(&Default::default()),
             atlas,
             mesh: Arc::default(),
+            mesh_filled: Arc::default(),
             pages: buffer(
                 "chunk sun occlusion pages",
                 SUN_OCCLUSION_PAGES_BYTES,
@@ -397,6 +403,7 @@ impl SunPageManager {
                 let view = texture.create_view(&Default::default());
                 (texture, view)
             });
+            self.resources.mesh_filled.store(true, Ordering::Release);
         }
         self.frames.fillers[layer as usize] += 1;
     }
@@ -411,6 +418,7 @@ impl SunPageManager {
         }
         self.frames.reach[layer as usize] = None;
         if layer == SunLayer::Meshes {
+            self.resources.mesh_filled.store(false, Ordering::Release);
             self.frames.meshes_untaken = false;
             self.frames.meshes_missed = false;
         }
