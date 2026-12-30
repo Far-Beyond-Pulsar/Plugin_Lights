@@ -21,7 +21,7 @@ struct RequestParams {
 @group(0) @binding(0) var<uniform> params: RequestParams;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(2) var gbuf_depth: texture_depth_2d;
-@group(0) @binding(3) var gbuf_normal: texture_2d<f32>;
+@group(0) @binding(3) var gbuf_normal: texture_2d<u32>;
 
 @group(1) @binding(0) var<uniform> sun_occlusion_frame: SunOcclusionFrame;
 @group(1) @binding(1) var sun_occlusion_maps: texture_2d<f32>;
@@ -39,7 +39,7 @@ fn cs_sun_page_requests(@builtin(global_invocation_id) gid: vec3<u32>) {
     let world = helio_world_from_depth(cameras[0].view_proj_inv, uv, depth);
     let to_eye = cameras[0].position_near.xyz - world;
     let distance = length(to_eye);
-    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, px, 0).xyz);
+    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, px, 0));
     // The surface's width across a pixel: the pixel's, stretched by the
     // slope the eye sees it at (bounded: a plane edge-on asks for the
     // coarsest level its pixels need, not the finest).

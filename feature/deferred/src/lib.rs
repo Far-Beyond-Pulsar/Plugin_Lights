@@ -8,7 +8,7 @@ use helio_core::{
 use helio_frame_api::color::SCENE_COLOR;
 use helio_frame_api::denoise::TraceBlock;
 use helio_frame_api::diagnostics::TILE_COUNTS;
-use helio_frame_api::gbuffer::{GBufferReads, DEPTH, EXTRA, SSS, SURFACE};
+use helio_frame_api::gbuffer::{GBufferReads, DEPTH, EMISSIVE, SURFACE};
 use helio_frame_api::lighting::sky::{
     sky_radiance_sampler as make_sky_radiance_sampler, SKY_FRAME, SKY_FRAME_BYTES, SKY_RADIANCE,
     SKY_RADIANCE_SNIPPET, SKY_SNIPPET, SKY_TABLE, SKY_TABLE_BYTES, SKY_TABLE_SNIPPET,
@@ -43,13 +43,12 @@ pub use gpu_types::*;
 /// the shadow transmittance, the shaped lights' closed-form table).
 /// Composite lighting uses the same eleven group-1 inputs and four direct
 /// textures (the denoised diffuse/specular signals and the directional
-/// visibility array). Reflection composition uses nine G-buffer/occlusion
-/// inputs (SSS and extra surface flags included for clearcoat sky
-/// reflection), the environment cubes, two indirect-specular layers,
+/// visibility array). Reflection composition uses eight G-buffer/occlusion
+/// inputs (the lobes included for clearcoat sky reflection), the environment cubes, two indirect-specular layers,
 /// the transmission and the sky's radiance table.
 pub const BASE_SAMPLED_TEXTURE_COUNT: u32 = 16;
 pub const COMPOSITE_SAMPLED_TEXTURE_COUNT: u32 = 15;
-pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 14;
+pub const REFLECTION_SAMPLED_TEXTURE_COUNT: u32 = 13;
 const _: () = assert!(BASE_SAMPLED_TEXTURE_COUNT <= 16);
 const _: () = assert!(COMPOSITE_SAMPLED_TEXTURE_COUNT <= 16);
 const _: () = assert!(REFLECTION_SAMPLED_TEXTURE_COUNT <= 16);
@@ -137,8 +136,7 @@ pub struct DeferredPorts {
     pub gbuffer: GBufferReads,
     pub depth: Port<Texture>,
     pub surface: Opt<Texture>,
-    pub sss: Opt<Texture>,
-    pub extra: Opt<Texture>,
+    pub emissive: Port<Texture>,
     pub sun_visibility: Opt<Texture>,
     pub directional_visibility: Opt<Texture>,
     pub occlusion: Opt<Texture>,
@@ -179,8 +177,7 @@ impl Ports for DeferredPorts {
             gbuffer: GBufferReads::declare(io),
             depth: io.read("depth", DEPTH),
             surface: io.maybe("surface", SURFACE),
-            sss: io.maybe("sss", SSS),
-            extra: io.maybe("extra", EXTRA),
+            emissive: io.read("emissive", EMISSIVE),
             sun_visibility: io.maybe("sun_visibility", SUN_VISIBILITY),
             directional_visibility: io.maybe("directional_visibility", DIRECTIONAL_VISIBILITY),
             occlusion: io.maybe("indirect_occlusion", indirect_occlusion::TEXTURE),
@@ -1041,7 +1038,7 @@ impl RenderPass for DeferredLightPass {
             ctx.view(self.io.gbuffer.albedo),
             ctx.view(self.io.gbuffer.normal),
             ctx.view(self.io.gbuffer.orm),
-            ctx.view(self.io.gbuffer.emissive),
+            ctx.view(self.io.emissive),
         ];
         let depth_view = ctx.view(self.io.depth);
 
@@ -1050,13 +1047,8 @@ impl RenderPass for DeferredLightPass {
             .try_view(self.io.surface)
             .unwrap_or_else(|| self.fallback_surface_view.clone());
 
-        // SSS/Extra data from GBuffer
-        let sss_view = ctx
-            .try_view(self.io.sss)
-            .unwrap_or_else(|| self.fallback_surface_view.clone());
-        let extra_view = ctx
-            .try_view(self.io.extra)
-            .unwrap_or_else(|| self.fallback_surface_view.clone());
+        let lobes_view = ctx.view(self.io.gbuffer.lobes);
+        let specular_view = ctx.view(self.io.gbuffer.specular);
         // The sun's visibility: occluders' and media's together, or where no
         // sky combines them (`SUN_VISIBILITY`'s contract) the occluders' own.
         // With traced infinite lights the occluders' array is read beside
@@ -1100,8 +1092,8 @@ impl RenderPass for DeferredLightPass {
             &gbuffer[3],
             &depth_view,
             &surface_view,
-            &sss_view,
-            &extra_view,
+            &lobes_view,
+            &specular_view,
             &sun_visibility_view,
             &occlusion_view,
             &far_occlusion_view,
@@ -1124,10 +1116,8 @@ impl RenderPass for DeferredLightPass {
                     },
                     // The G-buffer's surface channel (binding 7)
                     texture_view_entry(7, &surface_view),
-                    // SSS data (binding 8)
-                    texture_view_entry(8, &sss_view),
-                    // Extra surface data (binding 9)
-                    texture_view_entry(9, &extra_view),
+                    texture_view_entry(8, &lobes_view),
+                    texture_view_entry(9, &specular_view),
                     texture_view_entry(10, &sun_visibility_view),
                     texture_view_entry(11, &occlusion_view),
                     texture_view_entry(12, &far_occlusion_view),
@@ -1139,11 +1129,10 @@ impl RenderPass for DeferredLightPass {
         let reflection_gbuffer_key: Vec<wgpu::TextureView> = [
             &gbuffer[1],
             &gbuffer[2],
-            &gbuffer[3],
             &depth_view,
             &surface_view,
-            &sss_view,
-            &extra_view,
+            &lobes_view,
+            &specular_view,
             &occlusion_view,
             &far_occlusion_view,
         ]
@@ -1158,14 +1147,13 @@ impl RenderPass for DeferredLightPass {
                     entries: &[
                         texture_view_entry(1, &gbuffer[1]),
                         texture_view_entry(2, &gbuffer[2]),
-                        texture_view_entry(3, &gbuffer[3]),
                         wgpu::BindGroupEntry {
                             binding: 4,
                             resource: wgpu::BindingResource::TextureView(&depth_view),
                         },
                         texture_view_entry(7, &surface_view),
-                        texture_view_entry(8, &sss_view),
-                        texture_view_entry(9, &extra_view),
+                        texture_view_entry(8, &lobes_view),
+                        texture_view_entry(9, &specular_view),
                         texture_view_entry(11, &occlusion_view),
                         texture_view_entry(12, &far_occlusion_view),
                     ],
@@ -1901,9 +1889,9 @@ impl RenderPass for DeferredLightPass {
 fn base_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
     vec![
         texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
-        texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(1, wgpu::TextureSampleType::Uint),
         texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
-        texture_entry(3, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(3, wgpu::TextureSampleType::Uint),
         wgpu::BindGroupLayoutEntry {
             binding: 4,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1916,10 +1904,9 @@ fn base_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
         },
         // The G-buffer's surface channel (binding 7, Rg16Float)
         texture_entry(7, wgpu::TextureSampleType::Float { filterable: false }),
-        // SSS data: subsurface_color.rgb + subsurface_radius (Rgba16Float)
-        texture_entry(8, wgpu::TextureSampleType::Float { filterable: false }),
-        // Extra surface data: roughness_aniso_x, roughness_aniso_y, aniso_rotation, bitcast<f32>(flags) (Rgba16Float)
-        texture_entry(9, wgpu::TextureSampleType::Float { filterable: false }),
+        // The G-buffer's lobes and specular
+        texture_entry(8, wgpu::TextureSampleType::Uint),
+        texture_entry(9, wgpu::TextureSampleType::Uint),
         texture_entry(10, wgpu::TextureSampleType::Float { filterable: false }),
         // The frame's indirect occlusion (binding 11) and far occlusion (12)
         texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
@@ -2030,9 +2017,8 @@ fn base_group_2_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
 /// Reflection composition, group 1: the G-buffer inputs it reads.
 fn reflection_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
     vec![
-        texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(1, wgpu::TextureSampleType::Uint),
         texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
-        texture_entry(3, wgpu::TextureSampleType::Float { filterable: false }),
         wgpu::BindGroupLayoutEntry {
             binding: 4,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -2044,8 +2030,8 @@ fn reflection_group_1_layout() -> Vec<wgpu::BindGroupLayoutEntry> {
             count: None,
         },
         texture_entry(7, wgpu::TextureSampleType::Float { filterable: false }),
-        texture_entry(8, wgpu::TextureSampleType::Float { filterable: false }),
-        texture_entry(9, wgpu::TextureSampleType::Float { filterable: false }),
+        texture_entry(8, wgpu::TextureSampleType::Uint),
+        texture_entry(9, wgpu::TextureSampleType::Uint),
         texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
         texture_entry(12, wgpu::TextureSampleType::Float { filterable: false }),
     ]

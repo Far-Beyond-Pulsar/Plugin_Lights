@@ -25,7 +25,7 @@ use helio_core::{
 };
 use helio_feature_api::{BuildEnv, NodeBuild};
 use helio_frame_api::denoise::{self, Filtered, Signal, TraceBlock};
-use helio_frame_api::gbuffer::{GBufferReads, DEPTH, EXTRA, SSS};
+use helio_frame_api::gbuffer::{DEPTH, NORMAL, ORM};
 use helio_frame_api::history;
 use helio_frame_api::lighting::{
     DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS, DIRECTIONAL_VISIBILITY_LIGHTS_BYTES,
@@ -183,10 +183,9 @@ fn create_d2_array(
 
 /// What the select and prepare entries bind.
 struct MainPorts {
-    gbuffer: GBufferReads,
+    normal: Port<Texture>,
+    orm: Port<Texture>,
     depth: Port<Texture>,
-    sss: Opt<Texture>,
-    extra: Opt<Texture>,
     face: Port<Texture>,
     scalar: Port<Texture>,
     vector: Port<Texture>,
@@ -196,10 +195,9 @@ struct MainPorts {
 impl MainPorts {
     fn declare(io: &mut Io) -> Self {
         Self {
-            gbuffer: GBufferReads::declare(io),
+            normal: io.read(NORMAL.name, NORMAL),
+            orm: io.read(ORM.name, ORM),
             depth: io.read("depth", DEPTH),
-            sss: io.maybe("sss", SSS),
-            extra: io.maybe("extra", EXTRA),
             face: io.read(history::FACE.name, history::FACE),
             scalar: io.read("sampling_scalar", sampling::SCALAR),
             vector: io.read("sampling_vec2", sampling::VECTOR),
@@ -427,8 +425,9 @@ fn layout_entries(i: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
                 frame,
                 storage(1, true),
                 tex_2d(2, wgpu::TextureSampleType::Depth),
+                tex_2d(4, uint),
+                tex_2d(5, float),
             ];
-            entries.extend((3..=8).map(|b| tex_2d(b, float)));
             entries.extend([10, 12, 13, 14].map(|b| storage(b, false)));
             entries.extend([
                 written(15),
@@ -844,20 +843,10 @@ impl InfiniteState {
         let hits = buffers.hits.as_ref()?;
         let sampling_scalar = ctx.view(io.scalar);
         let sampling_vec2 = ctx.view(io.vector);
-        let gbuffer = [
-            ctx.view(io.gbuffer.albedo),
-            ctx.view(io.gbuffer.normal),
-            ctx.view(io.gbuffer.orm),
-            ctx.view(io.gbuffer.emissive),
-        ];
+        let normal = ctx.view(io.normal);
+        let orm = ctx.view(io.orm);
         let depth = ctx.view(io.depth);
         let face = ctx.view(io.face);
-        let sss = ctx
-            .try_view(io.sss)
-            .unwrap_or_else(|| self.stand_in_d2.clone());
-        let extra = ctx
-            .try_view(io.extra)
-            .unwrap_or_else(|| self.stand_in_d2.clone());
         let dir_lights = ctx
             .rows(io.directional)
             .map_or_else(|| self.no_dir_lights.clone(), |h| h.buffer);
@@ -884,12 +873,8 @@ impl InfiniteState {
                     entry(0, &self.frame_buf),
                     entry(1, ctx.camera),
                     view_entry(2, &depth),
-                    view_entry(3, &gbuffer[0]),
-                    view_entry(4, &gbuffer[1]),
-                    view_entry(5, &gbuffer[2]),
-                    view_entry(6, &gbuffer[3]),
-                    view_entry(7, &sss),
-                    view_entry(8, &extra),
+                    view_entry(4, &normal),
+                    view_entry(5, &orm),
                     entry(10, &self.selection),
                     entry(12, rays),
                     entry(13, hits),

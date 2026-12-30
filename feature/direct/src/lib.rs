@@ -71,7 +71,7 @@ use helio_feature_api::{
     BuildEnv, Feature, FeatureRegistrar, NodeBuild, NodeDescriptor, ParamDesc,
 };
 use helio_frame_api::denoise::{self, Signal, TraceBlock};
-use helio_frame_api::gbuffer::{GBufferReads, DEPTH, EXTRA, SSS};
+use helio_frame_api::gbuffer::{GBufferReads, DEPTH};
 use helio_frame_api::history::{self, Need};
 use helio_frame_api::lighting::traced_specular::{self, TracedSpecular};
 use helio_frame_api::lighting::{DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS};
@@ -333,8 +333,6 @@ pub const RESERVOIRS: Contract<Buffer> = stage_buffer(
 struct StageIo {
     gbuffer: GBufferReads,
     depth: Port<Texture>,
-    sss: Opt<Texture>,
-    extra: Opt<Texture>,
     pixels: Port<Texture>,
     face: Port<Texture>,
     tile_samples: Option<Port<Buffer>>,
@@ -355,8 +353,6 @@ impl StageIo {
         let mut ports = Self {
             gbuffer,
             depth: io.read("depth", DEPTH),
-            sss: io.maybe("sss", SSS),
-            extra: io.maybe("extra", EXTRA),
             pixels: io.read("history_pixels", history::PIXELS),
             face: io.read(history::FACE.name, history::FACE),
             tile_samples: None,
@@ -490,6 +486,14 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
         count: None,
     };
     let float = wgpu::TextureSampleType::Float { filterable: false };
+    // What `surface_at` loads: albedo, normal, ORM, F0, lobes.
+    let gbuffer = [
+        (3, float),
+        (4, wgpu::TextureSampleType::Uint),
+        (5, float),
+        (6, wgpu::TextureSampleType::Uint),
+        (7, wgpu::TextureSampleType::Uint),
+    ];
     let mut entries = vec![
         buffer(0, wgpu::BufferBindingType::Uniform),
         storage(1, true),
@@ -502,7 +506,8 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
         }
         2 => {
             // direct_candidates
-            entries.extend((3..10).map(|b| texture(b, float)));
+            entries.extend(gbuffer.map(|(b, ty)| texture(b, ty)));
+            entries.push(texture(9, float));
             entries.push(texture(27, wgpu::TextureSampleType::Uint));
             entries.extend([
                 storage(10, false),
@@ -516,7 +521,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
         }
         3 => {
             // direct_temporal
-            entries.extend((3..9).map(|b| texture(b, float)));
+            entries.extend(gbuffer.map(|(b, ty)| texture(b, ty)));
             entries.extend([
                 storage(10, false),
                 storage(11, false),
@@ -528,7 +533,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
         }
         4 => {
             // direct_spatial_rows
-            entries.extend((3..9).map(|b| texture(b, float)));
+            entries.extend(gbuffer.map(|(b, ty)| texture(b, ty)));
             entries.extend([
                 storage(11, false),
                 storage(12, false),
@@ -542,7 +547,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
         }
         5 => {
             // direct_combine
-            entries.extend((3..9).map(|b| texture(b, float)));
+            entries.extend(gbuffer.map(|(b, ty)| texture(b, ty)));
             entries.extend([
                 storage(11, false),
                 storage(12, false),
@@ -554,7 +559,7 @@ fn layout_entries_for(stage: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
         }
         _ => {
             // direct_shade
-            entries.extend((3..9).map(|b| texture(b, float)));
+            entries.extend(gbuffer.map(|(b, ty)| texture(b, ty)));
             entries.extend([
                 storage(11, false),
                 storage(12, false),
@@ -781,17 +786,12 @@ impl State {
             ctx.view(io.gbuffer.albedo),
             ctx.view(io.gbuffer.normal),
             ctx.view(io.gbuffer.orm),
-            ctx.view(io.gbuffer.emissive),
+            ctx.view(io.gbuffer.specular),
+            ctx.view(io.gbuffer.lobes),
         ];
         let depth = ctx.view(io.depth);
         let pixels = ctx.view(io.pixels);
         let face = ctx.view(io.face);
-        let sss = ctx
-            .try_view(io.sss)
-            .unwrap_or_else(|| self.stand_in.clone());
-        let extra = ctx
-            .try_view(io.extra)
-            .unwrap_or_else(|| self.stand_in.clone());
         let view = |binding, view| wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
@@ -822,8 +822,7 @@ impl State {
                     view(4, &gbuffer[1]),
                     view(5, &gbuffer[2]),
                     view(6, &gbuffer[3]),
-                    view(7, &sss),
-                    view(8, &extra),
+                    view(7, &gbuffer[4]),
                     view(9, &pixels),
                     view(27, &face),
                     entry(10, &buffers.reservoirs[buffers.latest ^ 1]),
@@ -852,8 +851,7 @@ impl State {
                     view(4, &gbuffer[1]),
                     view(5, &gbuffer[2]),
                     view(6, &gbuffer[3]),
-                    view(7, &sss),
-                    view(8, &extra),
+                    view(7, &gbuffer[4]),
                     entry(10, &buffers.reservoirs[buffers.latest ^ 1]),
                     entry(11, &buffers.reservoirs[buffers.latest]),
                     entry(12, buffers.picks.as_ref()?),
@@ -879,8 +877,7 @@ impl State {
                     view(4, &gbuffer[1]),
                     view(5, &gbuffer[2]),
                     view(6, &gbuffer[3]),
-                    view(7, &sss),
-                    view(8, &extra),
+                    view(7, &gbuffer[4]),
                     entry(11, &buffers.reservoirs[buffers.latest]),
                     entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),
@@ -908,8 +905,7 @@ impl State {
                     view(4, &gbuffer[1]),
                     view(5, &gbuffer[2]),
                     view(6, &gbuffer[3]),
-                    view(7, &sss),
-                    view(8, &extra),
+                    view(7, &gbuffer[4]),
                     entry(11, &buffers.reservoirs[buffers.latest]),
                     entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),
@@ -935,8 +931,7 @@ impl State {
                     view(4, &gbuffer[1]),
                     view(5, &gbuffer[2]),
                     view(6, &gbuffer[3]),
-                    view(7, &sss),
-                    view(8, &extra),
+                    view(7, &gbuffer[4]),
                     entry(11, &buffers.reservoirs[buffers.latest]),
                     entry(12, buffers.picks.as_ref()?),
                     entry(13, buffers.texels.as_ref()?),
@@ -1349,8 +1344,6 @@ pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result
 pub struct DirectNodePorts {
     pub gbuffer: GBufferReads,
     pub depth: Port<Texture>,
-    pub sss: Opt<Texture>,
-    pub extra: Opt<Texture>,
     pub pixels: Port<Texture>,
     pub diffuse: [Port<Texture>; 2],
     pub specular: Port<Texture>,
@@ -1365,8 +1358,6 @@ impl Ports for DirectNodePorts {
         Self {
             gbuffer: GBufferReads::declare(io),
             depth: io.read("depth", DEPTH),
-            sss: io.maybe("sss", SSS),
-            extra: io.maybe("extra", EXTRA),
             pixels: io.read("history_pixels", history::PIXELS),
             diffuse: [
                 io.publish("direct_diffuse_0", diffuse.output(0)),

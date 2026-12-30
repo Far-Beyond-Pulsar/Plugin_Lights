@@ -1,5 +1,5 @@
 //! What the lights plugin registers for the editor (the `editor` feature):
-//! its level editor entries.
+//! its level editor entries and the lights of imported models.
 
 use engine_backend::subsystems::render::EditorLinesRegistration;
 use lights_editor::{labels, level_editor};
@@ -29,6 +29,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "lights.selection_guides",
         new: |_| Box::new(lights_editor::selection_guides::SelectionGuides::default()),
+    });
+
+    // ── Import ──────────────────────────────────────────────────────────────
+
+    // Lights for the lamps of an imported model.
+    p.add(asset_import::ImportCompanionRegistration {
+        origin: p.origin(),
+        companion: &lights_editor::model_lights::LightsOfModel,
     });
 
     // ── Hierarchy ───────────────────────────────────────────────────────────

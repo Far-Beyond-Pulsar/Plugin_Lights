@@ -164,19 +164,17 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
     return depth;
 }
 
-// Group 1 – G-buffer inputs (read-only, textureLoad)
-@group(1) @binding(0) var gbuf_albedo:   texture_2d<f32>;       // Rgba8Unorm   albedo.rgb + alpha
-@group(1) @binding(1) var gbuf_normal:   texture_2d<f32>;       // Rgba16Float  world-space normal
-@group(1) @binding(2) var gbuf_orm:      texture_2d<f32>;       // Rgba8Unorm   AO, roughness, metallic
-@group(1) @binding(3) var gbuf_emissive: texture_2d<f32>;       // Rgba16Float  pre-multiplied emissive
+// Group 1 – G-buffer inputs (read-only, textureLoad; `gbuffer_surface_texels` says what each holds)
+@group(1) @binding(0) var gbuf_albedo:   texture_2d<f32>;
+@group(1) @binding(1) var gbuf_normal:   texture_2d<u32>;
+@group(1) @binding(2) var gbuf_orm:      texture_2d<f32>;
+@group(1) @binding(3) var gbuf_emissive: texture_2d<u32>;
 @group(1) @binding(4) var gbuf_depth:    texture_depth_2d;      // Depth32Float
 // The G-buffer's surface channel (Rg16Float): the frame's surface tags, or the
 // payload a feature requested (`helio_frame_api::gbuffer::SURFACE`).
 @group(1) @binding(7) var gbuf_surface: texture_2d<f32>;
-// SSS data (Rgba16Float): subsurface_color.rgb, subsurface_radius
-@group(1) @binding(8) var gbuf_sss: texture_2d<f32>;
-// Extra surface data (Rgba16Float): roughness_aniso_x, roughness_aniso_y, aniso_rotation, numeric surface_flags
-@group(1) @binding(9) var gbuf_extra: texture_2d<f32>;
+@group(1) @binding(8) var gbuf_lobes: texture_2d<u32>;
+@group(1) @binding(9) var gbuf_specular: texture_2d<u32>;
 // The sun's visibility at each pixel (the frame's `sun_visibility`: media's
 // shadow times the occluders' `directional_visibility`, or the occluders'
 // alone where no sky combines them): rgb the share of its light that arrives,
@@ -333,7 +331,7 @@ fn raster_shadow_factor(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>, frag
     return shadow_map_factor(shadow_light(light_idx), world_pos, N, cameras[0].position_near.xyz, frag_coord);
 }
 
-// ── Surface flags (read from gbuf_extra.a) ──────────────────────────────────
+// ── Surface flags (`gbuffer_flags`) ──────────────────────────────────
 
 // ── Reflection captures ──────────────────────────────────────────────────────
 
@@ -508,13 +506,16 @@ struct DeferredGeometry {
 }
 
 fn load_deferred_surface(pix: vec2<i32>) -> SurfaceData {
+    let orm = textureLoad(gbuf_orm, pix, 0);
+    var lobes = vec2<u32>(0u);
+    if gbuffer_has_lobes(orm) { lobes = textureLoad(gbuf_lobes, pix, 0).xy; }
     return gbuffer_surface_at(GBufferSurfaceTexels(
         textureLoad(gbuf_albedo, pix, 0),
-        textureLoad(gbuf_normal, pix, 0),
-        textureLoad(gbuf_orm, pix, 0),
-        textureLoad(gbuf_emissive, pix, 0),
-        textureLoad(gbuf_sss, pix, 0),
-        textureLoad(gbuf_extra, pix, 0),
+        textureLoad(gbuf_normal, pix, 0).x,
+        orm,
+        textureLoad(gbuf_emissive, pix, 0).x,
+        lobes,
+        textureLoad(gbuf_specular, pix, 0).x,
     ));
 }
 
@@ -1219,13 +1220,11 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let normal_r = textureLoad(gbuf_normal, pix, 0);
     let orm_r = textureLoad(gbuf_orm, pix, 0);
-    let emissive_r = textureLoad(gbuf_emissive, pix, 0);
-    let N_host = normalize(normal_r.xyz);
+    let N_host = helio_gbuffer_normal(textureLoad(gbuf_normal, pix, 0));
     let roughness = orm_r.g;
     let F0 = clamp(
-        vec3<f32>(normal_r.w, orm_r.a, emissive_r.a),
+        surface_unpack_f0(textureLoad(gbuf_specular, pix, 0).x),
         vec3<f32>(0.0),
         vec3<f32>(0.999),
     );
@@ -1289,14 +1288,13 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
     // Clearcoat's sky reflection (moved here so `sky_radiance` stays owned by
     // `fs_reflection` and `fs_main` / `fs_composite` stay <= 16 textures).
     var coat_extra = vec3<f32>(0.0);
-    let extra_r = textureLoad(gbuf_extra, pix, 0);
-    let surface_flags = u32(round(max(extra_r.a, 0.0)));
+    let surface_flags = gbuffer_flags(orm_r);
     var layered = surface_data(vec3<f32>(0.0), N, roughness, 0.0, vec3<f32>(0.0));
     if (surface_flags & BSDF_LAYERS) != 0u {
-        let sss_r = textureLoad(gbuf_sss, pix, 0);
+        let lobes = surface_unpack_lobes(textureLoad(gbuf_lobes, pix, 0).xy);
         layered.flags = surface_flags;
-        layered.subsurface_color = sss_r.rgb;
-        layered.subsurface_radius = sss_r.a;
+        layered.subsurface_color = lobes.subsurface_color;
+        layered.subsurface_radius = lobes.subsurface_radius;
     }
     if (surface_flags & SURFACE_FLAG_SHEEN) != 0u {
         contribution *= bsdf_layers_keep(layered, NdV);
