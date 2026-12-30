@@ -23,7 +23,7 @@ dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_ed
 # The editor's registrations (the hierarchy icon, the Create menu's lights,
 # the environment mixer's entries and starter setups) and the crates they
 # need. A game links the root without it, so it takes no editor dependency.
-editor = ["gpu", "dep:lights_editor", "dep:ui_level_editor", "lights_component/editor", "dep:rust-i18n"]
+editor = ["gpu", "dep:asset_import", "dep:lights_editor", "dep:ui_level_editor", "lights_component/editor", "dep:rust-i18n"]
 
 [dependencies]
 rust-i18n = { workspace = true, optional = true }
@@ -39,8 +39,11 @@ lights_editor = { workspace = true, optional = true }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 helio_component = { workspace = true }
 pulsar_settings = { workspace = true }
+# Where the sun is, for whatever follows the hour.
+pulsar_air = { workspace = true }
 pulsar_world_registry = { workspace = true }
 # The editor's extension points.
+asset_import = { workspace = true, optional = true }
 ui_level_editor = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -72,6 +75,15 @@ helio-core = { workspace = true }
 helio-graph-asset = { workspace = true }
 helio-presets = { workspace = true }
 helio-frame-api = { workspace = true }
+
+# Importing a model with lamps, which the editor does.
+asset_import = { workspace = true }
+editor_task_queue = { workspace = true }
+lights_editor = { workspace = true }
+
+[[test]]
+name = "imported_lamps"
+required-features = ["editor"]
 
 [lints]
 workspace = true

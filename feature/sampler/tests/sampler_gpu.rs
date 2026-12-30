@@ -127,8 +127,6 @@ impl RenderPass for Queries {
         );
         ctx.queue
             .write_buffer(&self.buffers.queries, 0, bytemuck::cast_slice(&self.rows));
-        let mut cmds = ctx.graphics_cmds();
-        self.buffers.clear(&mut cmds);
         Ok(())
     }
 
@@ -1022,16 +1020,17 @@ fn the_samples_are_unbiased_among_a_hundred_thousand_lights_over_fifty_kilometre
 
 /// A batch past the widest dispatch along x (65,535 workgroups: 4,194,240
 /// rows) is answered whole: its header wraps into y and the tree's choice and
-/// the sampler's evaluation read each row by `ray_stream_row`. Three rows of
-/// y, the last partly filled; every query sees the light.
+/// the sampler's evaluation read each row by `ray_stream_row`. Two rows of y,
+/// the last group partly filled: as many queries as the 128 MiB every device
+/// binds hold; every query sees the light.
 #[test]
 fn a_batch_past_the_widest_dispatch_is_answered_whole() {
     let Some(gpu) = gpu() else {
         return;
     };
-    let count = 2 * stream::ROW_GROUPS * stream::GROUP + 1000;
+    let count = 2 * stream::ROW_GROUPS * stream::GROUP - 24;
     assert!(count > 65_535 * stream::GROUP);
-    assert_eq!(StreamHeader::of(count).groups, [stream::ROW_GROUPS, 3, 1]);
+    assert_eq!(StreamHeader::of(count).groups, [stream::ROW_GROUPS, 2, 1]);
     let light = point_light(Vec3::new(0.0, 4.0, 0.0), Vec3::ONE, 100.0, 50.0);
     let rows: Vec<LightQuery> = (0..count)
         .map(|n| LightQuery {
@@ -1074,6 +1073,7 @@ fn query_no_direct_infinite_skips_budgeted_infinite_lights_only() {
     let direct = DirectSettings {
         enabled: true,
         infinite_budget: 1,
+        quality: helio_light_api::DirectQuality::Resampled,
         ..Default::default()
     };
     let n_queries = 512u32;
@@ -1135,6 +1135,7 @@ fn empty_rows_do_not_crowd_the_sun_out_of_the_infinite_budget() {
     let direct = DirectSettings {
         enabled: true,
         infinite_budget: 4,
+        quality: helio_light_api::DirectQuality::Resampled,
         ..Default::default()
     };
     let queries: Vec<LightQuery> = (0..512u32)

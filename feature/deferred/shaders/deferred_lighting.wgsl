@@ -165,19 +165,17 @@ fn load_shadow_occluder_depth(pixel: vec2<i32>, layer: u32) -> f32 {
     return depth;
 }
 
-// Group 1 – G-buffer inputs (read-only, textureLoad)
-@group(1) @binding(0) var gbuf_albedo:   texture_2d<f32>;       // Rgba8Unorm   albedo.rgb + alpha
-@group(1) @binding(1) var gbuf_normal:   texture_2d<f32>;       // Rgba16Float  world-space normal
-@group(1) @binding(2) var gbuf_orm:      texture_2d<f32>;       // Rgba8Unorm   AO, roughness, metallic
-@group(1) @binding(3) var gbuf_emissive: texture_2d<f32>;       // Rgba16Float  pre-multiplied emissive
+// Group 1 – G-buffer inputs (read-only, textureLoad; `gbuffer_surface_texels` says what each holds)
+@group(1) @binding(0) var gbuf_albedo:   texture_2d<f32>;
+@group(1) @binding(1) var gbuf_normal:   texture_2d<u32>;
+@group(1) @binding(2) var gbuf_orm:      texture_2d<f32>;
+@group(1) @binding(3) var gbuf_emissive: texture_2d<u32>;
 @group(1) @binding(4) var gbuf_depth:    texture_depth_2d;      // Depth32Float
 // The G-buffer's surface channel (Rg16Float): the frame's surface tags, or the
 // payload a feature requested (`helio_frame_api::gbuffer::SURFACE`).
 @group(1) @binding(7) var gbuf_surface: texture_2d<f32>;
-// SSS data (Rgba16Float): subsurface_color.rgb, subsurface_radius
-@group(1) @binding(8) var gbuf_sss: texture_2d<f32>;
-// Extra surface data (Rgba16Float): roughness_aniso_x, roughness_aniso_y, aniso_rotation, numeric surface_flags
-@group(1) @binding(9) var gbuf_extra: texture_2d<f32>;
+@group(1) @binding(8) var gbuf_lobes: texture_2d<u32>;
+@group(1) @binding(9) var gbuf_specular: texture_2d<u32>;
 // The sun's visibility at each pixel (the frame's `sun_visibility`: media's
 // shadow times the occluders' `directional_visibility`, or the occluders'
 // alone where no sky combines them): rgb the share of its light that arrives,
@@ -334,7 +332,7 @@ fn raster_shadow_factor(light_idx: u32, world_pos: vec3<f32>, N: vec3<f32>, frag
     return shadow_map_factor(shadow_light(light_idx), world_pos, N, cameras[0].position_near.xyz, frag_coord);
 }
 
-// ── Surface flags (read from gbuf_extra.a) ──────────────────────────────────
+// ── Surface flags (`gbuffer_flags`) ──────────────────────────────────
 
 // ── Reflection captures ──────────────────────────────────────────────────────
 
@@ -462,16 +460,16 @@ fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f
         // no capture reaches.
         let ambient = globals.ambient_color.rgb * globals.ambient_intensity;
         let bands = specular_lobe_bands(roughness);
-        let share = surface_sky_share(from_camera, N, bands, ambient, under_sky, bounced);
+        let reached = surface_sky_share(from_camera, N, bands, ambient, under_sky, bounced);
         var sky = vec3<f32>(0.0);
-        if share > 0.0 {
+        if reached.share > 0.0 {
             sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
             if !any(sky > vec3<f32>(0.0)) && sky_frame.planet.w > 0.5 {
                 // No skylight cube: the atmosphere's own sky about R.
                 sky = surface_sky(from_camera, R, bands, ambient, under_sky);
             }
         }
-        accum = accum + mix(bounced.rgb, sky, share) * (1.0 - accum_a);
+        accum = accum + (bounced.rgb * reached.around + sky * reached.share) * (1.0 - accum_a);
     }
     return accum;
 }
@@ -509,13 +507,16 @@ struct DeferredGeometry {
 }
 
 fn load_deferred_surface(pix: vec2<i32>) -> SurfaceData {
+    let orm = textureLoad(gbuf_orm, pix, 0);
+    var lobes = vec2<u32>(0u);
+    if gbuffer_has_lobes(orm) { lobes = textureLoad(gbuf_lobes, pix, 0).xy; }
     return gbuffer_surface_at(GBufferSurfaceTexels(
         textureLoad(gbuf_albedo, pix, 0),
-        textureLoad(gbuf_normal, pix, 0),
-        textureLoad(gbuf_orm, pix, 0),
-        textureLoad(gbuf_emissive, pix, 0),
-        textureLoad(gbuf_sss, pix, 0),
-        textureLoad(gbuf_extra, pix, 0),
+        textureLoad(gbuf_normal, pix, 0).x,
+        orm,
+        textureLoad(gbuf_emissive, pix, 0).x,
+        lobes,
+        textureLoad(gbuf_specular, pix, 0).x,
     ));
 }
 
@@ -584,6 +585,8 @@ fn try_gbuffer_debug_before_geometry(
     return none;
 }
 
+// `face_read`: whether anything reads the drawn face's normal (`N_plane`), which
+// costs the depths around the pixel; the shading normal stands in otherwise.
 fn decode_deferred_geometry(
     pix: vec2<i32>,
     clip_xy: vec2<f32>,
@@ -593,6 +596,7 @@ fn decode_deferred_geometry(
     far: IndirectOcclusionFar,
     ao_returned: f32,
     ao_combined: f32,
+    face_read: bool,
 ) -> DeferredGeometry {
     let screen_size = vec2<f32>(textureDimensions(gbuf_albedo));
     let uv_01 = clip_xy / screen_size;
@@ -616,7 +620,7 @@ fn decode_deferred_geometry(
     }
 
     var N_plane = N;
-    if !remapped {
+    if face_read && !remapped {
         N_plane = surface_plane_normal(pix, world_pos, eye, N, screen_size);
     }
 
@@ -967,6 +971,17 @@ fn shadow_heat(world_pos: vec3<f32>, N: vec3<f32>, frag_coord: vec2<f32>) -> vec
     return vec4<f32>(select(color, mix(color, vec3<f32>(1.0, 0.0, 1.0), 0.5), cut), 1.0);
 }
 
+// The share of its indirect diffuse a surface keeps under what hides it up
+// close: the creases the depth buffer shows (`indirect_occlusion`) and, over
+// them, the ones its material paints (`surface.ao`: a texture's joints and
+// pits). They are one visibility, so what the light gains by bouncing among
+// them is counted once, for the two together.
+fn indirect_occlusion_near(pix: vec2<i32>, surface: SurfaceData) -> f32 {
+    var near = indirect_occlusion_load(indirect_occlusion, pix, surface.normal);
+    near.visibility *= surface.ao;
+    return indirect_occlusion_diffuse(near, surface.albedo.rgb);
+}
+
 // Every light's closed-form terms: the whole frame without the composite
 // (`fs_main`), and the remapped pixels over it (`fs_remapped`).
 fn shade_closed_form(in: VSOut) -> vec4<f32> {
@@ -979,10 +994,7 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
 
     let far = indirect_occlusion_far_load(indirect_occlusion_far, pix);
-    let ao_returned = surface.ao * indirect_occlusion_diffuse(
-        indirect_occlusion_load(indirect_occlusion, pix, surface.normal),
-        surface.albedo.rgb,
-    );
+    let ao_returned = indirect_occlusion_near(pix, surface);
     let ao_combined = ao_returned * far.visibility;
 
     if globals.debug_mode == 38u {
@@ -996,7 +1008,7 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     let pre_dbg = try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined);
     if pre_dbg.hit { return pre_dbg.color; }
 
-    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined);
+    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, true);
     let world_pos = g.world_pos;
     let N = g.N;
     let remapped = g.remapped;
@@ -1143,16 +1155,14 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
     let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
 
     let far = indirect_occlusion_far_load(indirect_occlusion_far, pix);
-    let ao_returned = surface.ao * indirect_occlusion_diffuse(
-        indirect_occlusion_load(indirect_occlusion, pix, surface.normal),
-        surface.albedo.rgb,
-    );
+    let ao_returned = indirect_occlusion_near(pix, surface);
     let ao_combined = ao_returned * far.visibility;
 
     let pre_dbg = try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined);
     if pre_dbg.hit { return pre_dbg.color; }
 
-    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined);
+    // Traced lights take no contact shadows: only a coat follows the face.
+    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, bsdf_has_layers(surface));
     let surf_dbg = try_surface_debug(g);
     if surf_dbg.hit { return surf_dbg.color; }
 
@@ -1195,14 +1205,11 @@ fn fs_infinite(in: VSOut) -> @location(0) vec4<f32> {
     let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
 
     let far = indirect_occlusion_far_load(indirect_occlusion_far, pix);
-    let ao_returned = surface.ao * indirect_occlusion_diffuse(
-        indirect_occlusion_load(indirect_occlusion, pix, surface.normal),
-        surface.albedo.rgb,
-    );
+    let ao_returned = indirect_occlusion_near(pix, surface);
     let ao_combined = ao_returned * far.visibility;
 
     if try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined).hit { discard; }
-    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined);
+    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, bsdf_has_layers(surface) || globals.infinite_separate == 2u);
     // `fs_main` keeps the remapped surfaces' lights.
     if try_surface_debug(g).hit || g.remapped || !ENABLE_LIGHTING { discard; }
 
@@ -1255,20 +1262,17 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let normal_r = textureLoad(gbuf_normal, pix, 0);
     let orm_r = textureLoad(gbuf_orm, pix, 0);
-    let emissive_r = textureLoad(gbuf_emissive, pix, 0);
-    let N_host = normalize(normal_r.xyz);
+    let N_host = helio_gbuffer_normal(textureLoad(gbuf_normal, pix, 0));
     let roughness = orm_r.g;
     let F0 = clamp(
-        vec3<f32>(normal_r.w, orm_r.a, emissive_r.a),
+        surface_unpack_f0(textureLoad(gbuf_specular, pix, 0).x),
         vec3<f32>(0.0),
         vec3<f32>(0.999),
     );
 
     let screen_size = vec2<f32>(textureDimensions(gbuf_normal));
     let screen_uv = in.clip_pos.xy / screen_size;
-    let ao_combined = orm_r.r;
     let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
 
     let ndc_xy = vec2<f32>(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0);
@@ -1316,23 +1320,23 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         spec_ind += env_sample * lobe * (1.0 - traced.a);
     }
 
-    // The far occluders hide the sky the probes reflect, too.
+    // What the material paints as hidden narrows the open cone as what the
+    // depth shows does; the far occluders hide the sky the probes reflect, too.
     var occlusion = indirect_occlusion_load(indirect_occlusion, pix, N_host);
-    occlusion.visibility *= indirect_occlusion_far_load(indirect_occlusion_far, pix).visibility;
+    occlusion.visibility *= orm_r.r * indirect_occlusion_far_load(indirect_occlusion_far, pix).visibility;
     let R_host = reflect(-normalize(cameras[0].position_near.xyz - world_pos_host), N_host);
-    var contribution = spec_ind * ao_combined * indirect_specular_occlusion(occlusion, R_host, roughness);
+    var contribution = spec_ind * indirect_specular_occlusion(occlusion, R_host, roughness);
 
     // Clearcoat's sky reflection (moved here so `sky_radiance` stays owned by
     // `fs_reflection` and `fs_main` / `fs_composite` stay <= 16 textures).
     var coat_extra = vec3<f32>(0.0);
-    let extra_r = textureLoad(gbuf_extra, pix, 0);
-    let surface_flags = u32(round(max(extra_r.a, 0.0)));
+    let surface_flags = gbuffer_flags(orm_r);
     var layered = surface_data(vec3<f32>(0.0), N, roughness, 0.0, vec3<f32>(0.0));
     if (surface_flags & BSDF_LAYERS) != 0u {
-        let sss_r = textureLoad(gbuf_sss, pix, 0);
+        let lobes = surface_unpack_lobes(textureLoad(gbuf_lobes, pix, 0).xy);
         layered.flags = surface_flags;
-        layered.subsurface_color = sss_r.rgb;
-        layered.subsurface_radius = sss_r.a;
+        layered.subsurface_color = lobes.subsurface_color;
+        layered.subsurface_radius = lobes.subsurface_radius;
     }
     if (surface_flags & SURFACE_FLAG_SHEEN) != 0u {
         contribution *= bsdf_layers_keep(layered, NdV);
@@ -1349,12 +1353,12 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         let from_camera = world_pos - eye;
         let ambient = globals.ambient_color.rgb * globals.ambient_intensity;
         let bands = specular_lobe_bands(sqrt(bsdf_coat_alpha(layered).x));
-        let sky_share = surface_sky_share(from_camera, coat_n, bands, ambient, content_space == 0u, bounced);
-        var coat_light = bounced.rgb;
-        if sky_share > 0.0 {
-            coat_light = mix(bounced.rgb, surface_sky(from_camera, coat_r, bands, ambient, content_space == 0u), sky_share);
+        let reached = surface_sky_share(from_camera, coat_n, bands, ambient, content_space == 0u, bounced);
+        var coat_light = bounced.rgb * reached.around;
+        if reached.share > 0.0 {
+            coat_light += surface_sky(from_camera, coat_r, bands, ambient, content_space == 0u) * reached.share;
         }
-        coat_extra = coat_light * bsdf_layers_albedo(layered, cos_coat) * ao_combined * occlusion.visibility;
+        coat_extra = coat_light * bsdf_layers_albedo(layered, cos_coat) * occlusion.visibility;
     }
 
     var added = vec3<f32>(0.0);

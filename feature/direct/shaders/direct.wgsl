@@ -24,16 +24,16 @@
 // surface), in six dispatches across four stages with traces/exact resolve
 // between them:
 //
-// 1a. `direct_tile_presample`: for each 8x8 traced-texel screen tile (16x16
-//     screen pixels at default `block = 4`), builds conservative 3D world-space
-//     AABB(s) (splitting into near/far depth buckets at `sqrt(min_z * max_z)`
-//     across depth discontinuities) with no normal culling and presamples 32
-//     light candidates per bucket (32 unsplit on warp 0, 32 + 32 when split
-//     across warps 0 and 1) via `light_tree_choose_box`, each with the part
-//     of the light (a mesh's triangle: `light_evaluate_part`), with exact tile
-//     PMFs into `tile_samples`.
-// 1b. `direct_candidates`: loads its tile's presampled set into shared memory,
-//     draws `C` distinct candidates per traced pixel, evaluates them inline
+// 1a. `direct_tile_bounds` notes each 8x8 screen tile's depth range and its
+//     box each side of a depth split; `direct_tile_presample` then draws each
+//     tile's set over the box(es) holding every surface of the tiles within
+//     `DIRECT_SHARE_TILES` (split again across depth discontinuities), with no
+//     normal culling: 32 light candidates per bucket (32 unsplit on warp 0,
+//     32 + 32 when split across warps 0 and 1) via `light_tree_choose_box`,
+//     each with the part of the light (a mesh's triangle:
+//     `light_evaluate_part`), with exact PMFs into `tile_samples`.
+// 1b. `direct_candidates`: draws `C` candidates per traced pixel, each from the
+//     set of a tile picked at random within that reach, evaluates them inline
 //     (`light_evaluate_draw_part`), resamples into 1 kept candidate, finds the
 //     previous reservoir through history, evaluates the previous light at `x`,
 //     and writes visibility stream V1 (`direct_visibility`, 2 rays/texel).
@@ -56,7 +56,15 @@ const DIRECT_FAR_REACH: f32 = 1e6;
 const DIRECT_NO_HIT: f32 = 65504.0;
 const DIRECT_TILE_SIDE: u32 = 8u;
 const DIRECT_TILE_SAMPLES: u32 = 64u;
-const DIRECT_TILE_STRIDE: u32 = 65u;
+// A tile's entries: the header, what its own surfaces span (depths, then two
+// boxes' corners), then the samples.
+const DIRECT_TILE_HEAD: u32 = 6u;
+const DIRECT_TILE_STRIDE: u32 = 70u;
+// How many tiles away, each way, a candidate's set may come from. One set of 32
+// read by a whole tile makes its rare bright samples light the tile together,
+// which reads as square clumps that reuse then holds; spread over the sets
+// round about, they are single pixels the denoiser averages.
+const DIRECT_SHARE_TILES: u32 = 6u;
 
 const DIRECT_HAS_PREVIOUS: u32 = 1u;
 const DIRECT_REUSE: u32 = 2u;
@@ -111,11 +119,10 @@ const TEXEL_COMBINE_LAYERS: u32 = 4u;
 @group(0) @binding(1) var<storage, read> cameras: array<Camera>;
 @group(0) @binding(2) var gbuf_depth: texture_depth_2d;
 @group(0) @binding(3) var gbuf_albedo: texture_2d<f32>;
-@group(0) @binding(4) var gbuf_normal: texture_2d<f32>;
+@group(0) @binding(4) var gbuf_normal: texture_2d<u32>;
 @group(0) @binding(5) var gbuf_orm: texture_2d<f32>;
-@group(0) @binding(6) var gbuf_emissive: texture_2d<f32>;
-@group(0) @binding(7) var gbuf_sss: texture_2d<f32>;
-@group(0) @binding(8) var gbuf_extra: texture_2d<f32>;
+@group(0) @binding(6) var gbuf_specular: texture_2d<u32>;
+@group(0) @binding(7) var gbuf_lobes: texture_2d<u32>;
 @group(0) @binding(9) var history_pixels: texture_2d<f32>;
 @group(0) @binding(27) var guide_face: texture_2d<u32>;
 @group(0) @binding(10) var<storage, read_write> previous: array<DirectReservoir>;
@@ -141,8 +148,9 @@ const TEXEL_COMBINE_LAYERS: u32 = 4u;
 @group(0) @binding(24) var specular1: texture_storage_2d<rgba16float, write>;
 // Screen-tile presampled light sets (`DIRECT_TILE_STRIDE` a tile): `[base]`
 // holds `z_split` in its value and in its part the change of the light over
-// the tile, from `direct_temporal` on (`light_change`); `[base + 1 + m]` sample
-// `m in 0..64`.
+// the tile, from `direct_temporal` on (`light_change`); `[base + 1]` to
+// `[base + 5]` what its own surfaces span (`direct_tile_bounds`);
+// `[base + DIRECT_TILE_HEAD + m]` sample `m in 0..64`.
 struct TileSample {
     // The light (0: none) and its part (`light_evaluate_part`).
     light: u32,
@@ -160,9 +168,6 @@ var<workgroup> wg_lo0: array<vec3<f32>, 64>;
 var<workgroup> wg_hi0: array<vec3<f32>, 64>;
 var<workgroup> wg_lo1: array<vec3<f32>, 64>;
 var<workgroup> wg_hi1: array<vec3<f32>, 64>;
-var<workgroup> wg_tile_light: array<u32, 64>;
-var<workgroup> wg_tile_part: array<u32, 64>;
-var<workgroup> wg_tile_prob: array<f32, 64>;
 // What each texel of a group reflects, and 1 where that is anything.
 var<workgroup> wg_reflects: array<vec2<f32>, 64>;
 // Whether a surface of the group's has layers.
@@ -224,14 +229,19 @@ fn block_width(x: vec3<f32>) -> f32 {
     return f32(side()) * footprint_at(x);
 }
 
+// The lit surface: its emission is not a light's to read, and its lobes only
+// where its flags give it any.
 fn surface_at(q: vec2<i32>) -> SurfaceData {
+    let orm = textureLoad(gbuf_orm, q, 0);
+    var lobes = vec2<u32>(0u);
+    if gbuffer_has_lobes(orm) { lobes = textureLoad(gbuf_lobes, q, 0).xy; }
     return gbuffer_surface_at(GBufferSurfaceTexels(
         textureLoad(gbuf_albedo, q, 0),
-        textureLoad(gbuf_normal, q, 0),
-        textureLoad(gbuf_orm, q, 0),
-        textureLoad(gbuf_emissive, q, 0),
-        textureLoad(gbuf_sss, q, 0),
-        textureLoad(gbuf_extra, q, 0),
+        textureLoad(gbuf_normal, q, 0).x,
+        orm,
+        0u,
+        lobes,
+        textureLoad(gbuf_specular, q, 0).x,
     ));
 }
 
@@ -413,7 +423,7 @@ struct Leaves {
 fn visibility_row_parts(x: vec3<f32>, from_face: Leaves, width: f32, light: u32, dir: vec3<f32>, distance: f32) -> VisibilityRow {
     let face = select(from_face.n, -from_face.n, from_face.both_sides && dot(dir, from_face.n) < 0.0);
     let cone = scene_cone_in_space(scene_ray_cone(width, 0.0, RAY_MASK_SURFACES), direct.info.w);
-    let ray = light_occlusion_ray(x, face, width, dir, distance, DIRECT_FAR_REACH, cone);
+    let ray = light_occlusion_ray(x, face, dir, distance, DIRECT_FAR_REACH, cone);
     return VisibilityRow(ray, scene_occlusion_ask(light, SCENE_ORIGIN_SURFACE));
 }
 
@@ -467,7 +477,7 @@ fn receiver_of(b: vec2<u32>) -> Receiver {
     let at = position_at(r.p);
     r.found = at.w > 0.0;
     r.x = at.xyz;
-    r.n = helio_gbuffer_normal(textureLoad(gbuf_normal, r.p, 0).xyz);
+    r.n = helio_gbuffer_normal(textureLoad(gbuf_normal, r.p, 0));
     r.width = block_width(at.xyz);
     return r;
 }
@@ -487,17 +497,33 @@ fn prepared_of(i: u32, s: SurfaceData, x: vec3<f32>, eye: vec3<f32>) -> BsdfPrep
     return bsdf_prepare_on(s, normalize(eye - x), face_of(i));
 }
 
-// ── 1a. Screen-tile conservative AABB & light-tree presampling ──────────────
+// ── 1a. Screen-tile bounds and light-tree presampling ──────────────────────
 
+// One end of bucket `b`'s box.
+fn corner_entry(c: vec3<f32>) -> TileSample {
+    return TileSample(bitcast<u32>(c.x), bitcast<u32>(c.y), c.z);
+}
+
+fn corner_of(e: TileSample) -> vec3<f32> {
+    return vec3<f32>(bitcast<f32>(e.light), bitcast<f32>(e.part), e.value);
+}
+
+// The depth two boxes part at: none (negative) while their near and far are
+// within half as much again of each other.
+fn depth_split(min_z: f32, max_z: f32) -> f32 {
+    return select(-1.0, sqrt(min_z * max_z), min_z > 1e-4 && max_z > 1.5 * min_z);
+}
+
+// What each tile's own surfaces span, for the sets drawn over it and round it:
+// its depths and split, and a box each side of the split.
 @compute @workgroup_size(8, 8)
-fn direct_tile_presample(
+fn direct_tile_bounds(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let traced = traced_size();
     let tiles_x = (traced.x + DIRECT_TILE_SIDE - 1u) / DIRECT_TILE_SIDE;
-    let tile = wid.y * tiles_x + wid.x;
     let tid = lid.y * 8u + lid.x;
 
     var min_z = 3.0e38;
@@ -531,16 +557,14 @@ fn direct_tile_presample(
 
     let tile_min_z = wg_z[0].x;
     let tile_max_z = wg_z[0].y;
-    let has_surface = tile_max_z >= 0.0;
-    let do_split = has_surface && tile_min_z > 1e-4 && tile_max_z > 1.5 * tile_min_z;
-    let z_split = select(-1.0, sqrt(tile_min_z * tile_max_z), do_split);
+    let z_split = depth_split(tile_min_z, tile_max_z);
 
     let inf_pos = vec3<f32>(3.0e38);
     let inf_neg = vec3<f32>(-3.0e38);
     var lo0 = inf_pos; var hi0 = inf_neg;
     var lo1 = inf_pos; var hi1 = inf_neg;
     if valid {
-        if !do_split || z <= z_split { lo0 = p; hi0 = p; }
+        if z_split < 0.0 || z <= z_split { lo0 = p; hi0 = p; }
         else { lo1 = p; hi1 = p; }
     }
 
@@ -557,11 +581,94 @@ fn direct_tile_presample(
         workgroupBarrier();
     }
 
-    let out_base = tile * DIRECT_TILE_STRIDE;
     if tid == 0u {
-        tile_samples[out_base] = TileSample(0u, 0u, z_split);
+        let at = (wid.y * tiles_x + wid.x) * DIRECT_TILE_STRIDE + 1u;
+        tile_samples[at] = corner_entry(vec3<f32>(tile_min_z, z_split, tile_max_z));
+        tile_samples[at + 1u] = corner_entry(wg_lo0[0]);
+        tile_samples[at + 2u] = corner_entry(wg_hi0[0]);
+        tile_samples[at + 3u] = corner_entry(wg_lo1[0]);
+        tile_samples[at + 4u] = corner_entry(wg_hi1[0]);
     }
+}
 
+// A tile's set, drawn for every surface of the tiles `DIRECT_SHARE_TILES`
+// round it: a texel of any of them may draw from it, because its point is
+// inside one of the set's boxes, so every light that reaches it had a chance.
+@compute @workgroup_size(8, 8)
+fn direct_tile_presample(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let traced = traced_size();
+    let tiles = vec2<u32>((traced + DIRECT_TILE_SIDE - 1u) / DIRECT_TILE_SIDE);
+    let tile = wid.y * tiles.x + wid.x;
+    let tid = lid.y * 8u + lid.x;
+
+    // The tiles in reach, shared out over the group's lanes: their depths,
+    // the set's split, then its two boxes.
+    let first = vec2<u32>(max(vec2<i32>(wid.xy) - i32(DIRECT_SHARE_TILES), vec2<i32>(0)));
+    let count = min(wid.xy + DIRECT_SHARE_TILES, tiles - 1u) - first + 1u;
+    var z = vec2<f32>(3.0e38, -1.0);
+    for (var k = tid; k < count.x * count.y; k += 64u) {
+        let t = first + vec2<u32>(k % count.x, k / count.x);
+        let d = corner_of(tile_samples[(t.y * tiles.x + t.x) * DIRECT_TILE_STRIDE + 1u]);
+        z = vec2<f32>(min(z.x, d.x), max(z.y, d.z));
+    }
+    wg_z[tid] = z;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if tid < s {
+            wg_z[tid] = vec2<f32>(
+                min(wg_z[tid].x, wg_z[tid + s].x),
+                max(wg_z[tid].y, wg_z[tid + s].y),
+            );
+        }
+        workgroupBarrier();
+    }
+    let max_z = wg_z[0].y;
+    let split = depth_split(wg_z[0].x, max_z);
+
+    var lo0 = vec3<f32>(3.0e38); var hi0 = vec3<f32>(-3.0e38);
+    var lo1 = vec3<f32>(3.0e38); var hi1 = vec3<f32>(-3.0e38);
+    for (var k = tid; k < count.x * count.y; k += 64u) {
+        let t = first + vec2<u32>(k % count.x, k / count.x);
+        let at = (t.y * tiles.x + t.x) * DIRECT_TILE_STRIDE + 1u;
+        let d = corner_of(tile_samples[at]);
+        for (var b = 0u; b < 2u; b++) {
+            // The depths the neighbour's box holds; it goes into every box of
+            // this set whose side of the split they reach.
+            let parted = d.y > 0.0;
+            if b == 1u && !parted { continue; }
+            let near_end = select(d.x, d.y, b == 1u);
+            let far_end = select(d.z, d.y, b == 0u && parted);
+            let lo = corner_of(tile_samples[at + 1u + 2u * b]);
+            let hi = corner_of(tile_samples[at + 2u + 2u * b]);
+            if split < 0.0 || near_end <= split { lo0 = min(lo0, lo); hi0 = max(hi0, hi); }
+            if split >= 0.0 && far_end > split { lo1 = min(lo1, lo); hi1 = max(hi1, hi); }
+        }
+    }
+    wg_lo0[tid] = lo0; wg_hi0[tid] = hi0;
+    wg_lo1[tid] = lo1; wg_hi1[tid] = hi1;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if tid < s {
+            wg_lo0[tid] = min(wg_lo0[tid], wg_lo0[tid + s]);
+            wg_hi0[tid] = max(wg_hi0[tid], wg_hi0[tid + s]);
+            wg_lo1[tid] = min(wg_lo1[tid], wg_lo1[tid + s]);
+            wg_hi1[tid] = max(wg_hi1[tid], wg_hi1[tid + s]);
+        }
+        workgroupBarrier();
+    }
+    if tid == 0u {
+        wg_z[0] = vec2<f32>(split, max_z);
+        tile_samples[tile * DIRECT_TILE_STRIDE] = TileSample(0u, 0u, split);
+    }
+    workgroupBarrier();
+
+    let z_split = wg_z[0].x;
+    let has_surface = wg_z[0].y >= 0.0;
+    let do_split = z_split >= 0.0;
+    let out_base = tile * DIRECT_TILE_STRIDE;
     let use_far = do_split && tid >= 32u;
     let active_lane = do_split || tid < 32u;
     let box_lo = select(wg_lo0[0], wg_lo1[0], use_far);
@@ -590,7 +697,7 @@ fn direct_tile_presample(
                 part = light_evaluate_part(b, space_flags, &draw, ch.light);
             }
         }
-        tile_samples[out_base + 1u + tid] = TileSample(ch.light, part.part, ch.probability * part.probability);
+        tile_samples[out_base + DIRECT_TILE_HEAD + tid] = TileSample(ch.light, part.part, ch.probability * part.probability);
     }
 }
 
@@ -606,14 +713,6 @@ fn direct_candidates(
     let tiles_x = (traced.x + DIRECT_TILE_SIDE - 1u) / DIRECT_TILE_SIDE;
     let tile = wid.y * tiles_x + wid.x;
     let tid = lid.y * 8u + lid.x;
-    let tile_base = tile * DIRECT_TILE_STRIDE;
-    let tile_z_split = tile_samples[tile_base].value;
-    if tid < 32u || tile_z_split > 0.0 {
-        let entry = tile_samples[tile_base + 1u + tid];
-        wg_tile_light[tid] = entry.light;
-        wg_tile_part[tid] = entry.part;
-        wg_tile_prob[tid] = entry.value;
-    }
     let here = receiver_of(min(id.xy, traced - 1u));
     let layered = here.found && bsdf_has_layers(surface_at(here.p));
     if layered { atomicStore(&wg_layers, 1u); }
@@ -645,23 +744,36 @@ fn direct_candidates(
     );
     let prepared = bsdf_prepare_on(surface, normalize(direct.eye.xyz - here.x), from_face.n);
     let here_z = max(dot(here.x - direct.eye.xyz, direct.forward.xyz), 0.0);
-    let bucket_base = select(0u, 32u, tile_z_split > 0.0 && here_z > tile_z_split);
-    // The texel's candidates are as evenly spread over its bucket's.
+    let last_tile = vec2<u32>(tiles_x, (traced.y + DIRECT_TILE_SIDE - 1u) / DIRECT_TILE_SIDE) - 1u;
+    let first_near = vec2<u32>(max(vec2<i32>(wid.xy) - i32(DIRECT_SHARE_TILES), vec2<i32>(0)));
+    let near_count = min(wid.xy + DIRECT_SHARE_TILES, last_tile) - first_near + 1u;
+    // The texel's candidates are as evenly spread over a set's slots.
     let start = choice_bits(i, 200u) & 31u;
     var sum = 0.0;
     var kept = none;
     var kept_unshadowed = false;
     for (var k = 0u; k < c; k++) {
-        let slot = bucket_base + ((start + k * 32u / c) & 31u);
-        let cand_light = wg_tile_light[slot];
-        let cand_prob = wg_tile_prob[slot];
+        let slot = (start + k * 32u / c) & 31u;
+        // Each from the set of a tile picked at random round about. The pick
+        // does not look at what the set holds, and every such set was drawn
+        // for this point, so the estimate stays unbiased.
+        let jitter = vec2<f32>(choice(i, 210u + 2u * k), choice(i, 211u + 2u * k));
+        // Among the tiles in reach that exist: a pick clamped back from off
+        // the screen would pile an edge's texels onto the edge's sets.
+        let near = first_near + min(vec2<u32>(jitter * vec2<f32>(near_count)), near_count - 1u);
+        let set_base = (near.y * tiles_x + near.x) * DIRECT_TILE_STRIDE;
+        let split = tile_samples[set_base].value;
+        let bucket = select(0u, 32u, split >= 0.0 && here_z > split);
+        let entry = tile_samples[set_base + DIRECT_TILE_HEAD + bucket + slot];
+        let cand_light = entry.light;
+        let cand_prob = entry.value;
         if cand_light == 0u || !(cand_prob > 0.0) { continue; }
         let u = vec2<f32>(choice(i, 3u * k + 1u), choice(i, 3u * k + 2u));
         var q = light_query_point(here.x, here.width, here.n, behind, u, choice_bits(i, 3u * k), direct.info.w);
         if direct.previous_eye.w > 0.5 {
             q.space |= LIGHT_QUERY_NO_DIRECT_INFINITE;
         }
-        let d = light_evaluate_draw_part(q, cand_light, wg_tile_part[slot]);
+        let d = light_evaluate_draw_part(q, cand_light, entry.part);
         let s = light_sample_of(cand_light, cand_prob, d.radiance, d.dir, d.distance, d.density, d.point);
         if !light_sample_found(s) { continue; }
         let w = bsdf_luminance(reflected(prepared, s));

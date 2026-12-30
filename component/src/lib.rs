@@ -14,6 +14,9 @@
 //!   light binning, the lighting models, the billboards), their settings
 //!   ([`configure_renderer`] from [`helio_light_api::SHADOWS`]) and a light
 //!   object's editor icon ([`light_icon`]).
+//! - The lights other plugins' objects give ([`live`]).
+//! - Which light is the level's sun, for what follows the hour
+//!   ([`toward_the_sun`]).
 //!
 //! This crate registers nothing itself: the plugin's root crate
 //! (`lights_plugin`) submits the component classes, the join, the features,
@@ -25,10 +28,13 @@ mod rendering;
 pub use rendering::*;
 
 mod light;
+pub mod live;
 mod reflection_capture;
+mod sun;
 
 pub use light::*;
 pub use reflection_capture::*;
+pub use sun::{sun, toward_the_sun};
 
 use pulsar_scene_model::attachments;
 use pulsar_scenedb::{Entity, World};

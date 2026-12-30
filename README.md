@@ -15,10 +15,10 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 
 | Crate | Path | What |
 |---|---|---|
-| `helio-light-api` | `api/` | The lights' public contract: the light list and its directional light, the screen-tile binning, the shadow views' matrices, budget, settings and dirty flags, the sun's occlusion pages and their manager (`SunPageManager`, planner `sun_pages`), one a view's graph, which every filler takes from the graph's `SunPagesSlot`, with a layer a filler (terrain, mesh casters) and the reports of what changed (`SunPageReports`), the coarse sun map of casters left out of the shadow maps (`coarse_sun`; new, not yet checked in a running editor), and their WGSL (the light row, the forward light function, the shadow atlas). The one crate another kind reads a light concept from. |
+| `helio-light-api` | `api/` | The lights' public contract: the light list and its directional light, the screen-tile binning, the shadow views' matrices, budget, settings and dirty flags, the sun's occlusion pages and their manager (`SunPageManager`, planner `sun_pages`), one a view's graph, which every filler takes from the graph's `SunPagesSlot`, with a layer a filler (terrain, mesh casters) and the reports of what changed (`SunPageReports`), the coarse sun map of casters left out of the shadow maps (`coarse_sun`; new, not yet checked in a running editor), the light another plugin's object gives (`LiveLight`), and their WGSL (the light row, the forward light function, the shadow atlas). The one crate another kind reads a light concept from. |
 | `lights_plugin` | `./` (`src/`) | The plugin's root crate: the one place it registers everything it contributes (`src/runtime.rs`; `src/editor.rs` with the `editor` feature). Its integration tests are in `tests/`. |
 | `lights_component` | `component/` | The light and reflection capture components, the light's source row, its join, its editor icon and the plugin's Helio feature set (shadow views, light binning, the light sampler, deferred lighting) and settings. Its editor icon image is drawn by the viewport icons plugin |
-| `lights_editor` | `editor/` | The editor crate: the level editor's light icon, Create menu lights, environment mixer entries and starter setups |
+| `lights_editor` | `editor/` | The editor crate: the level editor's light icon, Create menu lights, environment mixer entries and starter setups, and the lights of an imported model's lamps (`model_lights`, an import companion) |
 | `lights-examples` | `examples/` | The examples whose subject is the lights (IES profiles, many lights, light icons), over Helio's presets with the meshes' and the lights' features |
 | `helio-pass-light-cull` | `feature/cull/` | Tiled light culling (Forward+ style) |
 | `helio-pass-light-sampler` | `feature/sampler/` | The lights' sampler behind the frame's direct-light contract (`rays::light_samples`): the lights' records for the frame's light tree (one a light-list row, written when the list or the frame's origin changes, the changed rows listed for the tree's refit), and the evaluation of the lights the tree chose for each point a consumer asks about (GI's probe hits, the reference path tracer's bounces) by `light_sample_evaluate` |
@@ -39,6 +39,11 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
   draws without it.
 - **Works with, when they are enabled**: view icons and meshes, through
   `view-icons-api` and `helio-mesh-api`. All optional.
+- **What another plugin simulates lights the scene** through `LiveLight` (`helio-light-api`): a plain component with
+  the candela an object gives and the ball it comes from, or the level disc, which shines up as a pool of lava does.
+  The plugin keeps a point light on each such object, or a disc light
+  (`lights_component::live`), so a fire has the shadows and the light tree's sampling that a placed lamp has, and
+  whoever simulates it names no light component.
 - **How a light is evaluated** has one owner: `light_arrival` (the falloff and
   the spot cone, in `light_list`) and `light_incidence` (with the IES
   profile, the light function and the air a sun crosses), which the
@@ -50,7 +55,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 
 ## Render graph nodes
 
-Every pass the plugin's feature adds to the default pipeline is a node of `.rendergraph` assets, registered from its feature (`registrar.node`, so only while the plugin is enabled) with generated pins, an `Enabled` parameter and the default placement below. A graph naming one while `pulsar.lights` is disabled fails validation with the plugin named. Test: `tests/graph_node.rs`; see Pulsar-Native's `.agents/RENDER_GRAPH.md` ("Plugin nodes").
+Every pass the plugin's feature adds to the default pipeline is a node of `.rendergraph` assets, registered from its feature (`registrar.node`, so only while the plugin is enabled) with generated pins, an `Enabled` parameter and the default placement below. A graph naming one while `pulsar.lights` is disabled fails validation with the plugin named. Test: `tests/graph_node.rs`; see Pulsar-Native's `docs/public/docs/engine-dev/rendering/render-graph.md` ("Plugin nodes").
 
 | Node kind | Title | Default placement |
 |---|---|---|
@@ -84,7 +89,7 @@ checks the plugin inside a Pulsar-Native checkout: rustfmt, clippy and the
 A change that spans this plugin and Pulsar-Native (or Helio) merges
 dependency-first: merge here, re-pin `plugins/vendor/lights` in Pulsar-Native to
 this repository's `main`, then merge the Pulsar-Native PR (Pulsar-Native's
-`.agents/CRATES.md`, "Submodule pins").
+`docs/public/docs/engine-dev/foundations/crates.md`, "Submodule pins").
 
 ## Architecture
 
@@ -95,7 +100,7 @@ this repository's `main`, then merge the Pulsar-Native PR (Pulsar-Native's
   contracts, extension points and why the renderer has this shape.
 - [The `helio-architecture` skill](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/.agents/skills/helio-architecture/SKILL.md): required reading for any change
   here (see `AGENTS.md`).
-- Pulsar-Native's `.agents/PLUGIN_SYSTEM.md` and `.agents/CRATES.md`: plugin
+- Pulsar-Native's `docs/public/docs/engine-dev/foundations/plugin-system.md` and `docs/public/docs/engine-dev/foundations/crates.md`: plugin
   descriptors, the installed set and the submodule pins.
 
 History before 2026-11-02 (when the plugin moved into Pulsar-Native) is in

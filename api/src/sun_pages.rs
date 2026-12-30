@@ -24,12 +24,15 @@
 //! dropped. Under a steadily turning sun the new epoch is drawn for a sun
 //! `LEAD` of that turn ahead, and so lasts until the sun is the turn past
 //! it. A page's texels are kept until what is under them changes
-//! ([`ChangedBox`]es; the other bodies that moved past the epoch's, where
-//! they were and are; projected along the sun: drawn again at once), what
-//! they were drawn from refines (drawn again in the background once the world
-//! settles: a still view's breathing cut never churns), or nothing asks for
-//! it and its physical page is needed.
+//! ([`ChangedBox`]es; the other bodies that moved past the epoch's as far as
+//! a page's level shows, where they were and are; projected along the sun:
+//! drawn again at once), what they were drawn from refines (drawn again in
+//! the background once the world settles: a still view's breathing cut never
+//! churns), or nothing asks for it and its physical page is needed.
 
+mod other_volumes;
+
+use self::other_volumes::{OtherVolumes, Shaded};
 use crate::sun_page_layers::Reported;
 use crate::{
     sun_occlusion_entry, sun_occlusion_entry_physical, sun_occlusion_table_index,
@@ -122,9 +125,6 @@ const STEADY_MOVES: u32 = 8;
 /// The sun's move (rad) under which it is noise in its direction (moves
 /// add up until they are past it: the slowest day still counts).
 const LEAST_MOVE: f64 = 1e-6;
-/// How far another volume may move past an epoch's before the pages under it
-/// are traced again (finest texels): under one, no page shows it.
-const STILL: f64 = 0.5;
 /// Texels of a page the ground may lie off what the page was traced through
 /// before rays walk rather than read it: a few are within a read's bias, and
 /// a page traced through a forest's far canopy, or a cut several levels
@@ -327,31 +327,10 @@ struct Epoch {
     /// Pages asked for the first time since the last plan (their
     /// neighbours are prefetched: the view moving onto them).
     newly: Vec<PageKey>,
-    /// The latest frame whose requests were read for it.
-    heard: Option<u64>,
-    /// The other volumes as the pages know them, placed from the epoch's
-    /// ([`Self::place`]).
-    others: Vec<Placed>,
-}
-
-/// `t` as seen from `from`'s frame.
-fn relative(from: &PagePose, t: &PagePose) -> PagePose {
-    PagePose::new(
-        from.to_local(t.position),
-        from.rotation.inverse() * t.rotation,
-    )
-}
-
-/// How far the move from `a` to `b` takes any point of a ball of radius
-/// `radius` around the volume's centre, at most (m).
-fn travel(a: &PagePose, b: &PagePose, radius: Option<f64>) -> f64 {
-    let turn = 2.0 * (a.rotation.inverse() * b.rotation).xyz().length();
-    let turned = if turn == 0.0 {
-        0.0
-    } else {
-        turn * radius.unwrap_or(f64::INFINITY)
-    };
-    (b.position - a.position).length() + turned
+    /// The first and the latest frame whose requests were read for it.
+    heard: Option<(u64, u64)>,
+    /// The other volumes as the pages know them ([`Self::place`]).
+    others: OtherVolumes,
 }
 
 impl Epoch {
@@ -398,14 +377,7 @@ impl Epoch {
         grid.place(&t);
         Self {
             grid,
-            others: volumes
-                .iter()
-                .filter(|v| v.volume != volume)
-                .map(|v| Placed {
-                    transform: relative(&t, &v.transform),
-                    ..*v
-                })
-                .collect(),
+            others: OtherVolumes::new(&t, volumes.iter().filter(|v| v.volume != volume)),
             created: frame,
             resident: FxHashMap::default(),
             asked: FxHashMap::default(),
@@ -415,15 +387,10 @@ impl Epoch {
         }
     }
 
-    /// The epoch where its volume is now among `volumes`, and the discs
-    /// across the sun (centre and radius, m from the anchor; no radius:
-    /// everywhere) the other volumes cast on that moved past it by more
-    /// than `still` m, came or went since: where they were and are. The
-    /// pages under them show terrain that is not there.
-    fn place(&mut self, volumes: &[Placed], still: f64) -> Vec<([f64; 2], Option<f64>)> {
-        let mut discs = Vec::new();
-        // Its own volume gone: it stays where it was until the next epoch
-        // takes over.
+    /// The epoch where its volume is now among `volumes`, and what the other
+    /// volumes shade of its pages (finest texel `finest` m) that moved past
+    /// it, came or went since ([`OtherVolumes::follow`]).
+    fn place(&mut self, volumes: &[Placed], finest: f64) -> Shaded {
         let id = self.grid.volume;
         let world = self.grid.world;
         let own = if world {
@@ -431,52 +398,14 @@ impl Epoch {
         } else {
             volumes.iter().find(|v| v.volume == id).map(|v| v.transform)
         };
-        let mut disc = |local: &Axes, v: &Placed| {
-            let d = v.transform.position - local.anchor;
-            discs.push(([d.dot(local.axes[0]), d.dot(local.axes[1])], v.radius));
-        };
+        // Its own volume gone: it stays where it was until the next epoch
+        // takes over.
         let Some(own) = own else {
-            disc(
-                &self.grid.local,
-                &Placed {
-                    volume: self.grid.volume,
-                    transform: PagePose::IDENTITY,
-                    radius: None,
-                },
-            );
-            return discs;
+            return Shaded::everything();
         };
         self.grid.place(&own);
-        let local = self.grid.local;
-        self.others.retain(|old| {
-            let here = volumes.iter().any(|v| v.volume == old.volume);
-            if !here {
-                disc(&local, old);
-            }
-            here
-        });
-        for v in volumes.iter().filter(|v| world || v.volume != id) {
-            let now = Placed {
-                transform: relative(&own, &v.transform),
-                ..*v
-            };
-            match self.others.iter_mut().find(|o| o.volume == v.volume) {
-                // Small moves add up: the pages know it where it was.
-                Some(old)
-                    if old.radius == now.radius
-                        && travel(&old.transform, &now.transform, now.radius) <= still => {}
-                Some(old) => {
-                    disc(&local, old);
-                    disc(&local, &now);
-                    *old = now;
-                }
-                None => {
-                    disc(&local, &now);
-                    self.others.push(now);
-                }
-            }
-        }
-        discs
+        let others = volumes.iter().filter(|v| world || v.volume != id);
+        self.others.follow(&own, others, &self.grid.local, finest)
     }
 
     /// Whether every page asked for is resident and its terrain unchanged.
@@ -600,6 +529,11 @@ pub struct SunPageStats {
     pub coarse: usize,
     pub prefetch: usize,
     pub traced: usize,
+    /// Pages asked for (missing, stale or coarse) that the plan leaves to
+    /// later frames. What it traces is done in the frame that takes it,
+    /// before that frame draws: a page that one of a still view's random sun
+    /// rays asks for, once in many frames, leaves nothing to wait for.
+    pub left: usize,
     pub views: usize,
     pub epochs: usize,
     pub out_of_pages: bool,
@@ -713,29 +647,17 @@ impl SunPages {
 
     /// The volumes placed as in `volumes`: each epoch goes where its own is
     /// ([`Epoch::place`]), and the pages under a volume that moved past it
-    /// are traced again.
+    /// are traced again where their level shows it.
     pub fn place(&mut self, volumes: &[Placed]) {
         self.volumes.clear();
         self.volumes.extend_from_slice(volumes);
-        let still = self.finest * STILL;
         for e in &mut self.epochs {
-            let discs = e.place(volumes, still);
-            if discs.is_empty() {
+            let shaded = e.place(volumes, self.finest);
+            if shaded.is_empty() {
                 continue;
             }
             for (key, &p) in &e.resident {
-                let m = self.finest * f64::from(key.level).exp2() * f64::from(PAGE);
-                // The page's point nearest the disc's centre lies in it.
-                let under = |(c, radius): &([f64; 2], Option<f64>)| {
-                    radius.is_none_or(|radius| {
-                        let d: [f64; 2] = std::array::from_fn(|i| {
-                            let lo = f64::from(key.page[i]) * m;
-                            c[i] - c[i].clamp(lo, lo + m)
-                        });
-                        d[0] * d[0] + d[1] * d[1] <= radius * radius
-                    })
-                };
-                if discs.iter().any(under) {
+                if shaded.reaches(key, self.finest) {
                     for layer in self.layers.iter() {
                         *self.physical[p as usize].layer(layer) = Stale::Changed;
                     }
@@ -866,7 +788,8 @@ impl SunPages {
             return;
         };
         let per_level = (WINDOW * WINDOW) as usize;
-        e.heard = Some(e.heard.map_or(asking.frame, |h| h.max(asking.frame)));
+        let f = asking.frame;
+        e.heard = Some(e.heard.map_or((f, f), |(a, b)| (a.min(f), b.max(f))));
         for (w, &word) in words.iter().enumerate() {
             let mut bits = word;
             while bits != 0 {
@@ -1105,7 +1028,7 @@ impl SunPages {
         // Dynamic VSM resolution LOD bias driven strictly by recent demand
         // (anchored to `e.heard`, independent of GPU readback latency) rather
         // than the 30-frame LRU retention window `e.asked`.
-        let ref_frame = e.heard.unwrap_or(frame);
+        let ref_frame = e.heard.map_or(frame, |h| h.1);
         let mut recent_by_level = [0usize; LEVELS];
         let mut recent_total = 0usize;
         for (k, &f) in &e.asked {
@@ -1399,6 +1322,7 @@ impl SunPages {
             }
         }
         stats.traced = views.iter().map(|v| v.pages.len()).sum();
+        stats.left = self.epochs[0].todo.len();
         stats.views = views.len();
         stats.resident = self.epochs.iter().map(|e| e.resident.len()).sum();
         self.stats = stats;
@@ -1518,6 +1442,9 @@ pub struct Planned {
     /// Whether its inputs' residency was settled (`PlanJob::settled`): only
     /// such a plan has queued the pages a settled cut traces again.
     pub settled: bool,
+    /// The first and the latest frame whose requests for the current epoch's
+    /// pages the plan knew.
+    pub heard: Option<(u64, u64)>,
     pub parts: [f64; 3],
     pub spent: Vec<Vec<u32>>,
 }
@@ -1579,6 +1506,8 @@ pub(crate) struct SunPlanner {
     /// ([`Planned::settled`]): its stats then count the pages a settled cut
     /// traces again; an earlier plan's do not yet.
     pub planned_settled: bool,
+    /// [`Planned::heard`] of the plan taken last.
+    heard: Option<(u64, u64)>,
     /// Request word buffers to reuse.
     pub spare: Vec<Vec<u32>>,
 }
@@ -1630,6 +1559,7 @@ impl SunPlanner {
                         lod_bias: pages.lod_bias,
                         stats: pages.stats,
                         settled: job.settled,
+                        heard: pages.epochs.first().and_then(|e| e.heard),
                         parts: [t0, t1 - t0, clock.elapsed().as_secs_f64() * 1e3 - t1],
                         spent: job.asked.drain(..).map(|(_, words)| words).collect(),
                     };
@@ -1682,6 +1612,7 @@ impl SunPlanner {
             lod_bias: 0,
             stats: SunPageStats::default(),
             planned_settled: false,
+            heard: None,
             spare: Vec::new(),
         }
     }
@@ -1734,6 +1665,7 @@ impl SunPlanner {
         self.lod_bias = 0;
         self.stats = SunPageStats::default();
         self.planned_settled = false;
+        self.heard = None;
     }
 
     /// Terrain whose finest detail is `voxel` m comes to pages made without
@@ -1827,6 +1759,19 @@ impl SunPlanner {
         self.planned_settled || (!self.in_flight && self.next.is_none())
     }
 
+    /// Whether the plan taken last knew the current epoch's requests of
+    /// `frames` frames from `since` on: requests come back a few frames late,
+    /// so the first plans of a view that just came to rest know only some of
+    /// its pages. (The latest frame heard stands for those before it: marks
+    /// no copy took come with the next, see [`crate::SunPageManager::heard`].
+    /// A planner that stopped for good hears no more: nothing to wait for.)
+    pub fn heard(&self, since: u64, frames: u64) -> bool {
+        self.stopped
+            || self
+                .heard
+                .is_some_and(|(first, last)| last + 1 >= first.max(since) + frames)
+    }
+
     /// The plan on its way, if it is done (never waits): its epochs and
     /// stats kept; the inputs gathered since go to the planner.
     pub fn try_take(&mut self) -> Option<Planned> {
@@ -1854,6 +1799,7 @@ impl SunPlanner {
         self.lod_bias = planned.lod_bias;
         self.stats = planned.stats;
         self.planned_settled = planned.settled;
+        self.heard = planned.heard;
         self.spare.append(&mut planned.spent);
         if let Some(next) = self.next.take() {
             let restarts = self.restarts;
@@ -2016,7 +1962,7 @@ mod tests {
 
     /// Volume `volume`, a ball of radius `radius` at `position`, turned
     /// `turn` rad about its axis.
-    fn ball(volume: u16, radius: f64, position: DVec3, turn: f64) -> Placed {
+    pub(super) fn ball(volume: u16, radius: f64, position: DVec3, turn: f64) -> Placed {
         Placed {
             volume,
             transform: PagePose::new(position, DQuat::from_rotation_z(turn)),
@@ -2046,12 +1992,12 @@ mod tests {
     }
 
     /// Plans until nothing is left to trace.
-    fn settle(pages: &mut SunPages, frame: u64) {
+    pub(super) fn settle(pages: &mut SunPages, frame: u64) {
         while !pages.plan(frame, true).is_empty() {}
     }
 
     /// The current epoch's resident pages traced again at once.
-    fn changed(pages: &SunPages) -> FxHashSet<PageKey> {
+    pub(super) fn changed(pages: &SunPages) -> FxHashSet<PageKey> {
         let e = pages.current().unwrap();
         e.resident
             .iter()
@@ -2108,6 +2054,93 @@ mod tests {
         assert_eq!(views[0].level, 3);
         let eye_page = asking.eye_pages[3];
         assert_eq!(views[0].pages[0].0.page, [eye_page[0] + 10, eye_page[1]]);
+        // The frame that takes the plan traces the page: none is left.
+        assert_eq!((pages.stats.missing, pages.stats.left), (1, 0));
+        // More pages than a frame traces: left until the last are.
+        frame += 1;
+        let row = 3 * (WINDOW * WINDOW) as usize / 32;
+        words[row..row + 8].fill(u32::MAX);
+        pages.asked(&Asking { frame, ..asking }, &words);
+        let mut waited = 0;
+        loop {
+            pages.begin(frame, eye, sun, 0);
+            pages.plan(frame, true);
+            let stats = pages.stats;
+            assert!(stats.missing <= stats.left + stats.traced, "{stats:?}");
+            if stats.left == 0 {
+                break;
+            }
+            waited += 1;
+            frame += 1;
+            assert!(waited < 30, "{stats:?}");
+        }
+        assert!(waited > 1, "{waited} frames for 256 pages");
+    }
+
+    #[test]
+    fn a_round_of_requests_is_heard_once_every_frame_of_it_is() {
+        const ROUND: u64 = 16;
+        let mut thread = SunPlanner::spawn("test", 0.1);
+        let eye = DVec3::new(0.0, 1000.0, 0.0);
+        let sun = DVec3::new(0.3, 0.8, 0.4).normalize();
+        let words = LEVELS * (WINDOW * WINDOW) as usize / 32;
+        // A plan for `frame` that knows the requests `asked` holds.
+        let plan = |thread: &mut SunPlanner, frame, sun, asked: Vec<(Asking, Vec<u32>)>| {
+            thread.queue(PlanJob {
+                frame,
+                eye,
+                sun,
+                turn: TURN,
+                volumes: vec![ball(0, 1000.0, DVec3::ZERO, 0.0)],
+                primary: 0,
+                settled: true,
+                asked,
+                changes: Vec::new(),
+                refined: Vec::new(),
+            });
+            while thread.try_take().is_none() {
+                std::thread::yield_now();
+            }
+        };
+        let ask = |thread: &SunPlanner, frame| Asking {
+            epoch: thread.current().unwrap().id,
+            frame,
+            eye_pages: thread.eye_pages(eye),
+        };
+        assert!(!thread.heard(0, ROUND), "no plan yet");
+        plan(&mut thread, 0, sun, Vec::new());
+        assert!(!thread.heard(0, ROUND), "no requests yet");
+        // The view comes to rest in frame 10.
+        for drawn in 0..10 + ROUND {
+            assert!(!thread.heard(10, ROUND), "before frame {drawn}'s requests");
+            let asking = ask(&thread, drawn);
+            plan(&mut thread, drawn + 1, sun, vec![(asking, vec![0; words])]);
+        }
+        assert!(thread.heard(10, ROUND));
+        // A stray ray's page, asked for and traced later on, changes nothing.
+        let frame = 10 + ROUND;
+        let mut stray = vec![0; words];
+        stray[3 * (WINDOW * WINDOW) as usize / 32] = 1;
+        let asking = ask(&thread, frame);
+        plan(&mut thread, frame + 1, sun, vec![(asking, stray)]);
+        assert_eq!((thread.stats.missing, thread.stats.left), (1, 0));
+        assert!(thread.heard(10, ROUND));
+        // The view moves and rests again; then the sun jumps to a new epoch,
+        // whose own pages are asked for anew.
+        assert!(!thread.heard(frame, ROUND));
+        let sun = glam::DQuat::from_rotation_y(4.0 * JUMP).mul_vec3(sun);
+        // (Its first plan is taken a few frames after the one it was made for.)
+        plan(&mut thread, frame + 2, sun, Vec::new());
+        let begun = frame + 5;
+        for drawn in begun..begun + ROUND {
+            assert!(!thread.heard(10, ROUND), "before frame {drawn}'s requests");
+            let asking = ask(&thread, drawn);
+            plan(&mut thread, drawn + 1, sun, vec![(asking, vec![0; words])]);
+        }
+        assert!(thread.heard(10, ROUND));
+        // A planner that stopped for good hears no more.
+        thread.stopped = true;
+        assert!(thread.heard(u64::MAX - ROUND, ROUND));
     }
 
     #[test]
@@ -2736,59 +2769,6 @@ mod tests {
             );
         }
         assert!(pages.current().unwrap().id > 2);
-    }
-
-    /// Another volume that moves marks the pages under where it was and
-    /// where it is, whatever its size, and no others; one that goes, where
-    /// it was. A move under a texel marks none until such moves add up.
-    #[test]
-    fn a_volume_that_moves_marks_the_pages_it_shades() {
-        let sun = DVec3::Y;
-        let eye = DVec3::new(0.0, 1000.0, 0.0);
-        let planet = ball(0, 1000.0, DVec3::ZERO, 0.0);
-        let far = DVec3::new(5000.0, 3000.0, 0.0);
-        for radius in [3.0, 400.0, 6.4e6] {
-            let mut pages = SunPages::new(1.0);
-            let over = eye + DVec3::Y * (radius + 500.0);
-            pages.place(&[planet, ball(1, radius, far, 0.0)]);
-            pages.begin(0, eye, sun, 0);
-            settle(&mut pages, 0);
-            let shaded = |pages: &SunPages, at: DVec3| {
-                let e = pages.current().unwrap();
-                let c = e.across(at);
-                let under: FxHashSet<PageKey> = e
-                    .resident
-                    .keys()
-                    .filter(|k| {
-                        let m = texel(pages.finest, usize::from(k.level)) * f64::from(PAGE);
-                        let gap = |i: usize| {
-                            let lo = f64::from(k.page[i]) * m;
-                            c[i] - c[i].clamp(lo, lo + m)
-                        };
-                        gap(0).hypot(gap(1)) <= radius
-                    })
-                    .copied()
-                    .collect();
-                under
-            };
-            // Over the eye: every page around it, and those it left.
-            pages.place(&[planet, ball(1, radius, over, 0.0)]);
-            let expected: FxHashSet<PageKey> = &shaded(&pages, far) | &shaded(&pages, over);
-            assert!(!expected.is_empty());
-            assert_eq!(changed(&pages), expected, "radius {radius}");
-            settle(&mut pages, 0);
-            // Less than a texel, then again and again.
-            let still = pages.finest * STILL;
-            let step = DVec3::X * still * 0.4;
-            pages.place(&[planet, ball(1, radius, over + step, 0.0)]);
-            pages.place(&[planet, ball(1, radius, over + step * 2.0, 0.0)]);
-            assert!(changed(&pages).is_empty());
-            pages.place(&[planet, ball(1, radius, over + step * 3.0, 0.0)]);
-            assert!(!changed(&pages).is_empty());
-            settle(&mut pages, 0);
-            pages.place(&[planet]);
-            assert_eq!(changed(&pages), shaded(&pages, over + step * 3.0));
-        }
     }
 
     /// The eye nearer another volume: pages fixed to it take over once they

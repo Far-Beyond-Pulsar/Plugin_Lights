@@ -4,6 +4,7 @@
 //! surface's footprint picks its level (near surfaces the fine one).
 
 use bytemuck::{bytes_of, cast_slice, Zeroable};
+use helio_frame_api::rays::stream::pack_unit;
 use helio_light_api::{
     SunOcclusionFrame, SunOcclusionRequestHeader, SUN_OCCLUSION_FRAME_BYTES,
     SUN_OCCLUSION_REQUEST_BYTES, SUN_OCCLUSION_REQUEST_HEADER_BYTES,
@@ -143,9 +144,9 @@ fn requests_with_header(
     });
     let depth = depth_texture.create_view(&Default::default());
     let normal = texture(
-        wgpu::TextureFormat::Rgba32Float,
-        cast_slice(&[0.0f32, 0.0, 1.0, 0.0].repeat((SIZE * SIZE) as usize)).to_vec(),
-        16,
+        helio_frame_api::gbuffer::NORMAL_FORMAT,
+        cast_slice(&[pack_unit([0.0, 0.0, 1.0]); (SIZE * SIZE) as usize]).to_vec(),
+        4,
         SIZE,
     );
     let maps = texture(wgpu::TextureFormat::R32Float, vec![0u8; 4], 4, 1);

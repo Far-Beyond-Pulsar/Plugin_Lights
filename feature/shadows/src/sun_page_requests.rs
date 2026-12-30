@@ -80,13 +80,9 @@ fn buffer(ty: wgpu::BufferBindingType) -> wgpu::BindingType {
     }
 }
 
-fn texture(depth: bool) -> wgpu::BindingType {
+fn texture(sample_type: wgpu::TextureSampleType) -> wgpu::BindingType {
     wgpu::BindingType::Texture {
-        sample_type: if depth {
-            wgpu::TextureSampleType::Depth
-        } else {
-            wgpu::TextureSampleType::Float { filterable: false }
-        },
+        sample_type,
         view_dimension: wgpu::TextureViewDimension::D2,
         multisampled: false,
     }
@@ -107,15 +103,18 @@ impl SunPageRequests {
                 &[
                     entry(0, buffer(Uniform)),
                     entry(1, buffer(Storage { read_only: true })),
-                    entry(2, texture(true)),
-                    entry(3, texture(false)),
+                    entry(2, texture(wgpu::TextureSampleType::Depth)),
+                    entry(3, texture(wgpu::TextureSampleType::Uint)),
                 ],
             ),
             layout(
                 "Sun page requests: clipmap",
                 &[
                     entry(0, buffer(Uniform)),
-                    entry(1, texture(false)),
+                    entry(
+                        1,
+                        texture(wgpu::TextureSampleType::Float { filterable: false }),
+                    ),
                     entry(2, buffer(Storage { read_only: true })),
                     entry(3, buffer(Storage { read_only: false })),
                 ],
