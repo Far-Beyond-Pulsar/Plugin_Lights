@@ -30,8 +30,10 @@
 //! does not run the frame reaches along the sun, it says beforehand
 //! ([`crate::SunPages::set_reach`]).
 //!
-//! Only terrain's layer has an atlas ([`SunPageResources::atlas`]); the mesh
-//! casters' is made when there is a filler that draws into it.
+//! Each layer has an atlas of its own, the same physical page at the same
+//! place in both: terrain's ([`SunPageResources::atlas`]), and the mesh
+//! casters' ([`SunPageResources::mesh_atlas`]), made when the first filler
+//! that draws into it comes.
 //!
 //! Any host, not only the pages' holders, reports casters that changed
 //! through [`SunPageManager::reports`].
@@ -49,7 +51,7 @@ use crate::{
 };
 use glam::DVec3;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Copies of the request buffer on their way back at once.
 const READBACKS: usize = 3;
@@ -195,6 +197,8 @@ pub(crate) struct Steps {
 pub struct SunPageResources {
     atlas: wgpu::Texture,
     atlas_view: wgpu::TextureView,
+    /// Shared by every clone: it comes after the first of them is handed out.
+    mesh: Arc<OnceLock<(wgpu::Texture, wgpu::TextureView)>>,
     pages: wgpu::Buffer,
     frame: wgpu::Buffer,
     requests: wgpu::Buffer,
@@ -209,6 +213,13 @@ impl SunPageResources {
 
     pub fn atlas_view(&self) -> &wgpu::TextureView {
         &self.atlas_view
+    }
+
+    /// The mesh casters' layer of the physical pages and its view, which
+    /// [`crate::SunPageResolve`] writes; none until a filler of theirs has
+    /// held the pages. It stays for the pages' life.
+    pub fn mesh_atlas(&self) -> Option<(&wgpu::Texture, &wgpu::TextureView)> {
+        self.mesh.get().map(|(texture, view)| (texture, view))
     }
 
     /// The page tables, then the near planes
@@ -290,6 +301,7 @@ impl SunPageManager {
         let resources = SunPageResources {
             atlas_view: atlas.create_view(&Default::default()),
             atlas,
+            mesh: Arc::default(),
             pages: buffer(
                 "chunk sun occlusion pages",
                 SUN_OCCLUSION_PAGES_BYTES,
@@ -361,8 +373,31 @@ impl SunPageManager {
         }
     }
 
-    /// A filler of `layer` holds the pages.
-    pub(crate) fn join(&mut self, layer: SunLayer) {
+    /// A filler of `layer` holds the pages of `device`.
+    pub(crate) fn join(&mut self, device: &wgpu::Device, layer: SunLayer) {
+        if layer == SunLayer::Meshes {
+            self.resources.mesh.get_or_init(|| {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("sun pages mesh atlas"),
+                    size: wgpu::Extent3d {
+                        width: SUN_OCCLUSION_ATLAS_SIDE,
+                        height: SUN_OCCLUSION_ATLAS_SIDE,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: SUN_OCCLUSION_FORMAT,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let view = texture.create_view(&Default::default());
+                (texture, view)
+            });
+        }
         self.frames.fillers[layer as usize] += 1;
     }
 

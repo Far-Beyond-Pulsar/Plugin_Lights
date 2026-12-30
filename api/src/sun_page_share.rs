@@ -50,7 +50,7 @@ pub struct SunPages(Arc<Hold>);
 
 impl SunPages {
     fn new(shared: Arc<Shared>, layer: SunLayer) -> Self {
-        lock(&shared).join(layer);
+        lock(&shared).join(&shared.device, layer);
         Self(Arc::new(Hold { shared, layer }))
     }
 
@@ -206,6 +206,19 @@ mod tests {
         assert_eq!(terrain.atlas(), meshes.atlas());
         assert_eq!(terrain.pages_buffer(), meshes.pages_buffer());
         assert_eq!(finest(&meshes), 0.03125);
+    }
+
+    #[test]
+    fn the_mesh_layer_comes_with_the_first_mesh_filler() {
+        let device = device();
+        let slot = SunPagesSlot::default();
+        let terrain = slot.for_terrain(&device, 0.1);
+        assert!(terrain.mesh_atlas().is_none());
+        let meshes = slot.for_meshes(&device);
+        let (atlas, _) = meshes.mesh_atlas().expect("a layer to fill");
+        assert_eq!(atlas.size(), terrain.atlas().size());
+        // Terrain's hold, handed out before, sees it too.
+        assert_eq!(terrain.mesh_atlas().map(|m| m.0), Some(atlas));
     }
 
     #[test]
