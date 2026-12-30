@@ -12,6 +12,9 @@ lights_component = { workspace = true }
 # The level editor UI the root registers through its extension points
 # (`ui_level_editor::extend`).
 ui_level_editor = { workspace = true }
+# Lights of an imported model's lamps (`plugin_editor_api::ImportCompanion`).
+plugin_editor_api = { workspace = true, features = ["editor"] }
+serde_json = { workspace = true }
 ui = { workspace = true }
 gpui-ce = { workspace = true }
 rust-i18n = { workspace = true }
