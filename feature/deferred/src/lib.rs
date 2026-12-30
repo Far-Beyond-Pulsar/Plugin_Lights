@@ -86,9 +86,7 @@ const SHADER_SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct DeferredGlobals {
     frame: u32,
-    /// Not 0 while `fs_main` draws the remapped pixels alone, over the
-    /// composite (set by `execute`, which knows).
-    only_remapped: u32,
+    delta_time: f32,
     light_count: u32,
     ambient_intensity: f32,
     ambient_color: [f32; 4],
@@ -223,6 +221,8 @@ pub struct DeferredLightPass {
     io: DeferredPorts,
     pipeline: helio_core::shader::DeferredRender,
     composite_pipeline: helio_core::shader::DeferredRender,
+    /// `fs_remapped`, drawn over either while the frame has view remaps.
+    remapped_pipeline: helio_core::shader::DeferredRender,
     /// `fs_infinite`, added over `fs_main` with the composite's layouts.
     infinite_pipeline: helio_core::shader::DeferredRender,
     reflection_pipeline: helio_core::shader::DeferredRender,
@@ -550,6 +550,38 @@ impl DeferredLightPass {
                 ],
                 immediate_size: 0,
             });
+        // `fs_main`'s bindings: only remapped pixels.
+        let remapped_pipeline = helio_core::shader::create_render_pipeline_deferred(
+            device,
+            wgpu::RenderPipelineDescriptor {
+                label: Some("DeferredRemapped Pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_remapped"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: pre_aa_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            },
+        );
         let composite_pipeline = helio_core::shader::create_render_pipeline_deferred(
             device,
             wgpu::RenderPipelineDescriptor {
@@ -805,6 +837,7 @@ impl DeferredLightPass {
             io,
             pipeline,
             composite_pipeline,
+            remapped_pipeline,
             infinite_pipeline,
             reflection_pipeline,
             reflection_debug_pipeline,
@@ -973,7 +1006,7 @@ impl RenderPass for DeferredLightPass {
         };
         let globals = DeferredGlobals {
             frame: ctx.frame_num as u32,
-            only_remapped: 0,
+            delta_time: ctx.delta_time,
             // The buffer's live row count: it grows with the scene, so any
             // constant either reads past its end or drops lights.
             light_count: ctx
@@ -1287,16 +1320,9 @@ impl RenderPass for DeferredLightPass {
                 self.composite_bind_group_2_key = Some(composite_key);
             }
         }
-        // The sampled direct light knows no portal remap: remapped pixels are
-        // lit again in closed form over the composite.
-        let draw_remapped = use_composite && ctx.try_buffer(self.io.view_remaps).is_some();
-        if draw_remapped {
-            ctx.write_buffer(
-                &self.globals_buf,
-                std::mem::offset_of!(DeferredGlobals, only_remapped) as u64,
-                bytemuck::bytes_of(&1u32),
-            );
-        }
+        // `fs_main` leaves the remapped pixels out, and the sampled direct
+        // light knows no portal remap: they are lit in a draw of their own.
+        let draw_remapped = ctx.try_buffer(self.io.view_remaps).is_some();
         if !use_composite || draw_remapped {
             let shadow_matrices_buf = ctx
                 .try_buffer(self.io.shadow_matrices)
@@ -1542,7 +1568,7 @@ impl RenderPass for DeferredLightPass {
         }
         rp.draw(0..3, 0..1);
         if draw_remapped {
-            rp.set_pipeline(&self.pipeline);
+            rp.set_pipeline(&self.remapped_pipeline);
             rp.set_bind_group(2, self.bind_group_2.as_ref().unwrap(), &[]);
             rp.draw(0..3, 0..1);
         }
@@ -2500,6 +2526,12 @@ fn unlit_surfaces() {{
         helio_core::shader::reflection::verify_entry_layout(
             &source,
             "fs_main",
+            &[(0, &g0), (1, &g1), (2, &g2), (3, &g3)],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        helio_core::shader::reflection::verify_entry_layout(
+            &source,
+            "fs_remapped",
             &[(0, &g0), (1, &g1), (2, &g2), (3, &g3)],
         )
         .unwrap_or_else(|e| panic!("{e}"));

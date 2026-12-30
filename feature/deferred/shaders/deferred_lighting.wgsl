@@ -42,8 +42,7 @@ const MAX_SHADOW_LIGHTS: u32 = 42u;
 
 struct Globals {
     frame:             u32,
-    // Not 0: `fs_main` draws the remapped pixels alone.
-    only_remapped:     u32,
+    delta_time:        f32,
     light_count:       u32,
     ambient_intensity: f32,
     ambient_color:     vec4<f32>,
@@ -980,9 +979,10 @@ fn indirect_occlusion_near(pix: vec2<i32>, surface: SurfaceData) -> f32 {
     return indirect_occlusion_diffuse(near, surface.albedo.rgb);
 }
 
-// Every light's closed-form terms: the whole frame without the composite
-// (`fs_main`), or the remapped pixels over it.
-fn shade_closed_form(in: VSOut) -> vec4<f32> {
+// Every light's closed-form terms, for the pixels of one kind: those a portal
+// remaps, or the others. `remapped` is a constant of the entry point, so a
+// driver leaves the other kind's work out of the loop over the lights.
+fn shade_closed_form(in: VSOut, remapped: bool) -> vec4<f32> {
     let pix = vec2<i32>(i32(in.clip_pos.x), i32(in.clip_pos.y));
 
     let depth = textureLoad(gbuf_depth, pix, 0);
@@ -990,6 +990,7 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
 
     let surface = load_deferred_surface(pix);
     let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
+    if (gbuffer_remap_of(surface_tag) >= 0) != remapped { discard; }
 
     let far = indirect_occlusion_far_load(indirect_occlusion_far, pix);
     let ao_returned = indirect_occlusion_near(pix, surface);
@@ -1006,10 +1007,10 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     let pre_dbg = try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined);
     if pre_dbg.hit { return pre_dbg.color; }
 
-    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, true);
+    var g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, true);
+    g.remapped = remapped;
     let world_pos = g.world_pos;
     let N = g.N;
-    let remapped = g.remapped;
     let content_space = g.content_space;
     let has_subsurface = g.has_subsurface;
     let surface_flags = surface.flags;
@@ -1088,16 +1089,17 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, lo);
 }
 
-// Also drawn over `fs_composite` while the frame has view remaps
-// (`Globals::only_remapped`): the sampled direct light's signals know no portal
-// remap, so a remapped pixel is lit from its own space's lights here.
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
-    if globals.only_remapped != 0u {
-        let tag = textureLoad(gbuf_surface, vec2<i32>(in.clip_pos.xy), 0).rg;
-        if gbuffer_remap_of(tag) < 0 { discard; }
-    }
-    return shade_closed_form(in);
+    return shade_closed_form(in, false);
+}
+
+// Drawn over `fs_main` or `fs_composite` while the frame has view remaps. The
+// sampled direct light's signals know no portal remap, so a remapped pixel is
+// lit from its own space's lights here either way.
+@fragment
+fn fs_remapped(in: VSOut) -> @location(0) vec4<f32> {
+    return shade_closed_form(in, true);
 }
 
 // Piece 5 composite entry point: combines the denoised ReSTIR DI diffuse and
