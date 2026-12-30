@@ -24,12 +24,15 @@
 //! dropped. Under a steadily turning sun the new epoch is drawn for a sun
 //! `LEAD` of that turn ahead, and so lasts until the sun is the turn past
 //! it. A page's texels are kept until what is under them changes
-//! ([`ChangedBox`]es; the other bodies that moved past the epoch's, where
-//! they were and are; projected along the sun: drawn again at once), what
-//! they were drawn from refines (drawn again in the background once the world
-//! settles: a still view's breathing cut never churns), or nothing asks for
-//! it and its physical page is needed.
+//! ([`ChangedBox`]es; the other bodies that moved past the epoch's as far as
+//! a page's level shows, where they were and are; projected along the sun:
+//! drawn again at once), what they were drawn from refines (drawn again in
+//! the background once the world settles: a still view's breathing cut never
+//! churns), or nothing asks for it and its physical page is needed.
 
+mod other_volumes;
+
+use self::other_volumes::{OtherVolumes, Shaded};
 use crate::sun_page_layers::Reported;
 use crate::{
     sun_occlusion_entry, sun_occlusion_entry_physical, sun_occlusion_table_index,
@@ -122,9 +125,6 @@ const STEADY_MOVES: u32 = 8;
 /// The sun's move (rad) under which it is noise in its direction (moves
 /// add up until they are past it: the slowest day still counts).
 const LEAST_MOVE: f64 = 1e-6;
-/// How far another volume may move past an epoch's before the pages under it
-/// are traced again (finest texels): under one, no page shows it.
-const STILL: f64 = 0.5;
 /// Texels of a page the ground may lie off what the page was traced through
 /// before rays walk rather than read it: a few are within a read's bias, and
 /// a page traced through a forest's far canopy, or a cut several levels
@@ -329,29 +329,8 @@ struct Epoch {
     newly: Vec<PageKey>,
     /// The first and the latest frame whose requests were read for it.
     heard: Option<(u64, u64)>,
-    /// The other volumes as the pages know them, placed from the epoch's
-    /// ([`Self::place`]).
-    others: Vec<Placed>,
-}
-
-/// `t` as seen from `from`'s frame.
-fn relative(from: &PagePose, t: &PagePose) -> PagePose {
-    PagePose::new(
-        from.to_local(t.position),
-        from.rotation.inverse() * t.rotation,
-    )
-}
-
-/// How far the move from `a` to `b` takes any point of a ball of radius
-/// `radius` around the volume's centre, at most (m).
-fn travel(a: &PagePose, b: &PagePose, radius: Option<f64>) -> f64 {
-    let turn = 2.0 * (a.rotation.inverse() * b.rotation).xyz().length();
-    let turned = if turn == 0.0 {
-        0.0
-    } else {
-        turn * radius.unwrap_or(f64::INFINITY)
-    };
-    (b.position - a.position).length() + turned
+    /// The other volumes as the pages know them ([`Self::place`]).
+    others: OtherVolumes,
 }
 
 impl Epoch {
@@ -398,14 +377,7 @@ impl Epoch {
         grid.place(&t);
         Self {
             grid,
-            others: volumes
-                .iter()
-                .filter(|v| v.volume != volume)
-                .map(|v| Placed {
-                    transform: relative(&t, &v.transform),
-                    ..*v
-                })
-                .collect(),
+            others: OtherVolumes::new(&t, volumes.iter().filter(|v| v.volume != volume)),
             created: frame,
             resident: FxHashMap::default(),
             asked: FxHashMap::default(),
@@ -415,15 +387,10 @@ impl Epoch {
         }
     }
 
-    /// The epoch where its volume is now among `volumes`, and the discs
-    /// across the sun (centre and radius, m from the anchor; no radius:
-    /// everywhere) the other volumes cast on that moved past it by more
-    /// than `still` m, came or went since: where they were and are. The
-    /// pages under them show terrain that is not there.
-    fn place(&mut self, volumes: &[Placed], still: f64) -> Vec<([f64; 2], Option<f64>)> {
-        let mut discs = Vec::new();
-        // Its own volume gone: it stays where it was until the next epoch
-        // takes over.
+    /// The epoch where its volume is now among `volumes`, and what the other
+    /// volumes shade of its pages (finest texel `finest` m) that moved past
+    /// it, came or went since ([`OtherVolumes::follow`]).
+    fn place(&mut self, volumes: &[Placed], finest: f64) -> Shaded {
         let id = self.grid.volume;
         let world = self.grid.world;
         let own = if world {
@@ -431,52 +398,14 @@ impl Epoch {
         } else {
             volumes.iter().find(|v| v.volume == id).map(|v| v.transform)
         };
-        let mut disc = |local: &Axes, v: &Placed| {
-            let d = v.transform.position - local.anchor;
-            discs.push(([d.dot(local.axes[0]), d.dot(local.axes[1])], v.radius));
-        };
+        // Its own volume gone: it stays where it was until the next epoch
+        // takes over.
         let Some(own) = own else {
-            disc(
-                &self.grid.local,
-                &Placed {
-                    volume: self.grid.volume,
-                    transform: PagePose::IDENTITY,
-                    radius: None,
-                },
-            );
-            return discs;
+            return Shaded::everything();
         };
         self.grid.place(&own);
-        let local = self.grid.local;
-        self.others.retain(|old| {
-            let here = volumes.iter().any(|v| v.volume == old.volume);
-            if !here {
-                disc(&local, old);
-            }
-            here
-        });
-        for v in volumes.iter().filter(|v| world || v.volume != id) {
-            let now = Placed {
-                transform: relative(&own, &v.transform),
-                ..*v
-            };
-            match self.others.iter_mut().find(|o| o.volume == v.volume) {
-                // Small moves add up: the pages know it where it was.
-                Some(old)
-                    if old.radius == now.radius
-                        && travel(&old.transform, &now.transform, now.radius) <= still => {}
-                Some(old) => {
-                    disc(&local, old);
-                    disc(&local, &now);
-                    *old = now;
-                }
-                None => {
-                    disc(&local, &now);
-                    self.others.push(now);
-                }
-            }
-        }
-        discs
+        let others = volumes.iter().filter(|v| world || v.volume != id);
+        self.others.follow(&own, others, &self.grid.local, finest)
     }
 
     /// Whether every page asked for is resident and its terrain unchanged.
@@ -718,29 +647,17 @@ impl SunPages {
 
     /// The volumes placed as in `volumes`: each epoch goes where its own is
     /// ([`Epoch::place`]), and the pages under a volume that moved past it
-    /// are traced again.
+    /// are traced again where their level shows it.
     pub fn place(&mut self, volumes: &[Placed]) {
         self.volumes.clear();
         self.volumes.extend_from_slice(volumes);
-        let still = self.finest * STILL;
         for e in &mut self.epochs {
-            let discs = e.place(volumes, still);
-            if discs.is_empty() {
+            let shaded = e.place(volumes, self.finest);
+            if shaded.is_empty() {
                 continue;
             }
             for (key, &p) in &e.resident {
-                let m = self.finest * f64::from(key.level).exp2() * f64::from(PAGE);
-                // The page's point nearest the disc's centre lies in it.
-                let under = |(c, radius): &([f64; 2], Option<f64>)| {
-                    radius.is_none_or(|radius| {
-                        let d: [f64; 2] = std::array::from_fn(|i| {
-                            let lo = f64::from(key.page[i]) * m;
-                            c[i] - c[i].clamp(lo, lo + m)
-                        });
-                        d[0] * d[0] + d[1] * d[1] <= radius * radius
-                    })
-                };
-                if discs.iter().any(under) {
+                if shaded.reaches(key, self.finest) {
                     for layer in self.layers.iter() {
                         *self.physical[p as usize].layer(layer) = Stale::Changed;
                     }
@@ -2045,7 +1962,7 @@ mod tests {
 
     /// Volume `volume`, a ball of radius `radius` at `position`, turned
     /// `turn` rad about its axis.
-    fn ball(volume: u16, radius: f64, position: DVec3, turn: f64) -> Placed {
+    pub(super) fn ball(volume: u16, radius: f64, position: DVec3, turn: f64) -> Placed {
         Placed {
             volume,
             transform: PagePose::new(position, DQuat::from_rotation_z(turn)),
@@ -2075,12 +1992,12 @@ mod tests {
     }
 
     /// Plans until nothing is left to trace.
-    fn settle(pages: &mut SunPages, frame: u64) {
+    pub(super) fn settle(pages: &mut SunPages, frame: u64) {
         while !pages.plan(frame, true).is_empty() {}
     }
 
     /// The current epoch's resident pages traced again at once.
-    fn changed(pages: &SunPages) -> FxHashSet<PageKey> {
+    pub(super) fn changed(pages: &SunPages) -> FxHashSet<PageKey> {
         let e = pages.current().unwrap();
         e.resident
             .iter()
@@ -2852,59 +2769,6 @@ mod tests {
             );
         }
         assert!(pages.current().unwrap().id > 2);
-    }
-
-    /// Another volume that moves marks the pages under where it was and
-    /// where it is, whatever its size, and no others; one that goes, where
-    /// it was. A move under a texel marks none until such moves add up.
-    #[test]
-    fn a_volume_that_moves_marks_the_pages_it_shades() {
-        let sun = DVec3::Y;
-        let eye = DVec3::new(0.0, 1000.0, 0.0);
-        let planet = ball(0, 1000.0, DVec3::ZERO, 0.0);
-        let far = DVec3::new(5000.0, 3000.0, 0.0);
-        for radius in [3.0, 400.0, 6.4e6] {
-            let mut pages = SunPages::new(1.0);
-            let over = eye + DVec3::Y * (radius + 500.0);
-            pages.place(&[planet, ball(1, radius, far, 0.0)]);
-            pages.begin(0, eye, sun, 0);
-            settle(&mut pages, 0);
-            let shaded = |pages: &SunPages, at: DVec3| {
-                let e = pages.current().unwrap();
-                let c = e.across(at);
-                let under: FxHashSet<PageKey> = e
-                    .resident
-                    .keys()
-                    .filter(|k| {
-                        let m = texel(pages.finest, usize::from(k.level)) * f64::from(PAGE);
-                        let gap = |i: usize| {
-                            let lo = f64::from(k.page[i]) * m;
-                            c[i] - c[i].clamp(lo, lo + m)
-                        };
-                        gap(0).hypot(gap(1)) <= radius
-                    })
-                    .copied()
-                    .collect();
-                under
-            };
-            // Over the eye: every page around it, and those it left.
-            pages.place(&[planet, ball(1, radius, over, 0.0)]);
-            let expected: FxHashSet<PageKey> = &shaded(&pages, far) | &shaded(&pages, over);
-            assert!(!expected.is_empty());
-            assert_eq!(changed(&pages), expected, "radius {radius}");
-            settle(&mut pages, 0);
-            // Less than a texel, then again and again.
-            let still = pages.finest * STILL;
-            let step = DVec3::X * still * 0.4;
-            pages.place(&[planet, ball(1, radius, over + step, 0.0)]);
-            pages.place(&[planet, ball(1, radius, over + step * 2.0, 0.0)]);
-            assert!(changed(&pages).is_empty());
-            pages.place(&[planet, ball(1, radius, over + step * 3.0, 0.0)]);
-            assert!(!changed(&pages).is_empty());
-            settle(&mut pages, 0);
-            pages.place(&[planet]);
-            assert_eq!(changed(&pages), shaded(&pages, over + step * 3.0));
-        }
     }
 
     /// The eye nearer another volume: pages fixed to it take over once they
