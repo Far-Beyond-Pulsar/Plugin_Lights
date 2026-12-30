@@ -138,7 +138,8 @@ fn pages_land_where_they_are_kept() {
         let map = drawn(&device, &queue, clear);
         let mut encoder = device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
+            let mut pass =
+                helio_core::ComputeCmds::from_wgpu(encoder.begin_compute_pass(&Default::default()));
             kernel.record(&device, &mut pass, &draw, &map, &layer);
         }
         queue.submit([encoder.finish()]);

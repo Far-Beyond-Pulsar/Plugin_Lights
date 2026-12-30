@@ -183,7 +183,7 @@ impl SunPageResolve {
     pub fn record(
         &self,
         device: &wgpu::Device,
-        pass: &mut wgpu::ComputePass<'_>,
+        pass: &mut helio_core::ComputeCmds<'_>,
         draw: &SunPageDraw,
         drawn: &wgpu::TextureView,
         layer: &wgpu::TextureView,
