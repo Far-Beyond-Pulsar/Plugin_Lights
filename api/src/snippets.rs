@@ -13,8 +13,7 @@ pub const LIGHT_LIST_SNIPPET: helio_core::shader::ShaderSnippet =
 
 /// Z-binned light list + screen-tile bitmask readers (`//!use light_zbins`):
 /// `LightZBinHeader`, `light_zbin_header`, `light_zbin_of`, `light_zbin_range`,
-/// `light_zbin_tile_word`, `light_zbin_sorted_light`, `light_zbin_remapped_light`,
-/// and the walk over a point's lights (`light_zbin_walk`).
+/// `light_zbin_tile_word`, `light_zbin_sorted_light`, `light_zbin_remapped_light`.
 /// The reader binds `light_zbin_data: array<u32>`.
 pub const LIGHT_ZBINS_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use light_zbins", "shaders/light_zbins.wgsl");

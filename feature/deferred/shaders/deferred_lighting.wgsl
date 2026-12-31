@@ -981,7 +981,8 @@ fn indirect_occlusion_near(pix: vec2<i32>, surface: SurfaceData) -> f32 {
 
 // Every light's closed-form terms, for the pixels of one kind: those a portal
 // remaps, or the others. `remapped` is a constant of the entry point, so a
-// driver leaves the other kind's work out of the loop over the lights.
+// driver leaves the other kind's work and its loop out. The lists keep a loop
+// each: one loop over them all compiles faster but shades slower.
 fn shade_closed_form(in: VSOut, remapped: bool) -> vec4<f32> {
     let pix = vec2<i32>(i32(in.clip_pos.x), i32(in.clip_pos.y));
 
@@ -1038,34 +1039,33 @@ fn shade_closed_form(in: VSOut, remapped: bool) -> vec4<f32> {
     let h = light_zbin_header();
     let view_z = -(cameras[0].view * vec4<f32>(world_pos, 1.0)).z;
 
-    let sun_seen = textureLoad(sun_visibility, pix, 0);
-    if globals.debug_mode == 26u {
-        return vec4<f32>(select(vec3<f32>(1.0), saturate(sun_seen.rgb), sun_seen.a > 0.5), 1.0);
-    }
-
-    // One loop with one call, whatever list a light comes from
-    // (`LightZBinWalk`). A complexity view counts the lights instead.
-    let counts = globals.debug_mode >= 50u && globals.debug_mode <= 52u;
-    var totals = vec2<f32>(0.0);
-    var lo = vec3<f32>(0.0);
-    let lit = lit_of(g);
-    var walk: LightZBinWalk;
-    if remapped { walk = light_zbin_walk_remapped(h); } else { walk = light_zbin_walk(h, in.clip_pos.xy, view_z); }
-    for (var w = 0u; w < walk.words; w++) {
-        var mask = light_zbin_walk_word(h, walk, w);
-        while mask != 0u {
-            let light_idx = light_zbin_walk_light(h, walk, w, countTrailingZeros(mask));
-            mask &= mask - 1u;
-            if counts {
-                totals += count_affecting_light(light_idx, world_pos, remapped, content_space);
-                continue;
-            }
-            if globals.infinite_separate != 0u && !remapped && lights[light_idx].light_type == 0u && is_listed_light(light_idx) { continue; }
-            lo += shade_deferred_light(light_idx, g, lit, in.clip_pos.xy, sun_seen);
+    if globals.debug_mode == 50u || globals.debug_mode == 51u || globals.debug_mode == 52u {
+        var totals = vec2<f32>(0.0);
+        for (var i = 0u; i < h.dir_count; i++) {
+            totals += count_affecting_light(light_zbin_dir_index(i), world_pos, remapped, content_space);
         }
-    }
-
-    if counts {
+        if remapped {
+            for (var i = 0u; i < h.remapped_count; i++) {
+                totals += count_affecting_light(light_zbin_remapped_light(h, i), world_pos, remapped, content_space);
+            }
+        } else if h.local_count > 0u && h.num_tiles_x > 0u && h.words_per_tile > 0u {
+            let range = light_zbin_range(light_zbin_of(h, view_z));
+            if range.x <= range.y && range.x < h.local_count {
+                let max_s = min(range.y, h.local_count - 1u);
+                let tile = light_zbin_tile(h, in.clip_pos.xy);
+                let w_first = range.x >> 5u;
+                let w_last = max_s >> 5u;
+                for (var w = w_first; w <= w_last; w++) {
+                    var mask = light_zbin_tile_word(h, tile, w, range.x, max_s);
+                    while mask != 0u {
+                        let bit = countTrailingZeros(mask);
+                        mask &= mask - 1u;
+                        let light_idx = light_zbin_sorted_light(h, w * 32u + bit);
+                        totals += count_affecting_light(light_idx, world_pos, remapped, content_space);
+                    }
+                }
+            }
+        }
         let affecting_lights = totals.x;
         let shadow_work = totals.y;
 
@@ -1083,6 +1083,40 @@ fn shade_closed_form(in: VSOut, remapped: bool) -> vec4<f32> {
             return vec4<f32>(time_cost_color(estimated_us_per_pixel), 1.0);
         }
         return vec4<f32>(complexity_color(surface_work / 32.0), 1.0);
+    }
+
+    let sun_seen = textureLoad(sun_visibility, pix, 0);
+    if globals.debug_mode == 26u {
+        return vec4<f32>(select(vec3<f32>(1.0), saturate(sun_seen.rgb), sun_seen.a > 0.5), 1.0);
+    }
+    var lo = vec3<f32>(0.0);
+    let lit = lit_of(g);
+    for (var i = 0u; i < h.dir_count; i++) {
+        let dir_idx = light_zbin_dir_index(i);
+        if globals.infinite_separate != 0u && !remapped && is_listed_light(dir_idx) { continue; }
+        lo += shade_deferred_light(dir_idx, g, lit, in.clip_pos.xy, sun_seen);
+    }
+    if remapped {
+        for (var i = 0u; i < h.remapped_count; i++) {
+            lo += shade_deferred_light(light_zbin_remapped_light(h, i), g, lit, in.clip_pos.xy, sun_seen);
+        }
+    } else if h.local_count > 0u && h.num_tiles_x > 0u && h.words_per_tile > 0u {
+        let range = light_zbin_range(light_zbin_of(h, view_z));
+        if range.x <= range.y && range.x < h.local_count {
+            let max_s = min(range.y, h.local_count - 1u);
+            let tile = light_zbin_tile(h, in.clip_pos.xy);
+            let w_first = range.x >> 5u;
+            let w_last = max_s >> 5u;
+            for (var w = w_first; w <= w_last; w++) {
+                var mask = light_zbin_tile_word(h, tile, w, range.x, max_s);
+                while mask != 0u {
+                    let bit = countTrailingZeros(mask);
+                    mask &= mask - 1u;
+                    let light_idx = light_zbin_sorted_light(h, w * 32u + bit);
+                    lo += shade_deferred_light(light_idx, g, lit, in.clip_pos.xy, sun_seen);
+                }
+            }
+        }
     }
 
     let diffuse_ref = bsdf_diffuse_reflectance(g.lit_surface, g.NdV);

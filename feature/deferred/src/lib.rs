@@ -2496,20 +2496,6 @@ fn unlit_surfaces() {{
         }
     }
 
-    /// A driver writes a call's whole body out at each place that makes it, and
-    /// one light is most of this shader: a second call costs seconds of
-    /// compiling.
-    #[test]
-    fn a_light_is_shaded_in_one_place() {
-        let source = include_str!("../shaders/deferred_lighting.wgsl");
-        let calls = |name: &str| {
-            source.matches(&format!(" {name}(")).count()
-                - source.matches(&format!("fn {name}(")).count()
-        };
-        assert_eq!(calls("shade_deferred_light"), 1);
-        assert_eq!(calls("light_ltc"), 1);
-    }
-
     #[test]
     fn deferred_entry_points_match_hand_written_layouts() {
         let source = helio_core::shader::resolve_with(
