@@ -13,6 +13,10 @@
 //! traced from the pixel, ambient occlusion, screen-space reflections, contact
 //! shadows) needs a G-buffer and is not here.
 //!
+//! What other kinds paint on every surface (decals) it asks for first
+//! ([`helio_frame_api::surface_change`]), so a drawer does nothing for them but
+//! read its textures from the scene's table.
+//!
 //! Cost: a pixel's lights are its tile's, as deferred; a hidden surface that
 //! was drawn before what hides it is lit for nothing, which the deferred
 //! lighting never does.
@@ -23,6 +27,7 @@ use helio_core::shader::ShaderSnippet;
 use helio_core::{Demands, PassContext, PortReads, PrepareContext};
 use helio_feature_api::BuildEnv;
 use helio_frame_api::lighting::{indirect_occlusion, lighting_settings, sky, LightingSettings};
+use helio_frame_api::surface_change::{ChangeBuffers, SurfaceChanges, SURFACE_CHANGES};
 
 use crate::{
     BoundLamps, BoundShadows, ForwardLampModel, ForwardLampPorts, ForwardLamps, ForwardShadowPorts,
@@ -67,6 +72,7 @@ pub struct ForwardLightPorts {
     shadows: ForwardShadowPorts,
     /// GI's frame and its probes' records.
     probes: [Port<Buffer>; 2],
+    changes: Port<Value<ChangeBuffers>>,
 }
 
 /// `ForwardLightFrame` (`forward_light.wgsl`).
@@ -82,6 +88,10 @@ pub struct ForwardLighting {
     layout: wgpu::BindGroupLayout,
     frame: wgpu::Buffer,
     parts: ForwardLightParts,
+    /// What other kinds change on the surfaces before they are lit.
+    changes: SurfaceChanges,
+    /// The buffers of a change with nothing to change.
+    no_change: wgpu::Buffer,
     /// Of [`ForwardLightParts::shadows`].
     shadows: Option<ForwardShadows>,
     lamps: ForwardLamps,
@@ -104,12 +114,15 @@ struct Bound {
     lamps: BoundLamps,
     shadows: Option<BoundShadows>,
     probes: Option<[wgpu::Buffer; 2]>,
+    changes: Vec<wgpu::Buffer>,
 }
 
 /// Where [`ForwardLamps`]' bindings begin.
 const LAMPS_FIRST_BINDING: u32 = 16;
 /// GI's frame, and after it its probes.
 const PROBES_FIRST_BINDING: u32 = 21;
+/// Where the buffers of [`SurfaceChanges`] begin.
+const CHANGES_FIRST_BINDING: u32 = 23;
 
 impl ForwardLighting {
     /// Storage buffers the group adds to a fragment stage, without
@@ -131,8 +144,21 @@ impl ForwardLighting {
     }
 
     /// The light of the graph being built, for a drawer that binds `own`
-    /// itself.
+    /// itself. Its program reads the scene texture table
+    /// (`//!use scene_texture_table`), for what other kinds paint on its
+    /// surfaces.
     pub fn of(env: &mut BuildEnv<'_>, own: FragmentRoom) -> Self {
+        let changes = SurfaceChanges::of(env);
+        Self::with_changes(env, own, changes)
+    }
+
+    /// [`Self::of`] for surfaces that are finished: from a G-buffer, where the
+    /// kinds that change them have drawn.
+    pub fn of_finished(env: &mut BuildEnv<'_>, own: FragmentRoom) -> Self {
+        Self::with_changes(env, own, SurfaceChanges::default())
+    }
+
+    fn with_changes(env: &mut BuildEnv<'_>, own: FragmentRoom, changes: SurfaceChanges) -> Self {
         let quality = env
             .setting::<ShadowSettings>()
             .copied()
@@ -140,7 +166,7 @@ impl ForwardLighting {
             .quality;
         let settings = lighting_settings(env);
         let lamps = ForwardLamps::of(env);
-        Self::new(env.device, own, quality, settings, lamps)
+        Self::new(env.device, own, quality, settings, lamps, changes)
     }
 
     /// [`Self::of`] from its parts, for a host that builds no features.
@@ -150,12 +176,13 @@ impl ForwardLighting {
         quality: ShadowQuality,
         settings: LightingSettings,
         lamps: ForwardLamps,
+        changes: SurfaceChanges,
     ) -> Self {
         let parts = Self::parts_that_fit(&device.limits(), own);
         Self {
             layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Forward light BGL"),
-                entries: &Self::layout_entries(parts),
+                entries: &Self::layout_entries(parts, &changes),
             }),
             frame: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Forward light frame"),
@@ -164,6 +191,13 @@ impl ForwardLighting {
                 mapped_at_creation: false,
             }),
             parts,
+            changes,
+            no_change: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Forward no surface change"),
+                size: 256,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
             shadows: parts.shadows.then(|| ForwardShadows::new(device, quality)),
             lamps,
             sky_sampler: sky::sky_radiance_sampler(device),
@@ -183,8 +217,16 @@ impl ForwardLighting {
         &self.layout
     }
 
-    /// The group's layout entries with `parts`.
-    pub fn layout_entries(parts: ForwardLightParts) -> Vec<wgpu::BindGroupLayoutEntry> {
+    /// The snippets of a program lit by it ([`Self::snippets`]).
+    pub fn program_snippets(&self) -> Vec<ShaderSnippet> {
+        Self::snippets(self.parts, &self.changes)
+    }
+
+    /// The group's layout entries with `parts` and `changes`.
+    pub fn layout_entries(
+        parts: ForwardLightParts,
+        changes: &SurfaceChanges,
+    ) -> Vec<wgpu::BindGroupLayoutEntry> {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -236,6 +278,8 @@ impl ForwardLighting {
                 entry(PROBES_FIRST_BINDING + 1, storage),
             ]);
         }
+        let changes = CHANGES_FIRST_BINDING..CHANGES_FIRST_BINDING + changes.buffer_count();
+        entries.extend(changes.map(|binding| entry(binding, storage)));
         entries
     }
 
@@ -267,12 +311,13 @@ impl ForwardLighting {
 //!use gi_common
 //!use gi_sample
 //!use forward_bounced
+//!use surface_changes
 //!use forward_light
 ";
 
     /// The snippets of a program that calls `forward_light`, where the group
-    /// holds `parts` ([`Self::parts`]).
-    pub fn snippets(parts: ForwardLightParts) -> Vec<ShaderSnippet> {
+    /// holds `parts` ([`Self::parts`]) and the surfaces take `changes`.
+    pub fn snippets(parts: ForwardLightParts, changes: &SurfaceChanges) -> Vec<ShaderSnippet> {
         let mut snippets = vec![
             helio_frame_api::rays::stream::SNIPPET,
             helio_frame_api::gbuffer::BSDF_SNIPPET,
@@ -286,6 +331,7 @@ impl ForwardLighting {
             crate::LIGHT_ZBINS_SNIPPET,
             crate::SUN_OCCLUSION_SNIPPET,
             crate::LIGHT_FORWARD_SNIPPET,
+            changes.snippet(FORWARD_LIGHT_GROUP, CHANGES_FIRST_BINDING),
             helio_core::wgsl_snippet!("//!use forward_light", "shaders/forward_light.wgsl"),
         ];
         snippets.extend(ForwardLampModel::Full.snippets());
@@ -335,6 +381,7 @@ impl ForwardLighting {
                 io.optional("gi_frame", helio_gi_api::GI_FRAME),
                 io.optional("gi_probes", helio_gi_api::GI_PROBES),
             ],
+            changes: io.optional("surface_changes", SURFACE_CHANGES),
         }
     }
 
@@ -382,6 +429,9 @@ impl ForwardLighting {
                 .parts
                 .probes
                 .then(|| ports.probes.map(|port| ctx.buffer(port))),
+            changes: self
+                .changes
+                .bound(&ctx.value(ports.changes), &self.no_change),
         };
         if self.bound.as_ref().is_none_or(|(last, _)| *last != bound) {
             let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
@@ -406,6 +456,8 @@ impl ForwardLighting {
                     entry(PROBES_FIRST_BINDING + 1, probes.as_entire_binding()),
                 ]);
             }
+            let changes = (CHANGES_FIRST_BINDING..).zip(&bound.changes);
+            entries.extend(changes.map(|(at, buffer)| entry(at, buffer.as_entire_binding())));
             let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Forward light BG"),
                 layout: &self.layout,

@@ -56,9 +56,11 @@ fn forward_mirrored(from_camera: vec3<f32>, n: vec3<f32>, r: vec3<f32>, roughnes
     return light;
 }
 
-// The radiance surface `s` at `world_pos` (frame space), drawn at fragment
-// `frag_xy` on a face of normal `face`, sends to the eye.
-fn forward_light(s: SurfaceData, world_pos: vec3<f32>, face: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
+// The radiance `surface`, with what other kinds paint on it (`surface_changes`),
+// at `world_pos` (frame space), drawn at fragment `frag_xy` on a face of normal
+// `face`, sends to the eye.
+fn forward_light(surface: SurfaceData, world_pos: vec3<f32>, face: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
+    let s = surface_changes(surface, world_pos, frag_xy);
     let from_camera = world_pos - cameras[0].position_near.xyz;
     let V = -normalize(from_camera);
     let NdV = max(dot(s.normal, V), 0.0);

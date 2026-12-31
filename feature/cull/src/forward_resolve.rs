@@ -122,7 +122,7 @@ impl ForwardResolvePass {
             immediate_size: 0,
         });
         let source = program();
-        let mut snippets = ForwardLighting::snippets(light.parts());
+        let mut snippets = light.program_snippets();
         snippets.push(gbuffer::SURFACE_SNIPPET);
         let module =
             helio_core::shader::module_with(device, "Forward resolve", source.as_str(), &snippets);

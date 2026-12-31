@@ -45,7 +45,7 @@ impl Feature for LightCullFeature {
                 "Passes: Lighting",
                 "Lights what a forward frame drew into the G-buffer (the kinds with no forward version) with the forward drawers' own light. A member only while such a kind draws.",
                 |build| {
-                    let light = ForwardLighting::of(build.env, crate::forward_resolve::ROOM);
+                    let light = ForwardLighting::of_finished(build.env, crate::forward_resolve::ROOM);
                     let pass = ForwardResolvePass::new(
                         build.env.device,
                         build.env.scene_format(),
