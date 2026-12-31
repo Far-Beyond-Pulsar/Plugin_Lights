@@ -20,17 +20,15 @@ helio-core = { workspace = true }
 helio-capture = { workspace = true }
 helio-pass-reference = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
-helio-pass-deferred-light = { workspace = true }
-helio-pass-forward-lit = { workspace = true }
 pulsar_scenedb = { workspace = true }
 scenedb-inspector-agent = { workspace = true }
 image = { workspace = true, features = ["png", "jpeg"] }
 glam = { workspace = true }
 winit = { workspace = true }
-env_logger = { version = "0.11" }
+env_logger = { workspace = true }
 log = { workspace = true }
 wgpu = { workspace = true }
-pollster = { version = "0.4" }
+pollster = { workspace = true }
 
 [[bin]]
 name = "ies_demo"
@@ -51,3 +49,6 @@ path = "sun_penumbra.rs"
 [[bin]]
 name = "surface_terms"
 path = "surface_terms.rs"
+
+[lints]
+workspace = true

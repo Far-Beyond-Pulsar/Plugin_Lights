@@ -3,7 +3,7 @@
 //! release build. Prints the fit's largest and mean L1 error.
 
 // A developer's generator: writes the table into this repository (Pulsar: architecture/std-fs-allowed.txt).
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods)]
 fn main() {
     let out = std::env::args()
         .nth(1)

@@ -18,7 +18,7 @@ glam = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
-pollster = "=0.4.0"
+pollster = { workspace = true }
 # The tests render mesh scenes over Helio's deferred preset with the meshes'
 # and the lights' features (their samplers, the meshes' tracer), the rows as
 # the plugins' host components.
@@ -28,3 +28,6 @@ helio-mats = { workspace = true, features = ["host-rows"] }
 helio-light-host = { workspace = true }
 helio-mesh-host = { workspace = true }
 pulsar_scenedb = { workspace = true }
+
+[lints]
+workspace = true

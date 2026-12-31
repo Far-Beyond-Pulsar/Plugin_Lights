@@ -16,7 +16,10 @@ pulsar_scenedb = { workspace = true }
 glam = { workspace = true }
 
 [dev-dependencies]
-pollster = "0.4"
+pollster = { workspace = true }
 # The frame's light tree and reference path tracer, offered in the tests as Helio's presets offer them.
 helio-pass-light-tree = { workspace = true }
 helio-pass-reference = { workspace = true }
+
+[lints]
+workspace = true

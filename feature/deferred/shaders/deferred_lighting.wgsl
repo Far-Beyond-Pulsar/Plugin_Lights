@@ -517,6 +517,18 @@ fn load_deferred_surface(pix: vec2<i32>) -> SurfaceData {
     ));
 }
 
+// Whether the debug mode's picture holds none of the lights `fs_main` adds up,
+// beyond the modes that end before them (`try_gbuffer_debug_before_geometry`,
+// `try_surface_debug`). A mode this pass doesn't know is a lit picture: other
+// passes draw over it, and captures take 250 for the light before the post.
+fn debug_hides_lights() -> bool {
+    let mode = globals.debug_mode;
+    return mode == 10u || mode == 11u || mode == 23u
+        || (mode >= 25u && mode <= 29u)
+        || (mode >= 36u && mode <= 39u)
+        || (mode >= 50u && mode <= 52u);
+}
+
 fn try_gbuffer_debug_before_geometry(
     pix: vec2<i32>,
     surface: SurfaceData,
@@ -1210,7 +1222,7 @@ fn fs_infinite(in: VSOut) -> @location(0) vec4<f32> {
     let ao_returned = indirect_occlusion_near(pix, surface);
     let ao_combined = ao_returned * far.visibility;
 
-    if try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined).hit { discard; }
+    if debug_hides_lights() || try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined).hit { discard; }
     let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, bsdf_has_layers(surface) || globals.infinite_separate == 2u);
     // `fs_main` keeps the remapped surfaces' lights.
     if try_surface_debug(g).hit || g.remapped || !ENABLE_LIGHTING { discard; }
@@ -1241,26 +1253,14 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         return vec4<f32>(ssr_hit.rgb, 1.0);
     }
 
-    // These modes replace lighting with another diagnostic in fs_main.
-    if globals.unlit_albedo != 0u
-        || globals.debug_mode == 4u || globals.debug_mode == 5u
-        || globals.debug_mode == 6u || globals.debug_mode == 7u
-        || globals.debug_mode == 8u || globals.debug_mode == 9u
-        || globals.debug_mode == 10u || globals.debug_mode == 11u
-        || globals.debug_mode == 12u || globals.debug_mode == 13u
-        || globals.debug_mode == 14u || globals.debug_mode == 15u
-        || globals.debug_mode == 16u || globals.debug_mode == 17u
-        || globals.debug_mode == 18u || globals.debug_mode == 19u
-        || globals.debug_mode == 22u || globals.debug_mode == 23u
-        || globals.debug_mode == 24u || globals.debug_mode == 25u
-        || globals.debug_mode == 26u || globals.debug_mode == 27u
-        || globals.debug_mode == 28u || globals.debug_mode == 29u
-        || globals.debug_mode == 37u || globals.debug_mode == 38u
-        || globals.debug_mode == 34u || globals.debug_mode == 35u
-        || globals.debug_mode == 36u || globals.debug_mode == 39u
-        || globals.debug_mode == 32u || globals.debug_mode == 33u
-        || globals.debug_mode == 50u || globals.debug_mode == 51u
-        || globals.debug_mode == 52u {
+    // These modes replace lighting with another diagnostic in fs_main, or show
+    // it without reflections (22, 24).
+    let mode = globals.debug_mode;
+    if globals.unlit_albedo != 0u || debug_hides_lights()
+        || (mode >= 4u && mode <= 9u)
+        || (mode >= 12u && mode <= 19u)
+        || mode == 22u || mode == 24u
+        || (mode >= 32u && mode <= 35u) {
         return vec4<f32>(0.0);
     }
 

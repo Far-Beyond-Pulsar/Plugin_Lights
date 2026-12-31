@@ -60,7 +60,6 @@ fn hour_from_json(value: serde_json::Value) -> ReflectResult<DayHour> {
         deserialize_json_with = hour_from_json
     )
 )]
-#[allow(dead_code)]
 type RegisteredDayHour = DayHour;
 
 /// The hour of the level. It stands the level's sun.
@@ -200,10 +199,10 @@ fn go_on(world: &mut World, seconds: f32) {
             }
         }
     }
-    if before != (time.hour, time.agreed, time.exact) {
-        if let Some(mut held) = world.get_mut::<TimeOfDayComponent>(instance) {
-            (held.hour, held.agreed, held.exact) = (time.hour, time.agreed, time.exact);
-        }
+    if before != (time.hour, time.agreed, time.exact)
+        && let Some(mut held) = world.get_mut::<TimeOfDayComponent>(instance)
+    {
+        (held.hour, held.agreed, held.exact) = (time.hour, time.agreed, time.exact);
     }
     if let Some(hour) = tell_clock {
         pulsar_air::clock::set_hour(world, hour);

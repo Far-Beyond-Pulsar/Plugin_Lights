@@ -1259,11 +1259,11 @@ impl RenderPass for DeferredLightPass {
             && !matches!(self.debug_mode, 10 | 11 | 38 | 50 | 51 | 52);
         // Traced infinite lights without the composite (the closed-form
         // setting, traced sun rays): `fs_main` has no slot for their array,
-        // so they are added by a second draw in the lit views.
+        // so they are added by a second draw. It leaves out the debug modes
+        // whose picture holds no lights itself (`debug_hides_lights`).
         let draw_infinite = !use_composite
             && self.sun_traced
             && !self.unlit_debug_view
-            && matches!(self.debug_mode, 0 | 22 | 24)
             && occluders.is_some()
             && ctx.try_buffer(self.io.directional_lights_list).is_some();
         // Through the graph's uploads, as `prepare` wrote the block: a queue

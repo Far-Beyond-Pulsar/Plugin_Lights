@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
-use helio_core::graph::ports::{Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Ports, Texture};
+use helio_core::graph::ports::{Buffer, Contract, Io, Layout, Port, PortDecl, Ports, Texture};
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
@@ -421,7 +421,6 @@ struct State {
     pipelines: [helio_core::shader::DeferredCompute; 7],
     /// [`LAYERED`]'s stages, built with a surface's layers.
     layered: [helio_core::shader::DeferredCompute; LAYERED.len()],
-    stand_in: wgpu::TextureView,
     cache: helio_core::gpu_cache::GpuCache,
     /// The frame's origin when the view last rendered, its eye then.
     origin: DVec3,
@@ -655,23 +654,6 @@ impl State {
         };
         let pipelines = std::array::from_fn(|i| build(i, false));
         let layered = LAYERED.map(|i| build(i, true));
-        let stand_in = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("Direct light no G-buffer target"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-            .create_view(&Default::default());
         Ok(Self {
             stat: names.streams[0].stat(stats),
             config,
@@ -688,7 +670,6 @@ impl State {
             evaluation,
             pipelines,
             layered,
-            stand_in,
             cache: helio_core::gpu_cache::GpuCache::new(),
             origin: DVec3::ZERO,
             eye: glam::Vec3::ZERO,
