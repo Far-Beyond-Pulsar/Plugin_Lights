@@ -78,7 +78,7 @@ pub struct ForwardLightPorts {
 /// `ForwardLightFrame` (`forward_light.wgsl`).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Frame {
+struct ForwardLightFrame {
     ambient: [f32; 4],
     flags: [u32; 4],
 }
@@ -182,7 +182,7 @@ impl ForwardLighting {
             }),
             frame: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Forward light frame"),
-                size: std::mem::size_of::<Frame>() as u64,
+                size: std::mem::size_of::<ForwardLightFrame>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
@@ -269,7 +269,9 @@ impl ForwardLighting {
             ),
             entry(
                 15,
-                uniform(wgpu::BufferSize::new(std::mem::size_of::<Frame>() as u64)),
+                uniform(wgpu::BufferSize::new(
+                    std::mem::size_of::<ForwardLightFrame>() as u64,
+                )),
             ),
         ]);
         entries.extend(ForwardLamps::layout_entries(LAMPS_FIRST_BINDING));
@@ -400,7 +402,7 @@ impl ForwardLighting {
         let environment = ctx.ports.value(ports.environment);
         let [r, g, b] =
             [0, 1, 2].map(|c: usize| environment.ambient_color[c] * environment.ambient_intensity);
-        let frame = Frame {
+        let frame = ForwardLightFrame {
             ambient: [r, g, b, 0.0],
             flags: [u32::from(self.environment_reflections), 0, 0, 0],
         };
