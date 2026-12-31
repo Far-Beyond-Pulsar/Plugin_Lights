@@ -26,7 +26,7 @@ fn check(source: &str, with: &[&str], name: &str, size: usize, rust: &[(&str, us
             .unwrap_or_else(|| panic!("no struct {name}"))
             .0;
         let end = start + code[start..].find('}').expect("the struct closes");
-        format!("{}}\n", &code[start..end])
+        format!("{}}}\n", &code[start..end])
     };
     let structs: String = with.iter().chain([&name]).map(|n| declaration(n)).collect();
     let module = naga::front::wgsl::parse_str(&structs)
