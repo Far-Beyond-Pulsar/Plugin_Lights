@@ -88,8 +88,18 @@ fn spawn_box(
     glow: f32,
 ) {
     let (vertices, indices) = box_mesh(half);
-    let colours = (colour, roughness, glow);
-    spawn_mesh(world, centre, half.length(), vertices, indices, colours);
+    let material = grey(colour, roughness, glow);
+    spawn_mesh(world, centre, half.length(), vertices, indices, material);
+}
+
+fn grey(colour: f32, roughness: f32, glow: f32) -> helio_mats::MaterialRow {
+    helio_mats::MaterialRow::new(
+        [colour, colour, colour, 1.0],
+        roughness,
+        0.0,
+        [1.0; 3],
+        glow,
+    )
 }
 
 /// The vertices and indices of a box of half extent `half`.
@@ -118,25 +128,19 @@ fn box_mesh(half: Vec3) -> (Vec<helio_mesh_api::PackedVertex>, Vec<u32>) {
     (vertices, indices)
 }
 
-/// A mesh at `centre` within `radius` of it, of one grey, roughness and glow.
+/// A mesh at `centre` within `radius` of it, of `material`.
 fn spawn_mesh(
     world: &mut pulsar_scenedb::World,
     centre: Vec3,
     radius: f32,
     vertices: Vec<helio_mesh_api::PackedVertex>,
     indices: Vec<u32>,
-    (colour, roughness, glow): (f32, f32, f32),
+    material_row: helio_mats::MaterialRow,
 ) {
     let mesh = world.spawn();
     world.insert(mesh, MeshComponent { vertices, indices });
     let material = world.spawn();
-    let row = MaterialComponent::from(helio_mats::MaterialRow::new(
-        [colour, colour, colour, 1.0],
-        roughness,
-        0.0,
-        [1.0; 3],
-        glow,
-    ));
+    let row = MaterialComponent::from(material_row);
     world.insert(material, row);
     let store = world.gpu_mirror().cloned().unwrap();
     let vertex_range = MeshComponent::vertices_gpu_handle(store.store(), mesh.index()).unwrap();
@@ -601,7 +605,7 @@ fn a_mesh_lights_as_its_triangles_do_apart() {
                 (Vec3::new(-1.4, 1.2, 0.9), Vec3::new(0.6, 0.05, 0.2)),
             ] {
                 let (vertices, indices) = box_mesh(half);
-                let material = (0.5, 0.5, 5.0);
+                let material = grey(0.5, 0.5, 5.0);
                 if apart {
                     for t in indices.chunks(3) {
                         let own = t.iter().map(|i| vertices[*i as usize]).collect();
@@ -986,7 +990,9 @@ fn mean_luma<'a>(pixels: impl Iterator<Item = &'a [u8; 4]>) -> f64 {
 /// an empty image) and the denoiser has settled.
 fn sunlit_image(run: &mut Run) -> Vec<[u8; 4]> {
     let start = Instant::now();
-    while run.directional_visibility().is_none()
+    // A material is drawn as the plain one until its own shader is compiled.
+    while helio_core::compile::in_flight() > 0
+        || run.directional_visibility().is_none()
         || mean_luma(read_rgba8(&run.device, &run.queue, &run.target_tex).iter()) == 0.0
     {
         assert!(
@@ -1358,15 +1364,18 @@ fn the_sun_in_shadow_maps_is_shadowed_by_the_maps_and_by_what_draws_none() {
 /// The closed form marches a traced sun's contact shadow, the only shadow of
 /// what no ray tests (grass; here a box the ray structures do not hold), and
 /// the light's switch turns it off. Where the closed form stands in for the
-/// resampled tier (no ray queries) it marches none, as that tier.
+/// resampled tier (no ray queries) it marches none, as that tier. A surface
+/// that lets light through takes none either: the march shadows a leaf with
+/// itself, which its rays pass.
 #[test]
 fn the_chosen_closed_form_marches_a_traced_sun_s_contact_shadow() {
     let traced = helio_feature_api::FeatureSet::new().with(OPAQUE_KIND);
     // The texels the light's contact shadow darkens and brightens.
-    let changed = |chosen: bool| -> Option<(u32, u32)> {
+    let changed = |chosen: bool, leaf: bool| -> Option<(u32, u32)> {
         let image = |contact: bool| -> Option<Vec<[u8; 4]>> {
             let config = RendererConfig::new(SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm)
                 .with_hardware_ray_queries(chosen)
+                .with_feature(helio_mats::MaterialTemplates::default())
                 .with_feature(DirectSettings {
                     enabled: true,
                     quality: if chosen {
@@ -1377,7 +1386,15 @@ fn the_chosen_closed_form_marches_a_traced_sun_s_contact_shadow() {
                     ..resampled_settings()
                 });
             let mut run = Run::with_features(config, &traced, |world| {
-                floor(world);
+                if leaf {
+                    let half = Vec3::new(5.0, 0.25, 5.0);
+                    let (vertices, indices) = box_mesh(half);
+                    let centre = Vec3::new(0.0, -0.25, 0.0);
+                    let material = grey(0.4, 0.4, 0.0).foliage(1.0);
+                    spawn_mesh(world, centre, half.length(), vertices, indices, material);
+                } else {
+                    floor(world);
+                }
                 let mut sun = directional_sun(Vec3::new(-0.35, -1.0, 0.15), 2.0, 0.01);
                 sun.set_shadow_policy(1.0, 1024, true, true, contact);
                 light(world, sun);
@@ -1396,14 +1413,17 @@ fn the_chosen_closed_form_marches_a_traced_sun_s_contact_shadow() {
         }
         Some(count)
     };
-    if let Some((darker, brighter)) = changed(true) {
+    if let Some((darker, brighter)) = changed(true, false) {
         eprintln!("contact shadow: {darker} texels darker, {brighter} brighter");
         assert!(
             darker >= 8 && brighter == 0,
             "the contact shadow is not in the picture: {darker} darker, {brighter} brighter"
         );
     }
-    if let Some(count) = changed(false) {
+    if let Some(count) = changed(true, true) {
+        assert_eq!(count, (0, 0), "a leaf takes the sun's contact shadow");
+    }
+    if let Some(count) = changed(false, false) {
         assert_eq!(
             count,
             (0, 0),

@@ -23,4 +23,7 @@ helio = { workspace = true }
 helio-core = { workspace = true }
 helio-presets = { workspace = true }
 helio-pass-tsr = { workspace = true }
-pollster = "0.4"
+pollster = { workspace = true }
+
+[lints]
+workspace = true

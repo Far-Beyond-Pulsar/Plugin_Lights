@@ -452,7 +452,6 @@ impl SunPageManager {
     /// the module docs). `job`, `place` and `reach` are the runner's inputs;
     /// `job.changes` and `job.refined` are kept for the next run when this
     /// call does not run the frame.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_frame(
         &mut self,
         layer: SunLayer,

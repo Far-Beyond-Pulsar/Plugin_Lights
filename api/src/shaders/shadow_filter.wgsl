@@ -50,11 +50,18 @@ const SUN_PENUMBRA_MAX_SLOPE: f32 = 8.0;
 // Minimum filter half-width in texels (bilinear comparison already spans 1 texel).
 const SHADOW_EDGE_TEXELS: f32 = 0.5;
 
-// Convert perspective light-space NDC depth `[0, 1]` back to positive view distance
-// along the light face's -Z axis from matrix `m` (`mat4_perspective_rh`).
+// Metres along the axis of a perspective face from its light to the depth
+// `ndc_z`. `m` is the face's whole matrix, projection times view, wherever the
+// light is and whichever way it looks, so the projection's own two terms are
+// taken out of its rows: with `v` the view's z row, the clip w row is `-v` and
+// the clip z row `a * v + (0, 0, 0, b)`, so the depth `d` metres off is `b / d - a`.
 fn perspective_shadow_linear_depth(m: mat4x4<f32>, ndc_z: f32) -> f32 {
-    let denom = max(ndc_z - m[2][2], 1e-6);
-    return max(-m[3][2] / denom, 1e-4);
+    let z_row = vec4<f32>(m[0][2], m[1][2], m[2][2], m[3][2]);
+    let w_row = vec4<f32>(m[0][3], m[1][3], m[2][3], m[3][3]);
+    let a = -dot(z_row.xyz, w_row.xyz);
+    let b = z_row.w + a * w_row.w;
+    // Both are below zero; past the far plane is the far plane.
+    return max(b / min(ndc_z + a, -1e-6), 1e-4);
 }
 
 // Physical PCSS for a local light (point / spot / area) on perspective face `layer`.
