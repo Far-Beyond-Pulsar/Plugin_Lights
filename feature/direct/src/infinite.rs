@@ -1427,7 +1427,7 @@ mod tests {
     /// it has any, once the frame's rays are answered.
     #[test]
     fn packing_multiplies_an_earlier_occluder_s_term() {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             return;
         };

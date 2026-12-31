@@ -31,14 +31,12 @@
 //! in a single screen-space draw — O(pixels) instead of O(pixels × lights).
 //!
 //! Feature override constants injected by PipelineCache:
-//!   override ENABLE_LIGHTING:   bool = false;
 //!   override LIGHT_COUNT:       u32  = 0u;
 //!   override ENABLE_SHADOWS:    bool = false;
 //!   override MAX_SHADOW_LIGHTS: u32  = 0u;
 
 // ── Uniforms ──────────────────────────────────────────────────────────────────
 
-const ENABLE_LIGHTING: bool = true;
 const ENABLE_SHADOWS: bool = true;
 const MAX_SHADOW_LIGHTS: u32 = 42u;
 
@@ -829,6 +827,7 @@ fn with_traced_contact(light: GpuLight, g: DeferredGeometry, arrives: vec3<f32>)
 // ray tests.
 fn listed_infinite_lights(
     g: DeferredGeometry,
+    lit: BsdfPrepared,
     pix: vec2<i32>,
     sun_seen: vec4<f32>,
     march_contact: bool,
@@ -841,7 +840,6 @@ fn listed_infinite_lights(
     if vis_count == 0u { return lo; }
     let vis_size = vec2<i32>(textureDimensions(directional_visibility));
     let vis_pix = min(pix, vis_size - 1);
-    let lit = lit_of(g);
     for (var layer = 0u; layer < vis_count; layer++) {
         let row_id = listed_light_row_id(layer);
         if row_id == 0u { continue; }
@@ -897,7 +895,6 @@ fn shade_deferred_light(
     light_idx: u32,
     g: DeferredGeometry,
     lit: BsdfPrepared,
-    pix: vec2<i32>,
     clip_xy: vec2<f32>,
     sun_seen: vec4<f32>,
 ) -> vec3<f32> {
@@ -927,12 +924,14 @@ fn shade_deferred_light(
     var transmit = vec3<f32>(1.0);
     let sun_term = sun_visibility_at(light_idx, sun_seen);
     let sun_is_traced = !g.remapped && light.light_type == 0u && globals.sun_traced != 0u && sun_term.a > 0.5;
-    if sun_is_traced {
-        transmit = with_traced_contact(light, g, sun_term.rgb);
-    } else if !g.remapped {
-        sf = shadow_factor(light_idx, g.world_pos, N_receiver, clip_xy, globals.frame);
-    } else if g.content_space == 0u && light.light_type != 0u {
-        sf = raster_shadow_factor(light_idx, g.world_pos, N_lit, clip_xy);
+    if sun_is_traced { transmit = with_traced_contact(light, g, sun_term.rgb); }
+    let mapped = !sun_is_traced && select(light_casts_shadows(light),
+        g.content_space == 0u && light.light_type != 0u, g.remapped);
+    if mapped {
+        sf = raster_shadow_factor(light_idx, g.world_pos, select(N_receiver, N_lit, g.remapped), clip_xy);
+    }
+    if mapped && !g.remapped && sf > 0.0 {
+        sf = min(sf, contact_visibility(light, g.world_pos, N_receiver));
     }
     // A traced sun's rays took the colour of what they crossed themselves.
     if !sun_is_traced && sf > 0.0 && (!g.remapped || (g.content_space == 0u && light.light_type != 0u)) {
@@ -996,9 +995,11 @@ fn indirect_occlusion_near(pix: vec2<i32>, surface: SurfaceData) -> f32 {
     return indirect_occlusion_diffuse(near, surface.albedo.rgb);
 }
 
-// Every light's closed-form terms: the whole frame without the composite
-// (`fs_main`), and the remapped pixels over it (`fs_remapped`).
-fn shade_closed_form(in: VSOut) -> vec4<f32> {
+// Every light's closed-form terms, for the pixels of one kind: those a portal
+// remaps, or the others. `remapped` is a constant of the entry point, so a
+// driver leaves the other kind's work and its loop out. The lists keep a loop
+// each: one loop over them all compiles faster but shades slower.
+fn shade_closed_form(in: VSOut, remapped: bool) -> vec4<f32> {
     let pix = vec2<i32>(i32(in.clip_pos.x), i32(in.clip_pos.y));
 
     let depth = textureLoad(gbuf_depth, pix, 0);
@@ -1006,6 +1007,7 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
 
     let surface = load_deferred_surface(pix);
     let surface_tag = textureLoad(gbuf_surface, pix, 0).rg;
+    if (gbuffer_remap_of(surface_tag) >= 0) != remapped { discard; }
 
     let far = indirect_occlusion_far_load(indirect_occlusion_far, pix);
     let ao_returned = indirect_occlusion_near(pix, surface);
@@ -1022,10 +1024,10 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     let pre_dbg = try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined);
     if pre_dbg.hit { return pre_dbg.color; }
 
-    let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, true);
+    var g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, true);
+    g.remapped = remapped;
     let world_pos = g.world_pos;
     let N = g.N;
-    let remapped = g.remapped;
     let content_space = g.content_space;
     let has_subsurface = g.has_subsurface;
     let surface_flags = surface.flags;
@@ -1105,31 +1107,29 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     }
     var lo = vec3<f32>(0.0);
     let lit = lit_of(g);
-    if ENABLE_LIGHTING {
-        for (var i = 0u; i < h.dir_count; i++) {
-            let dir_idx = light_zbin_dir_index(i);
-            if globals.infinite_separate != 0u && !remapped && is_listed_light(dir_idx) { continue; }
-            lo += shade_deferred_light(dir_idx, g, lit, pix, in.clip_pos.xy, sun_seen);
+    for (var i = 0u; i < h.dir_count; i++) {
+        let dir_idx = light_zbin_dir_index(i);
+        if globals.infinite_separate != 0u && !remapped && is_listed_light(dir_idx) { continue; }
+        lo += shade_deferred_light(dir_idx, g, lit, in.clip_pos.xy, sun_seen);
+    }
+    if remapped {
+        for (var i = 0u; i < h.remapped_count; i++) {
+            lo += shade_deferred_light(light_zbin_remapped_light(h, i), g, lit, in.clip_pos.xy, sun_seen);
         }
-        if remapped {
-            for (var i = 0u; i < h.remapped_count; i++) {
-                lo += shade_deferred_light(light_zbin_remapped_light(h, i), g, lit, pix, in.clip_pos.xy, sun_seen);
-            }
-        } else if h.local_count > 0u && h.num_tiles_x > 0u && h.words_per_tile > 0u {
-            let range = light_zbin_range(light_zbin_of(h, view_z));
-            if range.x <= range.y && range.x < h.local_count {
-                let max_s = min(range.y, h.local_count - 1u);
-                let tile = light_zbin_tile(h, in.clip_pos.xy);
-                let w_first = range.x >> 5u;
-                let w_last = max_s >> 5u;
-                for (var w = w_first; w <= w_last; w++) {
-                    var mask = light_zbin_tile_word(h, tile, w, range.x, max_s);
-                    while mask != 0u {
-                        let bit = countTrailingZeros(mask);
-                        mask &= mask - 1u;
-                        let light_idx = light_zbin_sorted_light(h, w * 32u + bit);
-                        lo += shade_deferred_light(light_idx, g, lit, pix, in.clip_pos.xy, sun_seen);
-                    }
+    } else if h.local_count > 0u && h.num_tiles_x > 0u && h.words_per_tile > 0u {
+        let range = light_zbin_range(light_zbin_of(h, view_z));
+        if range.x <= range.y && range.x < h.local_count {
+            let max_s = min(range.y, h.local_count - 1u);
+            let tile = light_zbin_tile(h, in.clip_pos.xy);
+            let w_first = range.x >> 5u;
+            let w_last = max_s >> 5u;
+            for (var w = w_first; w <= w_last; w++) {
+                var mask = light_zbin_tile_word(h, tile, w, range.x, max_s);
+                while mask != 0u {
+                    let bit = countTrailingZeros(mask);
+                    mask &= mask - 1u;
+                    let light_idx = light_zbin_sorted_light(h, w * 32u + bit);
+                    lo += shade_deferred_light(light_idx, g, lit, in.clip_pos.xy, sun_seen);
                 }
             }
         }
@@ -1141,17 +1141,15 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
 
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
-    return shade_closed_form(in);
+    return shade_closed_form(in, false);
 }
 
-// Drawn over `fs_composite` while the frame has view remaps: the sampled
-// direct light's signals know no portal remap, so a remapped pixel is lit
-// from its own space's lights here.
+// Drawn over `fs_main` or `fs_composite` while the frame has view remaps. The
+// sampled direct light's signals know no portal remap, so a remapped pixel is
+// lit from its own space's lights here either way.
 @fragment
 fn fs_remapped(in: VSOut) -> @location(0) vec4<f32> {
-    let tag = textureLoad(gbuf_surface, vec2<i32>(in.clip_pos.xy), 0).rg;
-    if gbuffer_remap_of(tag) < 0 { discard; }
-    return shade_closed_form(in);
+    return shade_closed_form(in, true);
 }
 
 // Piece 5 composite entry point: combines the denoised ReSTIR DI diffuse and
@@ -1190,16 +1188,14 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
     let diffuse_ref = body - lit.through;
 
     var Lo = vec3<f32>(0.0);
-    if ENABLE_LIGHTING {
-        let dd_pix = min(pix, vec2<i32>(textureDimensions(direct_diffuse_0)) - 1);
-        let ds_pix = min(pix, vec2<i32>(textureDimensions(direct_specular_0)) - 1);
-        let dd0 = textureLoad(direct_diffuse_0, dd_pix, 0);
-        let dd1 = textureLoad(direct_diffuse_1, dd_pix, 0);
-        let dd = denoise_irradiance(dd0, dd1, surface.normal);
-        let ds = textureLoad(direct_specular_0, ds_pix, 0).rgb;
-        Lo = (dd / BSDF_PI) * body + ds * bsdf_specular_albedo_of(lit);
-        Lo += listed_infinite_lights(g, pix, sun_seen, false);
-    }
+    let dd_pix = min(pix, vec2<i32>(textureDimensions(direct_diffuse_0)) - 1);
+    let ds_pix = min(pix, vec2<i32>(textureDimensions(direct_specular_0)) - 1);
+    let dd0 = textureLoad(direct_diffuse_0, dd_pix, 0);
+    let dd1 = textureLoad(direct_diffuse_1, dd_pix, 0);
+    let dd = denoise_irradiance(dd0, dd1, surface.normal);
+    let ds = textureLoad(direct_specular_0, ds_pix, 0).rgb;
+    Lo = (dd / BSDF_PI) * body + ds * bsdf_specular_albedo_of(lit);
+    Lo += listed_infinite_lights(g, lit, pix, sun_seen, false);
 
     return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, Lo);
 }
@@ -1225,9 +1221,9 @@ fn fs_infinite(in: VSOut) -> @location(0) vec4<f32> {
     if debug_hides_lights() || try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined).hit { discard; }
     let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, bsdf_has_layers(surface) || globals.infinite_separate == 2u);
     // `fs_main` keeps the remapped surfaces' lights.
-    if try_surface_debug(g).hit || g.remapped || !ENABLE_LIGHTING { discard; }
+    if try_surface_debug(g).hit || g.remapped { discard; }
 
-    let lo = listed_infinite_lights(g, pix, textureLoad(sun_visibility, pix, 0), globals.infinite_separate == 2u);
+    let lo = listed_infinite_lights(g, lit_of(g), pix, textureLoad(sun_visibility, pix, 0), globals.infinite_separate == 2u);
     return vec4<f32>(lo, 0.0);
 }
 
