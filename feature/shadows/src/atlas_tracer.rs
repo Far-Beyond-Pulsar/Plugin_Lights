@@ -427,7 +427,7 @@ fn supported(env: &helio_feature_api::BuildEnv<'_>) -> bool {
 pub fn tracer() -> Tracer {
     Tracer {
         name: TRACER,
-        supported: Arc::new(|env| supported(env)),
+        supported: Arc::new(supported),
         trace: Arc::new(|build, stream, _id: TracerId| {
             if stream.class != RayClass::Occlusion
                 || (!stream.shadow_maps && helio_feature_api::ray_queries_supported(build.env))

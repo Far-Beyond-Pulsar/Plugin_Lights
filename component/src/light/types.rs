@@ -1,33 +1,23 @@
 use pulsar_reflection::Reflectable;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Reflectable)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Reflectable, Default)]
 pub enum IntensityUnits {
     Unitless,
+    #[default]
     Lumens,
     Candelas,
     Lux,
     Nits,
 }
 
-impl Default for IntensityUnits {
-    fn default() -> Self {
-        Self::Lumens
-    }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Reflectable)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Reflectable, Default)]
 pub enum LightType {
     Directional,
+    #[default]
     Point,
     Spot,
     Area,
-}
-
-impl Default for LightType {
-    fn default() -> Self {
-        Self::Point
-    }
 }
 
 /// The shape of an area light ([`LightType::Area`]): what emits, centred on
