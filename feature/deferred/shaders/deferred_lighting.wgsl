@@ -1362,10 +1362,10 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
 
     // Temporary diagnosis for Plugin_GI#62 (not for merging).
     if globals.debug_mode == 30u {
-        return vec4<f32>(lobe.r, occlusion.visibility, indirect_specular_occlusion(occlusion, R_host, roughness), 1.0);
+        return vec4<f32>(f32(globals.enable_reflections), select(0.0, 1.0, remapped), f32(surface_tag.r), f32(surface_tag.g));
     }
     if globals.debug_mode == 31u {
-        return vec4<f32>(contribution.g, orm_r.r, F0.r, roughness);
+        return vec4<f32>(ssr_hit.a, traced.a, spec_ind.g, f32(globals.enable_env_reflections));
     }
 
     var added = vec3<f32>(0.0);
