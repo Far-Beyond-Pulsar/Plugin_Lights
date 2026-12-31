@@ -14,6 +14,7 @@ gpu = [
     "dep:helio-core",
     "dep:helio-feature-api",
     "dep:helio-frame-api",
+    "dep:helio-gi-api",
     "dep:helio-settings",
     "dep:helio-tasks",
     "dep:log",
@@ -33,6 +34,8 @@ helio-core = { workspace = true, optional = true }
 helio-feature-api = { workspace = true, optional = true }
 # The sun's transmittance and the sky the forward light function reads.
 helio-frame-api = { workspace = true, optional = true }
+# The probes' light round a forward surface.
+helio-gi-api = { workspace = true, optional = true }
 helio-settings = { workspace = true, optional = true }
 # The sun pages planner: its thread runs on the host's task system.
 helio-tasks = { workspace = true, optional = true }

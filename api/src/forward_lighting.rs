@@ -7,10 +7,11 @@
 //! It is the closed-form deferred lighting without its G-buffer: the tile's
 //! lights ([`crate::LIGHT_FORWARD_SNIPPET`]) with the shadow maps
 //! ([`ForwardShadows`]) and the full lamp model ([`ForwardLamps`]), the sky's
-//! ambient light and the sky in the highlights. What the deferred lighting
-//! reads per pixel from other features' screen textures (bounced light,
-//! ambient occlusion, screen-space reflections, contact shadows) needs a
-//! G-buffer and is not here.
+//! ambient light and the sky in the highlights, and the light the surfaces
+//! round it bounce, from GI's probes (`helio_gi_api`). What the deferred
+//! lighting reads per pixel from other features' screen textures (bounced light
+//! traced from the pixel, ambient occlusion, screen-space reflections, contact
+//! shadows) needs a G-buffer and is not here.
 //!
 //! Cost: a pixel's lights are its tile's, as deferred; a hidden surface that
 //! was drawn before what hides it is lit for nothing, which the deferred
@@ -40,6 +41,16 @@ pub struct FragmentRoom {
     pub sampled_textures: u32,
 }
 
+/// What the group holds beside the lights and the sky, as far as the device's
+/// fragment stage has room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForwardLightParts {
+    /// The shadow maps; without, every light is unoccluded.
+    pub shadows: bool,
+    /// GI's probes; without, the sky is open over every surface.
+    pub probes: bool,
+}
+
 /// The ports [`ForwardLighting`] reads.
 #[derive(Clone, Copy)]
 pub struct ForwardLightPorts {
@@ -54,6 +65,8 @@ pub struct ForwardLightPorts {
     environment: Port<Value<RenderEnvironment>>,
     lamps: ForwardLampPorts,
     shadows: ForwardShadowPorts,
+    /// GI's frame and its probes' records.
+    probes: [Port<Buffer>; 2],
 }
 
 /// `ForwardLightFrame` (`forward_light.wgsl`).
@@ -68,7 +81,8 @@ struct Frame {
 pub struct ForwardLighting {
     layout: wgpu::BindGroupLayout,
     frame: wgpu::Buffer,
-    /// On a device with room for them; without, every light is unoccluded.
+    parts: ForwardLightParts,
+    /// Of [`ForwardLightParts::shadows`].
     shadows: Option<ForwardShadows>,
     lamps: ForwardLamps,
     sky_sampler: wgpu::Sampler,
@@ -89,25 +103,31 @@ struct Bound {
     sky_radiance: wgpu::TextureView,
     lamps: BoundLamps,
     shadows: Option<BoundShadows>,
+    probes: Option<[wgpu::Buffer; 2]>,
 }
 
 /// Where [`ForwardLamps`]' bindings begin.
 const LAMPS_FIRST_BINDING: u32 = 16;
+/// GI's frame, and after it its probes.
+const PROBES_FIRST_BINDING: u32 = 21;
 
 impl ForwardLighting {
-    /// Storage buffers the group adds to a fragment stage, without shadows.
+    /// Storage buffers the group adds to a fragment stage, without
+    /// [`ForwardLightParts`].
     pub const STORAGE_BUFFERS: u32 = 3;
     /// Sampled textures the group adds to a fragment stage, without shadows.
     pub const SAMPLED_TEXTURES: u32 = 2 + ForwardLamps::SAMPLED_TEXTURES;
 
-    /// Whether `limits` hold the shadow maps too, beside a drawer that binds
-    /// `own` itself.
-    pub fn shadows_fit(limits: &wgpu::Limits, own: FragmentRoom) -> bool {
-        ForwardShadows::fits(
-            limits,
-            own.storage_buffers + Self::STORAGE_BUFFERS,
-            own.sampled_textures + Self::SAMPLED_TEXTURES,
-        )
+    /// What `limits` hold beside a drawer that binds `own` itself: the shadow
+    /// maps first, then the probes.
+    pub fn parts_that_fit(limits: &wgpu::Limits, own: FragmentRoom) -> ForwardLightParts {
+        let storage = own.storage_buffers + Self::STORAGE_BUFFERS;
+        let textures = own.sampled_textures + Self::SAMPLED_TEXTURES;
+        let shadows = ForwardShadows::fits(limits, storage, textures);
+        let probes = shadows
+            && limits.max_storage_buffers_per_shader_stage
+                > storage + ForwardShadows::STORAGE_BUFFERS;
+        ForwardLightParts { shadows, probes }
     }
 
     /// The light of the graph being built, for a drawer that binds `own`
@@ -131,11 +151,11 @@ impl ForwardLighting {
         settings: LightingSettings,
         lamps: ForwardLamps,
     ) -> Self {
-        let shadowed = Self::shadows_fit(&device.limits(), own);
+        let parts = Self::parts_that_fit(&device.limits(), own);
         Self {
             layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Forward light BGL"),
-                entries: &Self::layout_entries(shadowed),
+                entries: &Self::layout_entries(parts),
             }),
             frame: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Forward light frame"),
@@ -143,7 +163,8 @@ impl ForwardLighting {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            shadows: shadowed.then(|| ForwardShadows::new(device, quality)),
+            parts,
+            shadows: parts.shadows.then(|| ForwardShadows::new(device, quality)),
             lamps,
             sky_sampler: sky::sky_radiance_sampler(device),
             no_zbins: crate::zbin_stand_in(device),
@@ -152,9 +173,9 @@ impl ForwardLighting {
         }
     }
 
-    /// Whether it reads the shadow maps.
-    pub fn shadowed(&self) -> bool {
-        self.shadows.is_some()
+    /// What it reads beside the lights and the sky.
+    pub fn parts(&self) -> ForwardLightParts {
+        self.parts
     }
 
     /// The group's layout: [`FORWARD_LIGHT_GROUP`] of the drawer's pipelines.
@@ -162,8 +183,8 @@ impl ForwardLighting {
         &self.layout
     }
 
-    /// The group's layout entries, with the shadow maps or without.
-    pub fn layout_entries(shadowed: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
+    /// The group's layout entries with `parts`.
+    pub fn layout_entries(parts: ForwardLightParts) -> Vec<wgpu::BindGroupLayoutEntry> {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -186,7 +207,7 @@ impl ForwardLighting {
             multisampled: false,
         };
         let mut entries = Vec::new();
-        if shadowed {
+        if parts.shadows {
             entries.extend(ForwardShadows::layout_entries());
         }
         entries.extend([
@@ -208,6 +229,13 @@ impl ForwardLighting {
             ),
         ]);
         entries.extend(ForwardLamps::layout_entries(LAMPS_FIRST_BINDING));
+        if parts.probes {
+            let frame = uniform(wgpu::BufferSize::new(helio_gi_api::FRAME_BYTES));
+            entries.extend([
+                entry(PROBES_FIRST_BINDING, frame),
+                entry(PROBES_FIRST_BINDING + 1, storage),
+            ]);
+        }
         entries
     }
 
@@ -236,12 +264,15 @@ impl ForwardLighting {
 //!use shadow_lookup
 //!use shadow_filter
 //!use light_visibility
+//!use gi_common
+//!use gi_sample
+//!use forward_bounced
 //!use forward_light
 ";
 
     /// The snippets of a program that calls `forward_light`, where the group
-    /// holds the shadow maps ([`Self::shadowed`]) or not.
-    pub fn snippets(shadowed: bool) -> Vec<ShaderSnippet> {
+    /// holds `parts` ([`Self::parts`]).
+    pub fn snippets(parts: ForwardLightParts) -> Vec<ShaderSnippet> {
         let mut snippets = vec![
             helio_frame_api::rays::stream::SNIPPET,
             helio_frame_api::gbuffer::BSDF_SNIPPET,
@@ -258,7 +289,7 @@ impl ForwardLighting {
             helio_core::wgsl_snippet!("//!use forward_light", "shaders/forward_light.wgsl"),
         ];
         snippets.extend(ForwardLampModel::Full.snippets());
-        if shadowed {
+        if parts.shadows {
             snippets.extend([
                 crate::SHADOW_ATLAS_SNIPPET,
                 crate::SHADOW_LOOKUP_SNIPPET,
@@ -268,10 +299,25 @@ impl ForwardLighting {
         } else {
             snippets.push(crate::LIGHT_UNSHADOWED_SNIPPET);
         }
+        if parts.probes {
+            snippets.extend([
+                helio_gi_api::GI_COMMON_SNIPPET,
+                helio_gi_api::GI_SAMPLE_SNIPPET,
+                helio_core::wgsl_snippet!(
+                    "//!use forward_bounced",
+                    "shaders/forward_bounced_probes.wgsl"
+                ),
+            ]);
+        } else {
+            snippets.push(helio_core::wgsl_snippet!(
+                "//!use forward_bounced",
+                "shaders/forward_bounced_none.wgsl"
+            ));
+        }
         snippets
     }
 
-    /// The ports it reads: the same whether it reads the shadow maps or not.
+    /// The ports it reads: the same whatever its parts.
     pub fn declare(io: &mut Io) -> ForwardLightPorts {
         ForwardLightPorts {
             lights: io.scene(SCENE_LIGHTS),
@@ -285,13 +331,17 @@ impl ForwardLighting {
             environment: io.host(ENVIRONMENT.name, ENVIRONMENT),
             lamps: ForwardLamps::declare(io),
             shadows: ForwardShadows::declare(io),
+            probes: [
+                io.optional("gi_frame", helio_gi_api::GI_FRAME),
+                io.optional("gi_probes", helio_gi_api::GI_PROBES),
+            ],
         }
     }
 
     /// Asks for the sun's maps in a frame the drawer lights with them: call
     /// from `declare_frame_demands`.
     pub fn demand(&self, ports: &ForwardLightPorts, demands: &mut Demands<'_>) {
-        if self.shadowed() {
+        if self.parts.shadows {
             ports.shadows.demand(demands);
         }
     }
@@ -328,6 +378,10 @@ impl ForwardLighting {
                 .shadows
                 .as_ref()
                 .map(|shadows| shadows.bound(ctx, &ports.shadows)),
+            probes: self
+                .parts
+                .probes
+                .then(|| ports.probes.map(|port| ctx.buffer(port))),
         };
         if self.bound.as_ref().is_none_or(|(last, _)| *last != bound) {
             let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
@@ -346,6 +400,12 @@ impl ForwardLighting {
                 entry(15, self.frame.as_entire_binding()),
             ]);
             entries.extend(bound.lamps.entries(LAMPS_FIRST_BINDING));
+            if let Some([frame, probes]) = &bound.probes {
+                entries.extend([
+                    entry(PROBES_FIRST_BINDING, frame.as_entire_binding()),
+                    entry(PROBES_FIRST_BINDING + 1, probes.as_entire_binding()),
+                ]);
+            }
             let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Forward light BG"),
                 layout: &self.layout,

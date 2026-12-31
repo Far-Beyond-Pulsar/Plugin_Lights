@@ -1,7 +1,8 @@
 // All the light an opaque surface sends to the eye, for a drawer of the
 // forward phase (`helio_light_api::ForwardLighting`, `//!use forward_light`):
 // the lights of its tile with their shadows, the sky's ambient and what its
-// highlights reflect of the sky, its own emission. The deferred lighting's
+// highlights reflect of the sky, the light the surfaces round it bounce
+// (`forward_bounced`), its own emission. The deferred lighting's
 // terms, from the surface itself instead of a G-buffer.
 //
 // Bind group 3 is all of it; the drawer binds only its view's
@@ -42,6 +43,19 @@ fn forward_light_face(world_pos: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     return select(-face, face, dot(face, N) >= 0.0);
 }
 
+// The light a highlight of `roughness` about unit `r` gathers at a surface of
+// normal `n`: the sky as far as `bounced` (`forward_bounced`) says it reaches,
+// and the light of the surfaces round it for the rest.
+fn forward_mirrored(from_camera: vec3<f32>, n: vec3<f32>, r: vec3<f32>, roughness: f32, ambient: vec3<f32>, bounced: vec4<f32>) -> vec3<f32> {
+    let bands = specular_lobe_bands(roughness);
+    let reached = surface_sky_share(from_camera, n, bands, ambient, true, bounced);
+    var light = bounced.rgb * reached.around;
+    if reached.share > 0.0 {
+        light += surface_sky(from_camera, r, bands, ambient, true) * reached.share;
+    }
+    return light;
+}
+
 // The radiance surface `s` at `world_pos` (frame space), drawn at fragment
 // `frag_xy` on a face of normal `face`, sends to the eye.
 fn forward_light(s: SurfaceData, world_pos: vec3<f32>, face: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
@@ -56,13 +70,16 @@ fn forward_light(s: SurfaceData, world_pos: vec3<f32>, face: vec3<f32>, frag_xy:
     // What the material paints as hidden is all that is known to hide the sky.
     var occlusion = indirect_occlusion_none(s.normal);
     occlusion.visibility = s.ao;
-    let open = surface_ambient(from_camera, s.normal, ambient, true);
-    var around = open * bsdf_diffuse_reflectance(s, NdV);
+    let bounced = forward_bounced(from_camera, s.normal, face);
+    let arriving = mix(surface_ambient(from_camera, s.normal, ambient, true), bounced.rgb, bounced.w);
+    var around = arriving * bsdf_diffuse_reflectance(s, NdV);
     if (s.flags & SURFACE_FLAG_SHEEN) != 0u {
-        around += open * bsdf_layers_albedo(s, NdV);
+        around += arriving * bsdf_layers_albedo(s, NdV);
     }
     if (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u {
-        around += surface_ambient(from_camera, -s.normal, ambient, true) * bsdf_through_reflectance(s, NdV);
+        let behind = forward_bounced(from_camera, -s.normal, -face);
+        around += mix(surface_ambient(from_camera, -s.normal, ambient, true), behind.rgb, behind.w)
+            * bsdf_through_reflectance(s, NdV);
     }
     out += around * indirect_occlusion_diffuse(occlusion, s.albedo.rgb);
 
@@ -71,14 +88,13 @@ fn forward_light(s: SurfaceData, world_pos: vec3<f32>, face: vec3<f32>, frag_xy:
     if forward_light_frame.flags.x == 0u || sky_frame.planet.w <= 0.5 { return out; }
     let R = reflect(-V, s.normal);
     let lobe = bsdf_specular_reflectance(NdV, s.roughness * s.roughness, s.specular_f0);
-    var mirrored = lobe * surface_sky(from_camera, R, specular_lobe_bands(s.roughness), ambient, true)
+    var mirrored = lobe * forward_mirrored(from_camera, s.normal, R, s.roughness, ambient, bounced)
         * indirect_specular_occlusion(occlusion, R, s.roughness);
     if (s.flags & SURFACE_FLAG_CLEARCOAT) != 0u {
         let coat_n = bsdf_coat_normal(s, face);
         let cos_coat = max(dot(coat_n, V), 0.0);
-        let coat_bands = specular_lobe_bands(sqrt(bsdf_coat_alpha(s).x));
         mirrored = mirrored * bsdf_layers_keep(s, cos_coat)
-            + surface_sky(from_camera, reflect(-V, coat_n), coat_bands, ambient, true)
+            + forward_mirrored(from_camera, coat_n, reflect(-V, coat_n), sqrt(bsdf_coat_alpha(s).x), ambient, bounced)
                 * bsdf_layers_albedo(s, cos_coat) * s.ao;
     } else if (s.flags & SURFACE_FLAG_SHEEN) != 0u {
         mirrored *= bsdf_layers_keep(s, NdV);

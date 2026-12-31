@@ -133,7 +133,9 @@ pub use forward_lamps::{BoundLamps, ForwardLampModel, ForwardLampPorts, ForwardL
 #[cfg(feature = "gpu")]
 mod forward_lighting;
 #[cfg(feature = "gpu")]
-pub use forward_lighting::{ForwardLightPorts, ForwardLighting, FragmentRoom, FORWARD_LIGHT_GROUP};
+pub use forward_lighting::{
+    ForwardLightParts, ForwardLightPorts, ForwardLighting, FragmentRoom, FORWARD_LIGHT_GROUP,
+};
 #[cfg(feature = "gpu")]
 mod forward_shadows;
 #[cfg(feature = "gpu")]
