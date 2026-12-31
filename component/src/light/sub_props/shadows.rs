@@ -89,7 +89,7 @@ impl ShadowLightProps {
             self.shadow_priority = v as f32;
         }
         if let Some(v) = obj.get("shadow_max_resolution").and_then(Value::as_u64) {
-            self.shadow_max_resolution = v.min(2048).max(128) as u32;
+            self.shadow_max_resolution = v.clamp(128, 2048) as u32;
         }
         if let Some(v) = obj.get("shadow_softness").and_then(|v| v.as_f64()) {
             self.shadow_softness = v as f32;

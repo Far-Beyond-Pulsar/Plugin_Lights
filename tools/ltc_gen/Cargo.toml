@@ -7,3 +7,6 @@ description = "Fits the lights' linearly transformed cosines (Heitz et al. 2016)
 license = "MPL-2.0"
 
 [dependencies]
+
+[lints]
+workspace = true
