@@ -31,7 +31,7 @@ use helio_frame_api::surface_change::{ChangeBuffers, SurfaceChanges, SURFACE_CHA
 
 use crate::{
     BoundLamps, BoundShadows, ForwardLampModel, ForwardLampPorts, ForwardLamps, ForwardShadowPorts,
-    ForwardShadows, ShadowQuality, ShadowSettings, LIGHT_ZBIN_DATA, SCENE_LIGHTS,
+    ForwardShadows, ShadowConfig, ShadowSettings, LIGHT_ZBIN_DATA, SCENE_LIGHTS,
     SUN_OCCLUSION_FRAME, SUN_OCCLUSION_MAPS, SUN_OCCLUSION_PAGES,
 };
 
@@ -159,21 +159,17 @@ impl ForwardLighting {
     }
 
     fn with_changes(env: &mut BuildEnv<'_>, own: FragmentRoom, changes: SurfaceChanges) -> Self {
-        let quality = env
-            .setting::<ShadowSettings>()
-            .copied()
-            .unwrap_or_default()
-            .quality;
+        let shadows = env.setting::<ShadowSettings>().copied().unwrap_or_default();
         let settings = lighting_settings(env);
         let lamps = ForwardLamps::of(env);
-        Self::new(env.device, own, quality, settings, lamps, changes)
+        Self::new(env.device, own, shadows, settings, lamps, changes)
     }
 
     /// [`Self::of`] from its parts, for a host that builds no features.
     pub fn new(
         device: &wgpu::Device,
         own: FragmentRoom,
-        quality: ShadowQuality,
+        shadows: ShadowSettings,
         settings: LightingSettings,
         lamps: ForwardLamps,
         changes: SurfaceChanges,
@@ -198,7 +194,13 @@ impl ForwardLighting {
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             }),
-            shadows: parts.shadows.then(|| ForwardShadows::new(device, quality)),
+            shadows: parts.shadows.then(|| {
+                let config = ShadowConfig {
+                    sun_edge_texels: shadows.forward_sun_edge_texels,
+                    ..ShadowConfig::from_quality(shadows.quality)
+                };
+                ForwardShadows::with_config(device, config)
+            }),
             lamps,
             sky_sampler: sky::sky_radiance_sampler(device),
             no_zbins: crate::zbin_stand_in(device),

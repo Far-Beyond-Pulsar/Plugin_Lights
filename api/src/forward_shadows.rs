@@ -128,6 +128,10 @@ impl ForwardShadows {
     }
 
     pub fn new(device: &wgpu::Device, quality: ShadowQuality) -> Self {
+        Self::with_config(device, ShadowConfig::from_quality(quality))
+    }
+
+    pub fn with_config(device: &wgpu::Device, config: ShadowConfig) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Forward shadows BGL"),
             entries: &Self::layout_entries(),
@@ -136,7 +140,7 @@ impl ForwardShadows {
             device,
             &wgpu::util::BufferInitDescriptor {
                 label: Some("Forward shadow config"),
-                contents: bytemuck::bytes_of(&ShadowConfig::from_quality(quality)),
+                contents: bytemuck::bytes_of(&config),
                 usage: wgpu::BufferUsages::UNIFORM,
             },
         );
