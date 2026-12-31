@@ -520,6 +520,18 @@ fn load_deferred_surface(pix: vec2<i32>) -> SurfaceData {
     ));
 }
 
+// Whether the debug mode's picture holds none of the lights `fs_main` adds up,
+// beyond the modes that end before them (`try_gbuffer_debug_before_geometry`,
+// `try_surface_debug`). A mode this pass doesn't know is a lit picture: other
+// passes draw over it, and captures take 250 for the light before the post.
+fn debug_hides_lights() -> bool {
+    let mode = globals.debug_mode;
+    return mode == 10u || mode == 11u || mode == 23u
+        || (mode >= 25u && mode <= 29u)
+        || (mode >= 36u && mode <= 39u)
+        || (mode >= 50u && mode <= 52u);
+}
+
 fn try_gbuffer_debug_before_geometry(
     pix: vec2<i32>,
     surface: SurfaceData,
@@ -804,10 +816,20 @@ fn is_listed_light(light_idx: u32) -> bool {
     return false;
 }
 
+// What a directional light's rays let reach the surface (`arrives`), less its
+// contact shadow: the march sees what no ray tests (grass on the ground). A thin
+// surface that lets light through (a leaf, a blade) takes none: the march meets
+// the leaf itself, which its rays pass, and shadows it with its own depth.
+fn with_traced_contact(light: GpuLight, g: DeferredGeometry, arrives: vec3<f32>) -> vec3<f32> {
+    if g.two_sided || all(arrives <= vec3<f32>(0.0)) || !light_traces_shadows(light) { return arrives; }
+    return min(arrives, vec3<f32>(contact_visibility(light, g.world_pos, g.N_plane)));
+}
+
 // The budgeted infinite lights' analytic terms, each times its traced
 // visibility (`sun_visibility` for the sky's sun, else its layer of
 // `directional_visibility`). `march_contact`: the closed form's screen-space
-// contact shadows as well, the only shadow of blades no ray tests.
+// contact shadows as well (`with_traced_contact`), the only shadow of blades no
+// ray tests.
 fn listed_infinite_lights(
     g: DeferredGeometry,
     pix: vec2<i32>,
@@ -840,9 +862,7 @@ fn listed_infinite_lights(
             var term = sun_visibility_at(light_idx, sun_seen);
             if term.a <= 0.5 { term = textureLoad(directional_visibility, vis_pix, i32(layer), 0); }
             if term.a > 0.5 { arrives = saturate(term.rgb); }
-            if march_contact && any(arrives > vec3<f32>(0.0)) && light_traces_shadows(light) {
-                arrives = min(arrives, vec3<f32>(contact_visibility(light, g.world_pos, select(g.N_plane, -g.N_plane, back))));
-            }
+            if march_contact { arrives = with_traced_contact(light, g, arrives); }
         }
         let incidence = light_directional_incidence(light, g.world_pos, g.eye);
         lo += bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * arrives;
@@ -911,10 +931,7 @@ fn shade_deferred_light(
     let sun_term = sun_visibility_at(light_idx, sun_seen);
     let sun_is_traced = !g.remapped && light.light_type == 0u && globals.sun_traced != 0u && sun_term.a > 0.5;
     if sun_is_traced {
-        transmit = sun_term.rgb;
-        if !g.two_sided {
-            transmit = min(transmit, vec3<f32>(contact_visibility(light, g.world_pos, N_receiver)));
-        }
+        transmit = with_traced_contact(light, g, sun_term.rgb);
     } else if !g.remapped {
         sf = shadow_factor(light_idx, g.world_pos, N_receiver, clip_xy, globals.frame);
     } else if g.content_space == 0u && light.light_type != 0u {
@@ -1221,7 +1238,7 @@ fn shade_infinite(in: VSOut) -> vec4<f32> {
     let ao_returned = indirect_occlusion_near(pix, surface);
     let ao_combined = ao_returned * far.visibility;
 
-    if try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined).hit { discard; }
+    if debug_hides_lights() || try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined).hit { discard; }
     let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, bsdf_has_layers(surface) || globals.infinite_separate == 2u);
     // `fs_main` keeps the remapped surfaces' lights.
     if try_surface_debug(g).hit || g.remapped || !ENABLE_LIGHTING { discard; }
@@ -1256,26 +1273,14 @@ fn shade_reflection(in: VSOut) -> vec4<f32> {
         return vec4<f32>(ssr_hit.rgb, 1.0);
     }
 
-    // These modes replace lighting with another diagnostic in fs_main.
-    if globals.unlit_albedo != 0u
-        || globals.debug_mode == 4u || globals.debug_mode == 5u
-        || globals.debug_mode == 6u || globals.debug_mode == 7u
-        || globals.debug_mode == 8u || globals.debug_mode == 9u
-        || globals.debug_mode == 10u || globals.debug_mode == 11u
-        || globals.debug_mode == 12u || globals.debug_mode == 13u
-        || globals.debug_mode == 14u || globals.debug_mode == 15u
-        || globals.debug_mode == 16u || globals.debug_mode == 17u
-        || globals.debug_mode == 18u || globals.debug_mode == 19u
-        || globals.debug_mode == 22u || globals.debug_mode == 23u
-        || globals.debug_mode == 24u || globals.debug_mode == 25u
-        || globals.debug_mode == 26u || globals.debug_mode == 27u
-        || globals.debug_mode == 28u || globals.debug_mode == 29u
-        || globals.debug_mode == 37u || globals.debug_mode == 38u
-        || globals.debug_mode == 34u || globals.debug_mode == 35u
-        || globals.debug_mode == 36u || globals.debug_mode == 39u
-        || globals.debug_mode == 32u || globals.debug_mode == 33u
-        || globals.debug_mode == 50u || globals.debug_mode == 51u
-        || globals.debug_mode == 52u {
+    // These modes replace lighting with another diagnostic in fs_main, or show
+    // it without reflections (22, 24).
+    let mode = globals.debug_mode;
+    if globals.unlit_albedo != 0u || debug_hides_lights()
+        || (mode >= 4u && mode <= 9u)
+        || (mode >= 12u && mode <= 19u)
+        || mode == 22u || mode == 24u
+        || (mode >= 32u && mode <= 35u) {
         return vec4<f32>(0.0);
     }
 

@@ -3,7 +3,16 @@
 
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::components::MovabilityRegistration;
-use lights_component::{LightComponent, ReflectionCaptureComponent};
+use lights_component::{LightComponent, ReflectionCaptureComponent, TimeOfDayComponent};
+use pulsar_world_registry::{System, systems::COMPONENTS};
+
+/// Passes the time of day and stands the sun, in the editor too.
+const TIME_OF_DAY: System = System::new(
+    "pulsar.lights.time_of_day",
+    lights_component::step_time_of_day,
+)
+.after(&[COMPONENTS])
+.while_editing(|_| false);
 
 /// Everything the plugin registers for a game (and the editor).
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
@@ -15,7 +24,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
             scenery: true,
             ..ClassSpec::default()
         })
-        .class::<ReflectionCaptureComponent>(ClassSpec::default());
+        .class::<ReflectionCaptureComponent>(ClassSpec::default())
+        .class::<TimeOfDayComponent>(ClassSpec {
+            systems: &[TIME_OF_DAY],
+            ..ClassSpec::default()
+        });
 
     // ── Scene ───────────────────────────────────────────────────────────────
 

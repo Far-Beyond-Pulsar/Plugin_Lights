@@ -50,7 +50,7 @@ pub struct SunPages(Arc<Hold>);
 
 impl SunPages {
     fn new(shared: Arc<Shared>, layer: SunLayer) -> Self {
-        lock(&shared).join(layer);
+        lock(&shared).join(&shared.device, layer);
         Self(Arc::new(Hold { shared, layer }))
     }
 
@@ -176,6 +176,12 @@ impl SunPagesSlot {
         SunPages::new(shared, layer)
     }
 
+    /// The pages' resources for a reader, without holding them; none while no
+    /// filler does.
+    pub fn resources(&self) -> Option<SunPageResources> {
+        self.held().upgrade().map(|shared| shared.resources.clone())
+    }
+
     /// Puts pages a filler kept through a graph rebuild into the new graph's
     /// slot, so its other fillers find them.
     pub fn adopt(&self, pages: &SunPages) {
@@ -206,6 +212,22 @@ mod tests {
         assert_eq!(terrain.atlas(), meshes.atlas());
         assert_eq!(terrain.pages_buffer(), meshes.pages_buffer());
         assert_eq!(finest(&meshes), 0.03125);
+    }
+
+    #[test]
+    fn the_mesh_layer_comes_with_the_first_mesh_filler() {
+        let device = device();
+        let slot = SunPagesSlot::default();
+        let terrain = slot.for_terrain(&device, 0.1);
+        assert!(terrain.mesh_atlas().is_none());
+        let meshes = slot.for_meshes(&device);
+        let (atlas, _) = meshes.mesh_atlas().expect("a layer to fill");
+        assert_eq!(atlas.size(), terrain.atlas().size());
+        // Terrain's hold, handed out before, sees it too.
+        assert_eq!(terrain.mesh_atlas().map(|m| m.0), Some(atlas));
+        assert!(slot.resources().is_some_and(|r| r.mesh_atlas().is_some()));
+        drop(meshes);
+        assert!(terrain.mesh_atlas().is_none());
     }
 
     #[test]
