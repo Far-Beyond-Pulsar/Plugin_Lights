@@ -57,17 +57,22 @@ pub struct ForwardShadows {
     no_atlas: wgpu::TextureView,
     no_transmittance: wgpu::TextureView,
     sampler: wgpu::Sampler,
-    bound: Option<(Bound, wgpu::BindGroup)>,
+    bound: Option<(BoundShadows, wgpu::BindGroup)>,
 }
 
-#[derive(PartialEq)]
-struct Bound {
+/// What a frame binds of [`ForwardShadows`]: a bind group holding it is
+/// current while this compares equal.
+#[derive(Clone, PartialEq)]
+pub struct BoundShadows {
+    config: wgpu::Buffer,
     matrices: wgpu::Buffer,
     textures: [wgpu::TextureView; 3],
     sampler: wgpu::Sampler,
 }
 
 impl ForwardShadows {
+    /// Bindings of the group, from 0.
+    pub const BINDINGS: u32 = 6;
     /// Storage buffers the group adds to a fragment stage.
     pub const STORAGE_BUFFERS: u32 = 1;
     /// Sampled textures the group adds to a fragment stage.
@@ -84,7 +89,8 @@ impl ForwardShadows {
                 >= sampled_textures + Self::SAMPLED_TEXTURES
     }
 
-    pub fn new(device: &wgpu::Device, quality: ShadowQuality) -> Self {
+    /// The group's layout entries, for the fragment stage.
+    pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; Self::BINDINGS as usize] {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -102,25 +108,29 @@ impl ForwardShadows {
             multisampled: false,
         };
         let depth = texture(wgpu::TextureSampleType::Depth);
+        [
+            entry(0, buffer(wgpu::BufferBindingType::Uniform)),
+            entry(
+                1,
+                buffer(wgpu::BufferBindingType::Storage { read_only: true }),
+            ),
+            entry(2, depth),
+            entry(3, depth),
+            entry(
+                4,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+            ),
+            entry(
+                5,
+                texture(wgpu::TextureSampleType::Float { filterable: true }),
+            ),
+        ]
+    }
+
+    pub fn new(device: &wgpu::Device, quality: ShadowQuality) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Forward shadows BGL"),
-            entries: &[
-                entry(0, buffer(wgpu::BufferBindingType::Uniform)),
-                entry(
-                    1,
-                    buffer(wgpu::BufferBindingType::Storage { read_only: true }),
-                ),
-                entry(2, depth),
-                entry(3, depth),
-                entry(
-                    4,
-                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                ),
-                entry(
-                    5,
-                    texture(wgpu::TextureSampleType::Float { filterable: true }),
-                ),
-            ],
+            entries: &Self::layout_entries(),
         });
         let config = wgpu::util::DeviceExt::create_buffer_init(
             device,
@@ -195,17 +205,13 @@ impl ForwardShadows {
         }
     }
 
-    /// The group for this frame's shadow views, rebuilt when what they publish
-    /// changes.
-    pub fn bind_group(
-        &mut self,
-        ctx: &PassContext,
-        ports: &ForwardShadowPorts,
-    ) -> &wgpu::BindGroup {
+    /// What this frame binds.
+    pub fn bound(&self, ctx: &PassContext, ports: &ForwardShadowPorts) -> BoundShadows {
         let view =
             |port, absent: &wgpu::TextureView| ctx.try_view(port).unwrap_or_else(|| absent.clone());
         let sampler = ctx.try_value(ports.sampler);
-        let bound = Bound {
+        BoundShadows {
+            config: self.config.clone(),
             matrices: ctx
                 .try_buffer(ports.matrices)
                 .unwrap_or_else(|| self.no_matrices.clone()),
@@ -215,35 +221,41 @@ impl ForwardShadows {
                 view(ports.transmittance, &self.no_transmittance),
             ],
             sampler: sampler.as_deref().unwrap_or(&self.sampler).clone(),
-        };
+        }
+    }
+
+    /// The group for this frame's shadow views, rebuilt when what they publish
+    /// changes.
+    pub fn bind_group(
+        &mut self,
+        ctx: &PassContext,
+        ports: &ForwardShadowPorts,
+    ) -> &wgpu::BindGroup {
+        let bound = self.bound(ctx, ports);
         if self.bound.as_ref().is_none_or(|(last, _)| *last != bound) {
-            let texture = |binding, at: usize| wgpu::BindGroupEntry {
-                binding,
-                resource: wgpu::BindingResource::TextureView(&bound.textures[at]),
-            };
             let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Forward shadows BG"),
                 layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.config.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: bound.matrices.as_entire_binding(),
-                    },
-                    texture(2, 0),
-                    texture(3, 1),
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Sampler(&bound.sampler),
-                    },
-                    texture(5, 2),
-                ],
+                entries: &bound.entries(),
             });
             self.bound = Some((bound, group));
         }
         &self.bound.as_ref().expect("just bound").1
+    }
+}
+
+impl BoundShadows {
+    /// The bind group entries.
+    pub fn entries(&self) -> [wgpu::BindGroupEntry<'_>; ForwardShadows::BINDINGS as usize] {
+        let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+        let texture = |at: usize| wgpu::BindingResource::TextureView(&self.textures[at]);
+        [
+            entry(0, self.config.as_entire_binding()),
+            entry(1, self.matrices.as_entire_binding()),
+            entry(2, texture(0)),
+            entry(3, texture(1)),
+            entry(4, wgpu::BindingResource::Sampler(&self.sampler)),
+            entry(5, texture(2)),
+        ]
     }
 }

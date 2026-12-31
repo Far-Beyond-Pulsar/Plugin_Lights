@@ -27,7 +27,8 @@
 //!   sampled: `light_sample_evaluate`, `light_shape_pdf`),
 //!   [`LIGHT_LTC_SNIPPET`] (`//!use light_ltc`, its closed form),
 //!   [`LIGHT_FORWARD_SNIPPET`] (`//!use light_forward`, the forward light
-//!   function), [`LIGHT_RAY_SNIPPET`] (`//!use light_rays`, the shadow ray
+//!   function; an opaque forward drawer takes all its light from
+//!   [`ForwardLighting`], `forward_light`), [`LIGHT_RAY_SNIPPET`] (`//!use light_rays`, the shadow ray
 //!   toward a light), [`SHADOW_ATLAS_SNIPPET`] (`//!use shadow_atlas`),
 //!   [`SHADOW_LOOKUP_SNIPPET`] (`//!use shadow_lookup`),
 //!   [`CONTACT_SHADOW_SNIPPET`] (`//!use contact_shadow`) and
@@ -129,6 +130,10 @@ pub mod host_rows;
 mod forward_lamps;
 #[cfg(feature = "gpu")]
 pub use forward_lamps::{BoundLamps, ForwardLampModel, ForwardLampPorts, ForwardLamps};
+#[cfg(feature = "gpu")]
+mod forward_lighting;
+#[cfg(feature = "gpu")]
+pub use forward_lighting::{ForwardLightPorts, ForwardLighting, FragmentRoom, FORWARD_LIGHT_GROUP};
 #[cfg(feature = "gpu")]
 mod forward_shadows;
 #[cfg(feature = "gpu")]
