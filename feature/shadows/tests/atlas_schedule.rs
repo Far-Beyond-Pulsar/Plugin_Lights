@@ -143,7 +143,7 @@ fn light(light_type: u32, faces: usize, first: usize) -> ShadowResident {
 impl Atlas {
     /// `None`, with the reason printed, where the test cannot run.
     fn new(lights: &[ShadowResident]) -> Option<Self> {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             eprintln!("skipping: no GPU adapter available");
             return None;
