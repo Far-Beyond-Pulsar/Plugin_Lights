@@ -1249,12 +1249,6 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
     // at half): premultiplied rgb and coverage.
     let uv = in.clip_pos.xy / vec2<f32>(textureDimensions(gbuf_depth));
     let ssr_hit = indirect_specular_at(specular_layer_0, uv);
-    if globals.debug_mode == 30u {
-        return vec4<f32>(vec3<f32>(ssr_hit.a), 1.0);
-    }
-    if globals.debug_mode == 31u {
-        return vec4<f32>(ssr_hit.rgb, 1.0);
-    }
 
     // These modes replace lighting with another diagnostic in fs_main, or show
     // it without reflections (22, 24).
@@ -1364,6 +1358,14 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
             coat_light += surface_sky(from_camera, coat_r, bands, ambient, content_space == 0u) * reached.share;
         }
         coat_extra = coat_light * bsdf_layers_albedo(layered, cos_coat) * occlusion.visibility;
+    }
+
+    // Temporary diagnosis for Plugin_GI#62 (not for merging).
+    if globals.debug_mode == 30u {
+        return vec4<f32>(lobe.r, occlusion.visibility, indirect_specular_occlusion(occlusion, R_host, roughness), 1.0);
+    }
+    if globals.debug_mode == 31u {
+        return vec4<f32>(contribution.g, orm_r.r, F0.r, roughness);
     }
 
     var added = vec3<f32>(0.0);
