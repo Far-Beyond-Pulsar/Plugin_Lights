@@ -19,6 +19,7 @@ use helio_core::{
     Demands, PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
 use helio_feature_api::ExtensionPoint;
+use helio_frame_api::surface_route::SurfaceRoute;
 use helio_frame_api::{color, gbuffer};
 use helio_light_api::{ForwardLightPorts, ForwardLighting, FragmentRoom, FORWARD_LIGHT_GROUP};
 
@@ -68,6 +69,9 @@ pub struct ForwardResolvePass {
     layout: wgpu::BindGroupLayout,
     pipeline: DeferredRender,
     group: Option<(wgpu::Buffer, [wgpu::TextureView; 7], wgpu::BindGroup)>,
+    /// What brings it into the frame, and what of that the log has named.
+    route: Option<SurfaceRoute>,
+    named: Vec<&'static str>,
 }
 
 impl ForwardResolvePass {
@@ -154,7 +158,40 @@ impl ForwardResolvePass {
             layout,
             pipeline,
             group: None,
+            route: None,
+            named: Vec::new(),
         }
+    }
+
+    /// Says in the log what `route` brings through the G-buffer.
+    pub fn with_route(mut self, route: Option<SurfaceRoute>) -> Self {
+        self.route = route;
+        self
+    }
+
+    /// Each pass is named once, when it first draws.
+    fn name_new(&mut self) {
+        let Some(route) = &self.route else {
+            return;
+        };
+        let (names, every_surface) = route.through_gbuffer();
+        let new: Vec<_> = names
+            .into_iter()
+            .filter(|name| !self.named.contains(name))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        log::info!(
+            "Forward: {} through the G-buffer because of {}",
+            if every_surface {
+                "every surface goes"
+            } else {
+                "only what they draw goes"
+            },
+            new.join(", "),
+        );
+        self.named.extend(new);
     }
 }
 
@@ -206,6 +243,7 @@ impl RenderPass for ForwardResolvePass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        self.name_new();
         self.light.prepare(ctx, &self.io.light);
         Ok(())
     }

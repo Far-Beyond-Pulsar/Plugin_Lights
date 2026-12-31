@@ -7,6 +7,7 @@ use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::lighting::{
     model, InputsOrder, LightingModel, RegisterLightingModel, Shading, SpecularLayers,
 };
+use helio_frame_api::surface_route::SurfaceRoute;
 use helio_frame_api::{FrameNode, Slot};
 
 use crate::forward_resolve::POINT;
@@ -49,7 +50,8 @@ impl Feature for LightCullFeature {
                         build.env.device,
                         build.env.scene_format(),
                         light,
-                    );
+                    )
+                    .with_route(build.env.setting::<SurfaceRoute>().cloned());
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
