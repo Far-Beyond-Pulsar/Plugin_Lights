@@ -56,7 +56,6 @@ meshes_plugin = { workspace = true }
 meshes_component = { workspace = true }
 helio-mesh-api = { workspace = true }
 helio-pass-object-batch = { workspace = true }
-helio-pass-billboard = { workspace = true }
 helio = { workspace = true }
 pulsar_class = { workspace = true }
 pulsar_events = { workspace = true }
@@ -67,14 +66,13 @@ serde_json = { workspace = true }
 glam = { workspace = true }
 bytemuck = { workspace = true }
 wgpu = { workspace = true }
-pollster = "=0.4.0"
+pollster = { workspace = true }
 tempfile = { workspace = true }
 parking_lot = { workspace = true }
 # The render graph node tests (`tests/graph_node.rs`).
 helio-core = { workspace = true }
 helio-graph-asset = { workspace = true }
 helio-presets = { workspace = true }
-helio-frame-api = { workspace = true }
 
 # Importing a model with lamps, which the editor does.
 asset_import = { workspace = true }
