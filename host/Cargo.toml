@@ -13,6 +13,8 @@ helio-pass-deferred-light = { workspace = true, features = ["host-rows"] }
 helio-pass-light-cull = { workspace = true }
 helio-pass-light-sampler = { workspace = true }
 helio-pass-light-direct = { workspace = true }
+# The denoiser the lights' signals are filtered by.
+helio-pass-denoise = { workspace = true }
 helio-pass-shadow-matrix = { workspace = true }
 pulsar_scenedb = { workspace = true }
 wgpu = { workspace = true }

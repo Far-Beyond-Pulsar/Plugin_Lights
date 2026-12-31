@@ -44,6 +44,8 @@ pub fn render_features() -> helio_feature_api::FeatureSet {
         .with(helio_pass_light_sampler::LightSamplerFeature)
         .with(helio_pass_deferred_light::DeferredLightingFeature)
         .with(helio_pass_light_direct::DirectLightFeature)
+        // What the direct pass's signals are filtered by.
+        .with(helio_pass_denoise::DenoiseFeature)
 }
 
 /// The editor's light icon.
@@ -79,7 +81,8 @@ pub fn light_icon(world: &World, object: Entity) -> Option<[f32; 2]> {
         })
 }
 
-/// The shadows' and the direct pass's settings from the project's.
+/// The shadows', the direct pass's and the denoiser's settings from the
+/// project's.
 pub fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
     config
@@ -88,5 +91,8 @@ pub fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfi
         ))
         .with_feature(helio_light_api::DirectSettings::from_settings(
             &project_settings::resolved(&helio_light_api::DIRECT),
+        ))
+        .with_feature(helio_pass_denoise::DenoiseSettings::from_settings(
+            &project_settings::resolved(&helio::helio_settings::DENOISE),
         ))
 }
