@@ -117,6 +117,15 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         create_entry: Some("environment_reflection_capture"),
     });
 
+    // A time of day is added to the object it stands the sun of.
+    p.add(EnvironmentListing {
+        origin: p.origin(),
+        class_name: "TimeOfDayComponent",
+        label: labels::time_of_day,
+        order: 42,
+        create_entry: None,
+    });
+
     // ── Starter setups ──────────────────────────────────────────────────────
 
     // A sky rig (a sky, when the project has one to add, with a sun and a moon)
