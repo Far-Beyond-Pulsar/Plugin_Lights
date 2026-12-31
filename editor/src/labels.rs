@@ -12,6 +12,10 @@ pub fn directional_light() -> String {
     rust_i18n::t!("Lights.Label.Directional").into_owned()
 }
 
+pub fn time_of_day() -> String {
+    rust_i18n::t!("Lights.Label.TimeOfDay").into_owned()
+}
+
 pub fn reflection_capture() -> String {
     rust_i18n::t!("Lights.Label.ReflectionCapture").into_owned()
 }
