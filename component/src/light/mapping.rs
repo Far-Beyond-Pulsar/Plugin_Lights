@@ -369,4 +369,83 @@ mod tests {
         assert_eq!(gpu.light_type, HelioLightType::Point as u32);
         assert_eq!(gpu.shape, [LightShape::Tube as u32 as f32, 0.05, 1.0, 0.0]);
     }
+
+    /// The axial intensity the shaders get for a light of `kind`, `outer`
+    /// degrees from a spot's axis to its edge.
+    fn intensity(kind: LightType, units: IntensityUnits, value: f32, outer: f32) -> f32 {
+        let mut light = LightComponent::default();
+        light.general.light_type = kind;
+        light.intensity.intensity = value;
+        light.intensity.intensity_units = units;
+        light.attenuation.source_radius = 0.0;
+        light.attenuation.source_length = 0.0;
+        light.attenuation.inner_cone_angle = 0.0;
+        light.attenuation.outer_cone_angle = outer;
+        light.to_gpu_mirror().to_helio_gpu_light().color_intensity[3]
+    }
+
+    fn close(what: &str, got: f32, want: f32) {
+        assert!((got / want - 1.0).abs() < 1e-3, "{what}: {got}, not {want}");
+    }
+
+    #[test]
+    fn a_spot_spreads_its_lumens_over_its_cone() {
+        let spot =
+            |lumens, outer| intensity(LightType::Spot, IntensityUnits::Lumens, lumens, outer);
+        // The solid angles by hand: 2 pi (1 - cos 60) is pi steradians, a
+        // half space is 2 pi.
+        close("60 degrees", spot(800.0, 60.0), 800.0 / PI);
+        close("90 degrees", spot(800.0, 90.0), 800.0 / (2.0 * PI));
+        // The cone's candela summed over its directions are its lumens,
+        // whatever its angle.
+        for outer in [5.0_f32, 20.0, 45.0, 75.0] {
+            let candela = f64::from(spot(800.0, outer));
+            let (edge, steps) = (f64::from(outer).to_radians(), 2000);
+            let ring = edge / f64::from(steps);
+            let lumens: f64 = (0..steps)
+                .map(|k| ((f64::from(k) + 0.5) * ring).sin() * ring)
+                .sum::<f64>()
+                * std::f64::consts::TAU
+                * candela;
+            close(&format!("{outer} degrees"), lumens as f32, 800.0);
+        }
+        // A closed cone stays finite.
+        assert!(spot(800.0, 0.0).is_finite());
+    }
+
+    #[test]
+    fn lights_of_one_flux_agree_across_types() {
+        let point = intensity(LightType::Point, IntensityUnits::Lumens, 1200.0, 45.0);
+        close("a point", point, 1200.0 / (4.0 * PI));
+        // A spot open to a half space gathers a point's light into half the
+        // directions.
+        let spot = intensity(LightType::Spot, IntensityUnits::Lumens, 1200.0, 90.0);
+        close("a half space spot", spot, 2.0 * point);
+        // Candela are the axis' own, for either and for any cone.
+        for kind in [LightType::Point, LightType::Spot] {
+            for outer in [10.0, 80.0] {
+                let candela = intensity(kind, IntensityUnits::Candelas, 95.0, outer);
+                assert_eq!(candela, 95.0, "{kind:?}, {outer} degrees");
+            }
+        }
+    }
+
+    #[test]
+    fn a_directional_light_is_lux_whatever_its_unit_says() {
+        for units in [
+            IntensityUnits::Unitless,
+            IntensityUnits::Lumens,
+            IntensityUnits::Candelas,
+            IntensityUnits::Lux,
+            IntensityUnits::Nits,
+        ] {
+            let lux = intensity(LightType::Directional, units, 10_000.0, 45.0);
+            assert_eq!(lux, 10_000.0, "{units:?}");
+        }
+        // Nothing negative or undefined reaches a shader.
+        for bad in [-1.0, f32::NAN, f32::INFINITY] {
+            let lux = intensity(LightType::Directional, IntensityUnits::Lux, bad, 45.0);
+            assert_eq!(lux, 0.0, "{bad}");
+        }
+    }
 }
