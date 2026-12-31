@@ -99,8 +99,8 @@ struct DeferredGlobals {
     reflection_capture_count: u32,
     /// 0 on targets where `helio_core::REFLECTIONS_SUPPORTED` is false. Makes
     /// the shader skip the reflection-capture cube array along with the SSR and
-    /// planar composites, so no reflection path contributes to indirect
-    /// specular. Direct light and ambient are unaffected.
+    /// planar composites. Highlights still reflect the atmosphere's sky and the
+    /// bounced light.
     enable_reflections: u32,
     /// 0 disables the environment-cubemap indirect specular term specifically.
     ///

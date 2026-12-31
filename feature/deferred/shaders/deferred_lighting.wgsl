@@ -54,9 +54,9 @@ struct Globals {
     // entirely and falls through to the skylight cubemap (layer 0).
     reflection_capture_count: u32,
     // 0 where the target does not support reflections (Apple platforms). The
-    // cube array, SSR and planar composites are all skipped, leaving indirect
-    // specular at zero — direct light and ambient still apply. SsrPass
-    // and PlanarReflectionPass are not in the graph at all on those targets.
+    // cube array, SSR and planar composites are all skipped; highlights still
+    // reflect the atmosphere's sky and the bounced light, which need no cube.
+    // SsrPass and PlanarReflectionPass are not in the graph at all there.
     enable_reflections: u32,
     // 0 disables the environment-cubemap indirect specular term specifically.
     // The cubemap is the base reflection layer; SSR and planar only composite
@@ -421,13 +421,10 @@ fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f
     var accum   = vec3<f32>(0.0);
     var accum_a = 0.0;
 
-    // Reflections compiled out for this target: no capture blend, and no
-    // skylight fallback either — the skylight is layer 0 of the same cube array.
-    if globals.enable_reflections == 0u {
-        return accum;
-    }
-
-    let count = min(globals.reflection_capture_count, 64u);
+    // A target that cannot read the cube array has neither the captures nor the
+    // skylight cube, its layer 0: the atmosphere's own sky stands in below.
+    let has_cubes = globals.enable_reflections != 0u;
+    let count = select(0u, min(globals.reflection_capture_count, 64u), has_cubes);
     for (var i = 0u; i < count; i = i + 1u) {
         if accum_a >= 0.999 {
             break;
@@ -463,7 +460,7 @@ fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f
         let reached = surface_sky_share(from_camera, N, bands, ambient, under_sky, bounced);
         var sky = vec3<f32>(0.0);
         if reached.share > 0.0 {
-            sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
+            if has_cubes { sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb; }
             if !any(sky > vec3<f32>(0.0)) && sky_frame.planet.w > 0.5 {
                 // No skylight cube: the atmosphere's own sky about R.
                 sky = surface_sky(from_camera, R, bands, ambient, under_sky);
@@ -804,10 +801,20 @@ fn is_listed_light(light_idx: u32) -> bool {
     return false;
 }
 
+// What a directional light's rays let reach the surface (`arrives`), less its
+// contact shadow: the march sees what no ray tests (grass on the ground). A thin
+// surface that lets light through (a leaf, a blade) takes none: the march meets
+// the leaf itself, which its rays pass, and shadows it with its own depth.
+fn with_traced_contact(light: GpuLight, g: DeferredGeometry, arrives: vec3<f32>) -> vec3<f32> {
+    if g.two_sided || all(arrives <= vec3<f32>(0.0)) || !light_traces_shadows(light) { return arrives; }
+    return min(arrives, vec3<f32>(contact_visibility(light, g.world_pos, g.N_plane)));
+}
+
 // The budgeted infinite lights' analytic terms, each times its traced
 // visibility (`sun_visibility` for the sky's sun, else its layer of
 // `directional_visibility`). `march_contact`: the closed form's screen-space
-// contact shadows as well, the only shadow of blades no ray tests.
+// contact shadows as well (`with_traced_contact`), the only shadow of blades no
+// ray tests.
 fn listed_infinite_lights(
     g: DeferredGeometry,
     pix: vec2<i32>,
@@ -840,9 +847,7 @@ fn listed_infinite_lights(
             var term = sun_visibility_at(light_idx, sun_seen);
             if term.a <= 0.5 { term = textureLoad(directional_visibility, vis_pix, i32(layer), 0); }
             if term.a > 0.5 { arrives = saturate(term.rgb); }
-            if march_contact && any(arrives > vec3<f32>(0.0)) && light_traces_shadows(light) {
-                arrives = min(arrives, vec3<f32>(contact_visibility(light, g.world_pos, select(g.N_plane, -g.N_plane, back))));
-            }
+            if march_contact { arrives = with_traced_contact(light, g, arrives); }
         }
         let incidence = light_directional_incidence(light, g.world_pos, g.eye);
         lo += bsdf_eval_prepared(lit, incidence.L) * incidence.radiance * arrives;
@@ -911,10 +916,7 @@ fn shade_deferred_light(
     let sun_term = sun_visibility_at(light_idx, sun_seen);
     let sun_is_traced = !g.remapped && light.light_type == 0u && globals.sun_traced != 0u && sun_term.a > 0.5;
     if sun_is_traced {
-        transmit = sun_term.rgb;
-        if !g.two_sided {
-            transmit = min(transmit, vec3<f32>(contact_visibility(light, g.world_pos, N_receiver)));
-        }
+        transmit = with_traced_contact(light, g, sun_term.rgb);
     } else if !g.remapped {
         sf = shadow_factor(light_idx, g.world_pos, N_receiver, clip_xy, globals.frame);
     } else if g.content_space == 0u && light.light_type != 0u {
