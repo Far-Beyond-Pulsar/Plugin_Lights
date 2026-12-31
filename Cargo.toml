@@ -67,7 +67,7 @@ serde_json = { workspace = true }
 glam = { workspace = true }
 bytemuck = { workspace = true }
 wgpu = { workspace = true }
-pollster = "=0.4.0"
+pollster = { workspace = true }
 tempfile = { workspace = true }
 parking_lot = { workspace = true }
 # The render graph node tests (`tests/graph_node.rs`).
