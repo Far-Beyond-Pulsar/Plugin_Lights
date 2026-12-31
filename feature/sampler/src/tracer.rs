@@ -348,7 +348,7 @@ pub struct LightRayPass {
 }
 
 impl LightRayPass {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
