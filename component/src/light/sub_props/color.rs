@@ -9,18 +9,17 @@ pub struct ColorLightProps {
     #[property(category = "Color", replicated)]
     #[gpu]
     pub color: [f32; 4],
+    /// Tint `color` by the light of a body as hot as `temperature_kelvin`.
     #[property(category = "Color")]
     pub use_temperature: bool,
+    /// A candle is 1900, a warm bulb 2700, noon daylight about 5500 and a blue sky
+    /// 10000 and up. The brightness stays what the intensity says.
     #[property(min = 1000.0, max = 20000.0, step = 50.0, category = "Color")]
     pub temperature_kelvin: f32,
+    /// Toward green (-1) or magenta (1) of the temperature's own colour. Read with
+    /// `use_temperature`.
     #[property(min = -1.0, max = 1.0, step = 0.01, category = "Color")]
     pub temperature_tint: f32,
-    #[property(min = 0.0, max = 5.0, step = 0.01, category = "Color")]
-    pub color_saturation: f32,
-    #[property(min = 0.0, max = 5.0, step = 0.01, category = "Color")]
-    pub color_contrast: f32,
-    #[property(category = "Color")]
-    pub use_physical_light_color: bool,
 }
 
 impl Default for ColorLightProps {
@@ -30,9 +29,6 @@ impl Default for ColorLightProps {
             use_temperature: false,
             temperature_kelvin: 6500.0,
             temperature_tint: 0.0,
-            color_saturation: 1.0,
-            color_contrast: 1.0,
-            use_physical_light_color: true,
         }
     }
 }
@@ -57,18 +53,6 @@ impl ColorLightProps {
         }
         if let Some(v) = obj.get("temperature_tint").and_then(|v| v.as_f64()) {
             self.temperature_tint = v as f32;
-        }
-        if let Some(v) = obj.get("color_saturation").and_then(|v| v.as_f64()) {
-            self.color_saturation = v as f32;
-        }
-        if let Some(v) = obj.get("color_contrast").and_then(|v| v.as_f64()) {
-            self.color_contrast = v as f32;
-        }
-        if let Some(v) = obj
-            .get("use_physical_light_color")
-            .and_then(|v| v.as_bool())
-        {
-            self.use_physical_light_color = v;
         }
     }
 }

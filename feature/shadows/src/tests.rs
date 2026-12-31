@@ -28,6 +28,7 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::lighting::sky::SKY_RADIANCE_SNIPPET,
     helio_frame_api::lighting::sun_transmittance::SNIPPET,
     helio_light_api::SUN_OCCLUSION_SNIPPET,
+    helio_light_api::SUN_OCCLUSION_REQUESTS_SNIPPET,
     helio_light_api::LIGHT_LIST_SNIPPET,
     helio_light_api::LIGHT_ZBINS_SNIPPET,
     helio_light_api::SHADOW_ATLAS_SNIPPET,

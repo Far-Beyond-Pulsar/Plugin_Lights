@@ -4,8 +4,6 @@ mod color;
 mod emitter_disk;
 mod general;
 mod intensity;
-mod light_function;
-mod performance;
 mod shadows;
 mod volumetrics;
 
@@ -16,8 +14,5 @@ pub(super) use emitter_disk::EmitterDiskProps;
 pub use emitter_disk::EmitterDiskTexture;
 pub(super) use general::GeneralLightProps;
 pub(super) use intensity::IntensityLightProps;
-pub(super) use light_function::LightFunctionProps;
-pub use light_function::{IesProfilePath, LightFunctionMaterialPath};
-pub(super) use performance::PerformanceLightProps;
 pub(super) use shadows::ShadowLightProps;
 pub(super) use volumetrics::VolumetricLightProps;

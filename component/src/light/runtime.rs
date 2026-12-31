@@ -31,9 +31,7 @@ impl LightComponent {
             light.attenuation.apply_from_component_data(obj);
             light.shadows.apply_from_component_data(obj);
             light.volumetrics.apply_from_component_data(obj);
-            light.light_function.apply_from_component_data(obj);
             light.emitter_disk.apply_from_component_data(obj);
-            light.performance.apply_from_component_data(obj);
             light.advanced.apply_from_component_data(obj);
         }
         light
@@ -105,7 +103,7 @@ mod tests {
         let shadows = json["shadows"].as_object_mut().unwrap();
         shadows.remove("shadow_priority");
         shadows.remove("shadow_max_resolution");
-        shadows.insert("shadow_bias".into(), serde_json::json!(0.25));
+        shadows.insert("shadow_softness".into(), serde_json::json!(0.25));
         let decoded = decode_light_component(&json).unwrap();
         assert_eq!(
             decoded.shadows.shadow_priority,
@@ -115,10 +113,28 @@ mod tests {
             decoded.shadows.shadow_max_resolution,
             LightComponent::default().shadows.shadow_max_resolution
         );
-        assert_eq!(decoded.shadows.shadow_bias, 0.25);
+        assert_eq!(decoded.shadows.shadow_softness, 0.25);
         // A whole sub-group missing loads too.
         json.as_object_mut().unwrap().remove("volumetrics");
         assert!(decode_light_component(&json).is_ok());
+    }
+
+    #[test]
+    fn decodes_lights_saved_with_settings_that_are_gone() {
+        let mut json = serde_json::to_value(LightComponent::default()).unwrap();
+        json["general"]["affects_world"] = serde_json::json!(false);
+        json["attenuation"]["falloff_start"] = serde_json::json!(3.0);
+        json["intensity"]["intensity"] = serde_json::json!(77.0);
+        json["light_function"] = serde_json::json!({ "ies_profile": "lamps/a.ies" });
+        json["performance"] = serde_json::json!({ "shadow_cache_mode": "Auto" });
+        let decoded = decode_light_component(&json).unwrap();
+        assert_eq!(decoded.intensity.intensity, 77.0);
+
+        let flat = serde_json::json!({ "intensity": 5.0, "specular_scale": 2.0 });
+        assert_eq!(
+            decode_light_component(&flat).unwrap().intensity.intensity,
+            5.0
+        );
     }
 
     #[test]
