@@ -172,6 +172,11 @@ pub struct ShadowSettings {
     /// it); 0: at every distance. Nearer, the traced impostor casters (crowns, stored plants) are the canopy's
     /// shadow, so the stand-in would count it twice: the default is the impostor tracer's reach.
     pub sun_far_cover_from: f32,
+    /// Narrowest half-width, in shadow map texels, of the sun's shadow edges on
+    /// surfaces the forward phase lights ([`crate::ForwardLighting`]). They have
+    /// no traced sun, so an edge one texel wide (0.5) shows the map's texels as
+    /// steps wherever a texel covers several pixels.
+    pub forward_sun_edge_texels: f32,
 }
 
 /// What decides the primary sun's shadow.
@@ -215,6 +220,7 @@ impl Default for ShadowSettings {
             leaf_transmission_lobe: true,
             sun_far_cover: true,
             sun_far_cover_from: 1800.0,
+            forward_sun_edge_texels: 1.5,
         }
     }
 }
