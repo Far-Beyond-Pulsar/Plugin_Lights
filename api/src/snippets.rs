@@ -11,6 +11,13 @@ pub const LIGHTS_TO_SAMPLE: &str = "lights_to_sample";
 pub const LIGHT_LIST_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use light_list", "shaders/light_list.wgsl");
 
+/// The sun that the frame's sun transmittance is for (`//!use light_main_sun`,
+/// with `light_list` and the frame's `frame_sky`): `light_main_sun()`, the sky's
+/// or the brightest directional light. The reader binds `directional`
+/// ([`crate::DIRECTIONAL_LIGHTS`]) and `sky_frame`.
+pub const LIGHT_MAIN_SUN_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use light_main_sun", "shaders/light_main_sun.wgsl");
+
 /// Z-binned light list + screen-tile bitmask readers (`//!use light_zbins`):
 /// `LightZBinHeader`, `light_zbin_header`, `light_zbin_of`, `light_zbin_range`,
 /// `light_zbin_tile_word`, `light_zbin_sorted_light`, `light_zbin_remapped_light`.

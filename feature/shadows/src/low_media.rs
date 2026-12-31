@@ -62,8 +62,9 @@ pub struct LowMediaPass {
     cache: GpuCache,
 }
 
-const SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
+const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
     helio_light_api::LIGHT_LIST_SNIPPET,
+    helio_light_api::LIGHT_MAIN_SUN_SNIPPET,
     sky::SKY_SNIPPET,
     sun_transmittance::SNIPPET,
     sun_transmittance::WRITER_SNIPPET,
