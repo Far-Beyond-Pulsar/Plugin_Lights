@@ -16,39 +16,29 @@ use serde::{Deserialize, Serialize};
 pub const REFLECTION_CAPTURE_CLASS_NAME: &str = "ReflectionCaptureComponent";
 
 /// Influence-volume shape. Mirrors `helio_pass_deferred_light::ReflectionCaptureShape`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Reflectable)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Reflectable, Default)]
 pub enum ReflectionCaptureShape {
     /// Radial influence, faded over the outer 10% of `influence_radius`.
+    #[default]
     Sphere,
     /// Oriented box influence (takes its rotation from the owning object),
     /// faded over `transition_distance` from each face.
     Box,
 }
 
-impl Default for ReflectionCaptureShape {
-    fn default() -> Self {
-        Self::Sphere
-    }
-}
-
 /// How the capture's cubemap pixels are produced. Mirrors
 /// `helio_pass_deferred_light::ReflectionCaptureMobility`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Reflectable)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Reflectable, Default)]
 pub enum ReflectionCaptureMobility {
     /// Pre-filtered offline by the probe baker. The only mode that
     /// contributes anything today.
+    #[default]
     Static,
     /// Re-rendered at runtime rather than baked. **Not implemented in Helio
     /// yet** — a `Dynamic` capture is inert (never assigned a cubemap
     /// layer), see `helio_pass_deferred_light::ReflectionCaptureMobility::Dynamic`'s own doc.
     /// Exposed now for forward compatibility, not because it does anything.
     Dynamic,
-}
-
-impl Default for ReflectionCaptureMobility {
-    fn default() -> Self {
-        Self::Static
-    }
 }
 
 /// Places a reflection probe influence volume in the scene.
