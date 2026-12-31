@@ -88,7 +88,8 @@ pub struct ShadowConfig {
     pub pcss_filter_samples: u32,
     /// Delta point and spot light PCF sample count (8-16).
     pub pcf_sample_count: u32,
-    pub _pad: u32,
+    /// Narrowest half-width of the sun's filter, in shadow map texels.
+    pub sun_edge_texels: f32,
 }
 
 impl Default for ShadowConfig {
@@ -98,6 +99,9 @@ impl Default for ShadowConfig {
 }
 
 impl ShadowConfig {
+    /// The sun's edge of a reader that asks for no other: one texel wide.
+    pub const SUN_EDGE_TEXELS: f32 = 0.5;
+
     /// Create shadow configuration from a quality preset.
     pub fn from_quality(quality: ShadowQuality) -> Self {
         match quality {
@@ -105,25 +109,25 @@ impl ShadowConfig {
                 pcss_blocker_samples: 4,
                 pcss_filter_samples: 4,
                 pcf_sample_count: 8,
-                _pad: 0,
+                sun_edge_texels: Self::SUN_EDGE_TEXELS,
             },
             ShadowQuality::Medium => Self {
                 pcss_blocker_samples: 8,
                 pcss_filter_samples: 8,
                 pcf_sample_count: 12,
-                _pad: 0,
+                sun_edge_texels: Self::SUN_EDGE_TEXELS,
             },
             ShadowQuality::High => Self {
                 pcss_blocker_samples: 8,
                 pcss_filter_samples: 16,
                 pcf_sample_count: 12,
-                _pad: 0,
+                sun_edge_texels: Self::SUN_EDGE_TEXELS,
             },
             ShadowQuality::Ultra => Self {
                 pcss_blocker_samples: 16,
                 pcss_filter_samples: 32,
                 pcf_sample_count: 16,
-                _pad: 0,
+                sun_edge_texels: Self::SUN_EDGE_TEXELS,
             },
         }
     }
