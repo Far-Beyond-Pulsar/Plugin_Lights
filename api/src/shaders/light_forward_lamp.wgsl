@@ -15,7 +15,7 @@ fn light_forward_lamp(light: GpuLight, world_pos: vec3<f32>, surface: ForwardSur
         let lobes = light_ltc_lobes(light, world_pos, surface.prepared.s, surface.prepared.wo);
         return ForwardLight(lobes.body, lobes.specular);
     }
-    let eye = cameras[0].position_near.xyz;
+    let eye = cameras[helio_view].position_near.xyz;
     var incidence = light_incidence(light, world_pos, eye);
     if light.light_type == LIGHT_DIRECTIONAL {
         incidence.radiance *= sun_transmittance_towards(incidence.L, world_pos - eye);
