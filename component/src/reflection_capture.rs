@@ -88,6 +88,6 @@ impl ReflectionCaptureComponent {}
 // properties card shows the reason and issue, and attaching one logs them once.
 pulsar_world_registry::declare_unfinished_component!(
     REFLECTION_CAPTURE_CLASS_NAME,
-    "a capture contributes only with a baked cubemap, and this engine runs no probe baker",
+    "no capture changes the picture yet, Static or Dynamic: a capture needs a baked cubemap and this engine bakes none, and Dynamic updating is not built",
     "https://github.com/Far-Beyond-Pulsar/Pulsar-Native/issues/1054",
 );
