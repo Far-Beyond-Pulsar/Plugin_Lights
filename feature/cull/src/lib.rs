@@ -23,9 +23,11 @@
 
 pub mod directional;
 pub mod feature;
+pub mod forward_resolve;
 pub mod scene_rows;
 pub use directional::{DirectionalLightsDerivation, DirectionalLightsPick};
 pub use feature::LightCullFeature;
+pub use forward_resolve::{ForwardResolvePass, ForwardResolvePorts};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports, Value};

@@ -117,7 +117,7 @@ fn the_shadow_config_row() {
                 "pcf_sample_count",
                 offset_of!(ShadowConfig, pcf_sample_count),
             ),
-            ("_pad", offset_of!(ShadowConfig, _pad)),
+            ("sun_edge_texels", offset_of!(ShadowConfig, sun_edge_texels)),
         ],
     );
 }

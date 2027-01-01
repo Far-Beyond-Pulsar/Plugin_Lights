@@ -74,7 +74,9 @@ use helio_frame_api::denoise::{self, Signal, TraceBlock};
 use helio_frame_api::gbuffer::{GBufferReads, DEPTH};
 use helio_frame_api::history::{self, Need};
 use helio_frame_api::lighting::traced_specular::{self, TracedSpecular};
-use helio_frame_api::lighting::{DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS};
+use helio_frame_api::lighting::{
+    lighting_model, model, DIRECTIONAL_VISIBILITY, DIRECTIONAL_VISIBILITY_LIGHTS,
+};
 use helio_frame_api::rays::light_samples::LightBatchPorts;
 use helio_frame_api::rays::light_samples::{
     self, LightBatch, LightEvaluation, ShaderResourceCounts,
@@ -1218,8 +1220,12 @@ fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
 /// traced there when a kind's own tracer answers: that kind (terrain) draws no
 /// shadow map, so its rays are its only way into the sun's shadow. A graph
 /// whose casters are all in the shadow atlas is lit from the atlas.
+///
+/// The forward model takes nothing from here: its surfaces are lit as they are
+/// drawn, from the shadow maps, and there is no G-buffer to trace from.
 pub fn build(build: &mut NodeBuild<'_, '_>, settings: &DirectSettings) -> Result<(), String> {
     if !settings.enabled
+        || lighting_model(build.env) == Some(model::FORWARD)
         || !view_of(build.env).is_primary()
         || stream::traced_occlusion(build.env) == 0
     {
@@ -1372,7 +1378,8 @@ impl Feature for DirectLightFeature {
                  drawn through the frame's light tree, resampled, reused across frames and \
                  neighbours and traced for visibility through every kind's tracer (ReSTIR DI), \
                  written as the frame's denoiser's diffuse and specular signals. Builds nothing \
-                 where no kind samples lights or the frame has no history; the primary view only.",
+                 where no kind samples lights, the frame has no history or forward lights the surfaces; \
+                 the primary view only.",
                 |build| {
                     if !view_of(build.env).is_primary() {
                         return Ok(());
