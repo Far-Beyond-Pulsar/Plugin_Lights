@@ -235,6 +235,8 @@ pub struct ShadowAtlasPass {
 
     // Reusable scratch
     candidates: Vec<(usize, bool, bool, f32)>,
+    /// Drawn faces with nothing the CPU knows to redraw, and their scores.
+    idle: Vec<(usize, f32)>,
     clear_scratch: Vec<[u32; 4]>,
     transmittance_clear_scratch: Vec<[u32; 4]>,
 }
@@ -721,6 +723,7 @@ impl ShadowAtlasPass {
             active_spread_job: None,
             unfinished: false,
             candidates: Vec::new(),
+            idle: Vec::new(),
             clear_scratch: Vec::new(),
             transmittance_clear_scratch: Vec::new(),
         };
@@ -989,6 +992,8 @@ impl RenderPass for ShadowAtlasPass {
 
         let mut candidates = std::mem::take(&mut self.candidates);
         candidates.clear();
+        let mut idle = std::mem::take(&mut self.idle);
+        idle.clear();
         let fade_step = 1.0 / data.budget.fade_frames.max(1) as f32;
         for (slot, r) in residency.residents.iter().enumerate() {
             for (f, t) in r.tiles.iter().enumerate() {
@@ -1041,6 +1046,14 @@ impl RenderPass for ShadowAtlasPass {
                     self.recently_dirty[face] = self.recently_dirty[face].max(1);
                 }
                 if !static_dirty && self.recently_dirty[face] == 0 {
+                    // A caster spawned, moved or despawned this frame dirties
+                    // the face on the GPU, which the CPU hears of frames
+                    // later: offer its moving layer anyway, and let the dirty
+                    // word gate the clear and the draws. Without indirect
+                    // counts nothing gates them, so such a device waits.
+                    if self.supports_multi_draw_count && self.face_last_update[face] != 0 {
+                        idle.push((face, r.score));
+                    }
                     continue;
                 }
                 let age = self
@@ -1126,6 +1139,22 @@ impl RenderPass for ShadowAtlasPass {
                 mode: ShadowFaceMode::InPlace,
             });
         }
+        // Idle faces take the free visits the dirty ones left, best first. They
+        // are held: the static layer and the published matrix stay.
+        idle.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        for &(face, _) in idle
+            .iter()
+            .filter(|&&(face, _)| swap.is_none_or(|s| s.face != face))
+            .take(MAX_UNMETERED_FACES_PER_FRAME - free_visits)
+        {
+            free_visits += 1;
+            self.selected.push(ShadowFaceService {
+                face,
+                static_dirty: false,
+                mode: ShadowFaceMode::Held,
+            });
+        }
+        self.idle = idle;
         self.last_visits = (self.selected.len().saturating_sub(free_visits), free_visits);
         if let Some(began) = swap {
             self.selected.push(ShadowFaceService {
