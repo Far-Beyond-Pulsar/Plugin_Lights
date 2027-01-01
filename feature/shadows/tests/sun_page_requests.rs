@@ -20,7 +20,7 @@ const DEPTH: f32 = 0.5;
 fn device() -> (wgpu::Device, wgpu::Queue) {
     let mut descriptor = helio_core::wgpu_instance_descriptor();
     descriptor.backends = wgpu::Backends::VULKAN;
-    let instance = wgpu::Instance::new(descriptor);
+    let instance = wgpu::Instance::new(descriptor.with_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
