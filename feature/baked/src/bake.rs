@@ -221,7 +221,7 @@ pub fn run_bake_blocking(
                 BuilderJob {
                     title,
                     builder,
-                    input,
+                    input: input.into(),
                     store: store.map(|store| store as &dyn ResultStore),
                     resources: resources.clone(),
                     output,

@@ -10,14 +10,6 @@ use lights_component::live::LiveLights;
 use pulsar_settings::project::rendering::SettingsGroupRegistration;
 use pulsar_world_registry::SceneSubsystemRegistration;
 
-// The light's bakes, as Nebula runs them.
-pulsar_nebula::inventory::submit! {
-    helio_pass_baked_light::lightmap_builder(pulsar_plugins::origin!())
-}
-pulsar_nebula::inventory::submit! {
-    helio_pass_baked_light::probes_builder(pulsar_plugins::origin!())
-}
-
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // The shadow views, the light binning, the light sampler, deferred
     // lighting and the billboards, configured from the project's shadow settings.
@@ -33,6 +25,10 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         name: LiveLights::NAME,
         install: |scene| scene.register_subsystem(LiveLights),
     });
+
+    // The light's bakes, as Nebula runs them.
+    p.add(helio_pass_baked_light::lightmap_builder(p.origin()));
+    p.add(helio_pass_baked_light::probes_builder(p.origin()));
 
     // The project's `shadows` settings group.
     p.add(SettingsGroupRegistration {
