@@ -1,5 +1,5 @@
-//! Which faces `ShadowAtlasPass` visits in a frame, and what they keep: more
-//! faces than one frame visits, more static rebuilds than its budget holds, and
+//! Which faces `ShadowAtlasPass` visits in a frame, and what they keep: faces
+//! at rest, more faces than one frame visits, more static rebuilds than its budget holds, and
 //! cascade splits that change while no cascade does. The atlas and its retire
 //! pass run in a render graph on the GPU; the lights and the dirty bits that
 //! other passes write are the test's.
@@ -267,26 +267,31 @@ impl Atlas {
         target.expect("the shadow atlas").selected.to_vec()
     }
 
-    /// Draws every face once and lets the atlas come to rest.
+    /// Draws every face once and lets the atlas come to rest: no static layer
+    /// is opened any more.
     fn settle(&mut self) {
         for _ in 0..200 {
-            if self.frame().is_empty() {
+            if self.frame().iter().all(|v| v.mode == ShadowFaceMode::Held) {
                 return;
             }
         }
         panic!("the atlas never rests");
     }
 
-    /// What caster invalidation does when casters came or went: it dirties the
-    /// dynamic layer of the first `faces` faces, all their pages.
-    fn casters_changed(&self, faces: usize) {
+    /// What caster invalidation does when casters change: it dirties the
+    /// dynamic layer of `faces`, all their pages. The CPU is not told.
+    fn dirty_casters(&self, faces: std::ops::Range<usize>) {
         let queue = &self.scene.queue;
         let words = |count: usize, word: u32| -> Vec<u8> {
             bytemuck::cast_slice(&vec![word; count]).to_vec()
         };
-        queue.write_buffer(&self.dirty.face_dirty, 0, &words(faces, 1));
-        queue.write_buffer(&self.dirty.face_pages, 0, &words(faces * 2, u32::MAX));
-        self.control.notify_casters_changed();
+        let (first, count) = (faces.start as u64, faces.len());
+        queue.write_buffer(&self.dirty.face_dirty, first * 4, &words(count, 1));
+        queue.write_buffer(
+            &self.dirty.face_pages,
+            first * 8,
+            &words(count * 2, u32::MAX),
+        );
     }
 
     fn read(&self, buffer: &wgpu::Buffer, offset: u64, words: u64) -> Vec<u32> {
@@ -312,6 +317,24 @@ impl Atlas {
     }
 }
 
+/// A caster that moves into a face while the others rest is drawn in the same
+/// frame: a face with nothing the CPU knows of is visited all the same, and its
+/// dirty words pick what is drawn.
+#[test]
+fn a_face_at_rest_draws_a_caster_in_the_frame_it_is_dirtied() {
+    let Some(mut atlas) = Atlas::new(&[light(1, 6, 0), light(1, 6, 6)]) else {
+        return;
+    };
+    atlas.settle();
+    atlas.dirty_casters(8..9);
+    let visits = atlas.frame();
+    assert_eq!(visits.len(), 12);
+    assert!(visits
+        .iter()
+        .all(|v| v.mode == ShadowFaceMode::Held && !v.static_dirty));
+    assert_eq!(atlas.read(&atlas.dirty.face_dirty, 8 * 4, 1), [0]);
+}
+
 /// One frame visits no more faces than it may; the rest are visited once their
 /// bits are read back, ahead of those already drawn.
 #[test]
@@ -320,7 +343,7 @@ fn faces_beyond_a_frames_visits_wait_for_their_dirty_bits() {
         return;
     };
     atlas.settle();
-    atlas.casters_changed(FACES);
+    atlas.dirty_casters(0..FACES);
     let visits = atlas.frame();
     assert_eq!(visits.len(), FREE_VISITS);
     assert!(visits.iter().all(|v| v.mode == ShadowFaceMode::Held));
@@ -346,24 +369,25 @@ fn a_face_waiting_for_its_static_rebuild_draws_its_movable_casters() {
         return;
     };
     // Nothing is drawn over a static layer that was never drawn.
-    atlas.casters_changed(FACES);
+    atlas.dirty_casters(0..FACES);
     let visits = atlas.frame();
     assert!(visits.iter().all(|v| v.mode == ShadowFaceMode::InPlace));
     atlas.settle();
 
-    // Without a change among the movable casters a waiting face costs no visit.
     atlas.control.set_static_generation(1);
-    let rebuilt = atlas.frame();
-    assert!(!rebuilt.is_empty() && rebuilt.len() < FACES);
-    assert!(rebuilt.iter().all(|v| v.mode == ShadowFaceMode::InPlace));
-    let per_frame = rebuilt.len();
+    let per_frame = atlas
+        .frame()
+        .iter()
+        .filter(|v| v.mode == ShadowFaceMode::InPlace)
+        .count();
+    assert!(per_frame > 0 && per_frame < FACES);
     atlas.settle();
 
     let mut turns = BTreeSet::new();
     let frames = FACES.div_ceil(per_frame);
     for frame in 0..frames {
         atlas.control.set_static_generation(2 + frame as u64);
-        atlas.casters_changed(FACES);
+        atlas.dirty_casters(0..FACES);
         let visits = atlas.frame();
         let (rebuilt, held): (Vec<&ShadowFaceService>, Vec<&ShadowFaceService>) = visits
             .iter()
@@ -402,9 +426,7 @@ fn cascade_splits_that_change_alone_are_published() {
     }
     assert_eq!(atlas.read(&atlas.published, row, 4), splits);
     assert!(
-        visits
-            .iter()
-            .all(|v| v.face == 0 && v.mode == ShadowFaceMode::Held),
+        visits.iter().all(|v| v.mode == ShadowFaceMode::Held),
         "{visits:?}"
     );
     assert_eq!(atlas.read(&atlas.dirty.face_dirty, 4 * 4, 1), [0]);

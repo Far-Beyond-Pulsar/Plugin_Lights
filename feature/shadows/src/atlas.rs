@@ -51,8 +51,8 @@ fn spread_slices(triangles: u64, limit: u64) -> u32 {
 /// be dirty take the frame's slots and budget before those that may be clean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Need {
-    /// Casters came or went somewhere: only the GPU knows whether here.
-    Swept,
+    /// The CPU knows of nothing: only the GPU knows whether a caster changed here.
+    Idle,
     /// It was dirty a few frames ago.
     Lingering,
     /// The CPU knows it to be dirty, or it is a cascade following the camera.
@@ -69,20 +69,21 @@ struct FaceState {
     /// The dirty bits last read back.
     pending_bits: u32,
     lingering: bool,
-    /// Casters came or went this frame.
-    swept: bool,
+    /// It has a drawn map and the GPU gates its draws, so a visit costs no
+    /// more than a look at its dirty words.
+    idle: bool,
 }
 
 impl FaceState {
     /// `None`: the face is not visited.
     fn need(&self) -> Option<Need> {
-        let visited = self.lingering || self.swept;
+        let visited = self.lingering || self.idle;
         if self.static_dirty || self.cascade_live || (visited && self.pending_bits != 0) {
             Some(Need::Dirty)
         } else if self.lingering {
             Some(Need::Lingering)
         } else {
-            self.swept.then_some(Need::Swept)
+            self.idle.then_some(Need::Idle)
         }
     }
 
@@ -301,10 +302,21 @@ pub struct ShadowAtlasPass {
     pub(crate) has_transmissive: bool,
     active_spread_job: Option<ShadowSpreadJob>,
 
+    /// Whether the last frame left a face redraw or a fade to finish
+    /// (`needs_frame`).
+    unfinished: bool,
+
     // Reusable scratch
     candidates: Vec<Candidate>,
     clear_scratch: Vec<[u32; 4]>,
     transmittance_clear_scratch: Vec<[u32; 4]>,
+}
+
+/// Whether a face still needs frames: its static depth is stale (waiting for
+/// the budget or a spread redraw, or drawn now and retired next frame, after
+/// which its fade starts), or its fade is under way.
+fn face_unfinished(static_dirty: bool, strength: f32, target: f32) -> bool {
+    static_dirty || strength != target
 }
 
 /// The retire pass's pins: ordering after the atlas's targets and views.
@@ -781,7 +793,9 @@ impl ShadowAtlasPass {
             static_jobs: 0,
             has_transmissive: false,
             active_spread_job: None,
+            unfinished: false,
             candidates: Vec::new(),
+            idle: Vec::new(),
             clear_scratch: Vec::new(),
             transmittance_clear_scratch: Vec::new(),
         };
@@ -888,6 +902,13 @@ impl RenderPass for ShadowAtlasPass {
         "ShadowAtlas"
     }
 
+    /// The update budget and a spread redraw leave faces for later frames,
+    /// and a new map fades in over several: a still view must draw until
+    /// they are done.
+    fn needs_frame(&self) -> bool {
+        self.unfinished
+    }
+
     fn declare_frame_demands(&mut self, _ctx: &PrepareContext, demands: &mut Demands<'_>) {
         if self.has_transmissive {
             demands.demand(self.io.sun_maps);
@@ -977,6 +998,7 @@ impl RenderPass for ShadowAtlasPass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         helio_core::cpu_scope!("ShadowAtlas: execute");
         self.work.set(0, 0);
+        self.unfinished = false;
         self.last_visits = (0, 0);
         self.selected.clear();
         self.static_work = false;
@@ -1045,11 +1067,6 @@ impl RenderPass for ShadowAtlasPass {
 
         let mut candidates = std::mem::take(&mut self.candidates);
         candidates.clear();
-        // A caster that came or went shows in the same frame: every face is
-        // visited, and the GPU's bits pick the ones that are drawn. Without a GPU
-        // draw count the draws take the late count, which does not have the change
-        // yet: the faces wait for their bits there.
-        let swept = hints.casters_changed && self.supports_multi_draw_count;
         let fade_step = 1.0 / data.budget.fade_frames.max(1) as f32;
         for (slot, r) in residency.residents.iter().enumerate() {
             for (f, t) in r.tiles.iter().enumerate() {
@@ -1084,6 +1101,7 @@ impl RenderPass for ShadowAtlasPass {
                 let static_dirty = changed
                     || self.face_static_gen[face] != hints.static_generation
                     || self.material_refresh.due(face, self.schedule_frame);
+                self.unfinished |= face_unfinished(static_dirty, self.face_strength[face], target);
                 let tris = hints.triangles.get(face).copied().unwrap_or(0);
                 let cached = !changed && self.face_last_update[face] != 0;
                 let spread = cached && r.flags & 16 == 0 && spread_slices(tris, limit) > 1;
@@ -1102,26 +1120,40 @@ impl RenderPass for ShadowAtlasPass {
                 // cascade 0 publishes them, so it is visited for that row's bits too.
                 let splits_changed =
                     r.light_type == 0 && f == 0 && self.recently_dirty[face + 4] > 0;
+                // A caster that spawned, moved or despawned this frame dirties
+                // the faces that see it on the GPU, which the CPU hears of
+                // frames later. So every drawn face is visited every frame, and
+                // the dirty words pick what is cleared and drawn. Without a GPU
+                // draw count nothing gates the draws, and a face waits for its
+                // words there.
+                let gated = self.supports_multi_draw_count && self.face_last_update[face] != 0;
                 let state = FaceState {
                     static_dirty,
                     cascade_live: directional_cascade_live,
                     pending_bits: self.pending_bits[face],
                     lingering: self.recently_dirty[face] > 0 || splits_changed,
-                    swept,
+                    idle: gated,
                 };
                 let Some(need) = state.need() else {
                     continue;
                 };
+                // Idle faces go by score alone: when not all fit, the ones that
+                // matter most are looked at every frame, and the others wait
+                // for their dirty words.
                 let age = self
                     .schedule_frame
                     .saturating_sub(self.face_last_update[face]) as f32;
-                let urgency = if changed { 1.0e6 } else { r.score + age * 0.01 };
+                let urgency = match need {
+                    _ if changed => 1.0e6,
+                    Need::Idle => r.score,
+                    _ => r.score + age * 0.01,
+                };
                 candidates.push(Candidate {
                     face,
                     static_dirty,
                     opens_static: state.opens_static(),
                     spread,
-                    holds: cached && self.supports_multi_draw_count && (state.lingering || swept),
+                    holds: cached && (state.idle || state.lingering),
                     need,
                     urgency,
                 });
@@ -1196,7 +1228,12 @@ impl RenderPass for ShadowAtlasPass {
                 if updates + layers > data.budget.updates_per_frame
                     || texels + cost > data.budget.update_texels_per_frame
                 {
-                    if holds && free_visits < MAX_UNMETERED_FACES_PER_FRAME {
+                    // Without a GPU draw count the held draws are not
+                    // gated, and the budget is what bounds them.
+                    if holds
+                        && self.supports_multi_draw_count
+                        && free_visits < MAX_UNMETERED_FACES_PER_FRAME
+                    {
                         free_visits += 1;
                         self.face_deferred[face] = self.schedule_frame;
                         self.selected.push(held);
@@ -1473,6 +1510,8 @@ impl RenderPass for ShadowAtlasPass {
                 .extend_from_slice(&data.per_caster_dirty_gen);
         }
 
+        // A spread redraw moves one slice a frame.
+        self.unfinished |= self.spread_active.is_some();
         self.work.set(updates, texels);
         Ok(())
     }
@@ -1669,6 +1708,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_face_keeps_frames_coming_until_it_is_drawn_and_faded_in() {
+        // Skipped by the budget, or drawn and not yet retired.
+        assert!(face_unfinished(true, 0.0, 0.0));
+        // Fading in.
+        assert!(face_unfinished(false, 0.5, 1.0));
+        // Drawn and at its strength: nothing more to draw.
+        assert!(!face_unfinished(false, 1.0, 1.0));
+    }
+
+    #[test]
     fn spread_slices_follow_the_budget() {
         assert_eq!(spread_slices(1000, 0), 1);
         assert_eq!(spread_slices(0, 100), 1);
@@ -1691,8 +1740,8 @@ mod tests {
 
     #[test]
     fn a_face_opens_its_static_layer_only_when_the_cpu_knows_to() {
-        let swept = FaceState {
-            swept: true,
+        let idle = FaceState {
+            idle: true,
             ..Default::default()
         };
         let lingering = FaceState {
@@ -1700,10 +1749,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(FaceState::default().need(), None);
-        assert_eq!(swept.need(), Some(Need::Swept));
+        assert_eq!(idle.need(), Some(Need::Idle));
         assert_eq!(lingering.need(), Some(Need::Lingering));
-        assert!(!swept.opens_static() && !lingering.opens_static());
-        for visited in [swept, lingering] {
+        assert!(!idle.opens_static() && !lingering.opens_static());
+        for visited in [idle, lingering] {
             let moved_caster = FaceState {
                 pending_bits: 1,
                 ..visited
@@ -1733,13 +1782,13 @@ mod tests {
 
     #[test]
     fn dirty_faces_come_before_clean_ones_however_urgent() {
-        let swept = FaceState {
-            swept: true,
+        let idle = FaceState {
+            idle: true,
             ..Default::default()
         };
         let lingering = FaceState {
             lingering: true,
-            ..swept
+            ..idle
         };
         let dirty = FaceState {
             pending_bits: 1,
@@ -1748,7 +1797,7 @@ mod tests {
         // More clean faces than there are slots, all of them more urgent.
         let clean = MAX_UNMETERED_FACES_PER_FRAME + 10;
         let mut candidates: Vec<_> = (0..clean)
-            .map(|face| candidate(face, swept, 100.0 + face as f32))
+            .map(|face| candidate(face, idle, 100.0 + face as f32))
             .collect();
         candidates.push(candidate(clean, lingering, 2.0));
         candidates.push(candidate(clean + 1, dirty, 0.5));

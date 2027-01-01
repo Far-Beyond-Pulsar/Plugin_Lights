@@ -44,6 +44,7 @@ pub fn render_features() -> helio_feature_api::FeatureSet {
         .with(helio_pass_light_sampler::LightSamplerFeature)
         .with(helio_pass_deferred_light::DeferredLightingFeature)
         .with(helio_pass_light_direct::DirectLightFeature)
+        .with(helio_pass_baked_light::BakedLightingFeature)
 }
 
 /// The editor's light icon.
