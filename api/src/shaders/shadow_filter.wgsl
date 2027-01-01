@@ -13,7 +13,7 @@ struct ShadowConfig {
     pcss_blocker_samples: u32, // PCSS blocker search taps (4/8/8/16)
     pcss_filter_samples:  u32, // PCSS penumbra filter taps (4/8/16/32)
     pcf_sample_count:     u32, // Delta local-light PCF taps (8/12/12/16)
-    _pad:                 u32,
+    sun_edge_texels:      f32, // Narrowest half-width of the sun's filter
 }
 
 // What a shadow lookup reads of a light, from whichever row the reader holds.
@@ -47,7 +47,7 @@ fn shadow_rotation_hash(p: vec2<f32>) -> f32 {
 const SHADOW_PENUMBRA_MAX_TEXELS: f32 = 24.0;
 // Steepest receiver plane slope followed in orthographic depth-slope bias.
 const SUN_PENUMBRA_MAX_SLOPE: f32 = 8.0;
-// Minimum filter half-width in texels (bilinear comparison already spans 1 texel).
+// Minimum filter half-width of a local light in texels (bilinear comparison already spans 1 texel).
 const SHADOW_EDGE_TEXELS: f32 = 0.5;
 
 // Metres along the axis of a perspective face from its light to the depth
@@ -178,7 +178,7 @@ fn sample_cascade_shadow_sun(layer: u32, world_pos: vec3<f32>, N: vec3<f32>, fra
     let theta = shadow_rotation_hash(frag_coord) * 6.28318530718;
 
     let reach = SHADOW_PENUMBRA_MAX_TEXELS / resolution;
-    let base = SHADOW_EDGE_TEXELS / resolution;
+    let base = shadow_config.sun_edge_texels / resolution;
 
     let search = clamp(penumbra * (face.depth / depth_per_metre) * uv_per_metre, base, reach);
     var blocker_sum = 0.0;

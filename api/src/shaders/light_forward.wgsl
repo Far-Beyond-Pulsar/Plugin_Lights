@@ -50,8 +50,22 @@ struct ForwardSurface {
 fn light_forward_surface(N: vec3<f32>, V: vec3<f32>, F0: vec3<f32>, albedo: vec3<f32>, roughness: f32, metallic: f32) -> ForwardSurface {
     var surface = surface_data(albedo, N, roughness, metallic, vec3<f32>(0.0));
     surface.specular_f0 = F0;
-    let prepared = bsdf_prepare(surface, V);
+    return light_forward_prepare(surface, V, N);
+}
+
+// The same of a whole surface, with its layers and what it lets through, drawn
+// on a face of normal `face` (which a clear coat follows).
+fn light_forward_prepare(surface: SurfaceData, V: vec3<f32>, face: vec3<f32>) -> ForwardSurface {
+    let prepared = bsdf_prepare_on(surface, V, face);
     return ForwardSurface(prepared, bsdf_body_reflectance(prepared) / BSDF_PI);
+}
+
+// The normal of the side of the surface `light` falls on: a thin two-sided
+// surface is lit through from behind, and its shadow is looked up there.
+fn light_forward_receiver(light: GpuLight, world_pos: vec3<f32>, face: vec3<f32>, surface: ForwardSurface) -> vec3<f32> {
+    if (surface.prepared.s.flags & SURFACE_FLAG_TWO_SIDED) == 0u { return face; }
+    let to_light = select(light.position_range.xyz - world_pos, -light.direction_outer.xyz, light.light_type == LIGHT_DIRECTIONAL);
+    return select(face, -face, dot(face, to_light) < 0.0);
 }
 
 // What the surface sends to the eye of light arriving along one direction.
@@ -114,7 +128,7 @@ fn light_forward_local(
     let weight = dot(open.diffuse + open.specular, vec3<f32>(0.2126, 0.7152, 0.0722));
     if weight <= 0.0 { return; }
     if (*sum).samples == 0u {
-        (*sum).out = light_forward_add((*sum).out, open, light_forward_visibility(light, world_pos, N, frag_xy));
+        (*sum).out = light_forward_add((*sum).out, open, light_forward_visibility(light, world_pos, light_forward_receiver(light, world_pos, N, surface), frag_xy));
         return;
     }
     if (*sum).count < (*sum).samples { (*sum).first[(*sum).count] = index; }
@@ -143,9 +157,14 @@ fn light_forward(
     roughness:   f32,
     metallic:    f32,
 ) -> ForwardLight {
+    return light_forward_on(frag_xy, world_pos, N, light_forward_surface(N, V, F0, albedo, roughness, metallic));
+}
+
+// The same for a prepared surface, whose shadows are looked up off a face of
+// normal `N`.
+fn light_forward_on(frag_xy: vec2<f32>, world_pos: vec3<f32>, N: vec3<f32>, surface: ForwardSurface) -> ForwardLight {
     let h = light_zbin_header();
     var out = LIGHT_FORWARD_NONE;
-    let surface = light_forward_surface(N, V, F0, albedo, roughness, metallic);
     if h.dir_count > 0u {
         let terrain_sun_occ = light_forward_terrain_sun_occ(world_pos, N);
         for (var i = 0u; i < h.dir_count; i++) {
@@ -153,7 +172,7 @@ fn light_forward(
             let open = light_forward_open(light, world_pos, surface);
             let sun_occ = light_forward_sun_factor(light, terrain_sun_occ);
             if sun_occ <= 0.0 || all(open.diffuse + open.specular <= vec3<f32>(0.0)) { continue; }
-            out = light_forward_add(out, open, light_forward_visibility(light, world_pos, N, frag_xy) * sun_occ);
+            out = light_forward_add(out, open, light_forward_visibility(light, world_pos, light_forward_receiver(light, world_pos, N, surface), frag_xy) * sun_occ);
         }
     }
     let view_z = -(cameras[helio_view].view * vec4<f32>(world_pos, 1.0)).z;
@@ -195,7 +214,7 @@ fn light_forward(
         let light = lights[select(sum.drawn[k], sum.first[k], every)];
         let share = select(sum.total / (f32(sum.samples) * sum.drawn_weight[k]), 1.0, every);
         let open = light_forward_open(light, world_pos, surface);
-        out = light_forward_add(out, open, light_forward_visibility(light, world_pos, N, frag_xy) * share);
+        out = light_forward_add(out, open, light_forward_visibility(light, world_pos, light_forward_receiver(light, world_pos, N, surface), frag_xy) * share);
     }
     return out;
 }
