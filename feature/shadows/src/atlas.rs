@@ -795,7 +795,6 @@ impl ShadowAtlasPass {
             active_spread_job: None,
             unfinished: false,
             candidates: Vec::new(),
-            idle: Vec::new(),
             clear_scratch: Vec::new(),
             transmittance_clear_scratch: Vec::new(),
         };
