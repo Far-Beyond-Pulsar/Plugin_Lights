@@ -81,6 +81,12 @@ struct Globals {
     // `directional_visibility`: `fs_main` leaves them out. 2: with their
     // contact shadows.
     infinite_separate: u32,
+    // 1: the later specular layer composites under the earlier one, its
+    // misses being geometry it could not see.
+    later_layer_under: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -421,7 +427,7 @@ fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f
     var accum   = vec3<f32>(0.0);
     var accum_a = 0.0;
 
-    // Reflections compiled out for this target: no capture blend, and no
+    // Captures are off on this target: no capture blend, and no
     // skylight fallback either — the skylight is layer 0 of the same cube array.
     if globals.enable_reflections == 0u {
         return accum;
@@ -1309,12 +1315,20 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
 
     // What the reflection layers hold there, the later over the earlier.
     // Screen-space hits are of the host's view; a remapped pixel has none of its own.
+    // A layer is composited wherever one is published: a target that renders a
+    // technique wrongly leaves that technique's pass out of the graph.
     var traced = vec4<f32>(0.0);
     let planar_hit = indirect_specular_at(specular_layer_1, uv);
-    if !remapped && globals.enable_reflections != 0u {
-        if ssr_hit.a > 0.0 { traced = ssr_hit; }
-        if planar_hit.a > 0.0 {
-            traced = vec4<f32>(traced.rgb * (1.0 - planar_hit.a) + planar_hit.rgb, mix(traced.a, 1.0, planar_hit.a));
+    if !remapped {
+        var under = ssr_hit;
+        var over = planar_hit;
+        if globals.later_layer_under != 0u && planar_hit.a > 0.0 {
+            under = planar_hit;
+            over = ssr_hit;
+        }
+        if under.a > 0.0 { traced = under; }
+        if over.a > 0.0 {
+            traced = vec4<f32>(traced.rgb * (1.0 - over.a) + over.rgb, mix(traced.a, 1.0, over.a));
         }
     }
 
