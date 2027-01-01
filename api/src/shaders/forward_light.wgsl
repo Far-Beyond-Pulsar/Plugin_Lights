@@ -50,7 +50,9 @@ fn forward_mirrored(from_camera: vec3<f32>, n: vec3<f32>, r: vec3<f32>, roughnes
     let bands = specular_lobe_bands(roughness);
     let reached = surface_sky_share(from_camera, n, bands, ambient, true, bounced);
     var light = bounced.rgb * reached.around;
-    if reached.share > 0.0 {
+    // A frame without an atmosphere has no sky there; the surfaces round it
+    // still reflect.
+    if reached.share > 0.0 && sky_frame.planet.w > 0.5 {
         light += surface_sky(from_camera, r, bands, ambient, true) * reached.share;
     }
     return light;
@@ -85,9 +87,8 @@ fn forward_light(surface: SurfaceData, world_pos: vec3<f32>, face: vec3<f32>, fr
     }
     out += around * indirect_occlusion_diffuse(occlusion, s.albedo.rgb);
 
-    // As the deferred lighting, a frame without an atmosphere has no sky to
-    // reflect.
-    if forward_light_frame.flags.x == 0u || sky_frame.planet.w <= 0.5 { return out; }
+    // Environment reflections are switched off.
+    if forward_light_frame.flags.x == 0u { return out; }
     let R = reflect(-V, s.normal);
     let lobe = bsdf_specular_reflectance(NdV, s.roughness * s.roughness, s.specular_f0);
     var mirrored = lobe * forward_mirrored(from_camera, s.normal, R, s.roughness, ambient, bounced)
