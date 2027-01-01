@@ -6,7 +6,7 @@
 use helio_feature_api::ExtensionPoint;
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::lighting::{
-    lighting_settings, model, LightingModel, RegisterLightingModel, Shading,
+    lighting_settings, model, traced_specular, LightingModel, RegisterLightingModel, Shading,
 };
 use helio_light_api::ShadowSettings;
 
@@ -83,6 +83,8 @@ impl Feature for DeferredLightingFeature {
                     );
                     pass.debug_mode = lighting.debug_mode;
                     pass.set_env_reflections(lighting.environment_reflections);
+                    // Built after the layers' publishers, which have said it.
+                    pass.set_later_layer_under(traced_specular::of(build.env).under());
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
