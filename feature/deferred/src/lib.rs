@@ -226,7 +226,7 @@ pub struct DeferredLightPass {
     io: DeferredPorts,
     pipeline: helio_core::shader::DeferredRender,
     composite_pipeline: helio_core::shader::DeferredRender,
-    /// `fs_remapped`, drawn over the composite while the frame has view remaps.
+    /// `fs_remapped`, drawn over either while the frame has view remaps.
     remapped_pipeline: helio_core::shader::DeferredRender,
     /// `fs_infinite`, added over `fs_main` with the composite's layouts.
     infinite_pipeline: helio_core::shader::DeferredRender,
@@ -556,7 +556,7 @@ impl DeferredLightPass {
                 ],
                 immediate_size: 0,
             });
-        // `fs_main`'s bindings, over the composite: only remapped pixels.
+        // `fs_main`'s bindings: only remapped pixels.
         let remapped_pipeline = helio_core::shader::create_render_pipeline_deferred(
             device,
             wgpu::RenderPipelineDescriptor {
@@ -1334,9 +1334,9 @@ impl RenderPass for DeferredLightPass {
                 self.composite_bind_group_2_key = Some(composite_key);
             }
         }
-        // The sampled direct light knows no portal remap: remapped pixels are
-        // lit again in closed form over the composite.
-        let draw_remapped = use_composite && ctx.try_buffer(self.io.view_remaps).is_some();
+        // `fs_main` leaves the remapped pixels out, and the sampled direct
+        // light knows no portal remap: they are lit in a draw of their own.
+        let draw_remapped = ctx.try_buffer(self.io.view_remaps).is_some();
         if !use_composite || draw_remapped {
             let shadow_matrices_buf = ctx
                 .try_buffer(self.io.shadow_matrices)
@@ -2367,7 +2367,7 @@ mod layout_tests {
     #[test]
     fn gpu_a_surface_with_no_light_on_it_is_black() {
         let Some((device, queue)) = pollster::block_on(async {
-            let adapter = wgpu::Instance::default()
+            let adapter = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env())
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     force_fallback_adapter: true,
                     ..Default::default()
