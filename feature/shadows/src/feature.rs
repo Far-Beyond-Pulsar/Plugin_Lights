@@ -249,7 +249,6 @@ impl Feature for ShadowViewsFeature {
     }
 }
 
-#[allow(dead_code)]
 fn _assert_send_sync() {
     fn is_arc_ok<T: Send + Sync>() {}
     is_arc_ok::<Arc<ShadowAtlasControl>>();

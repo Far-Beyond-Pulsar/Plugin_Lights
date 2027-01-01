@@ -584,7 +584,7 @@ mod tests {
     /// release build: run with `--ignored` after changing the lobe or the
     /// fit).
     #[test]
-    #[ignore]
+    #[ignore = "takes minutes in a release build; run after changing the lobe or the fit"]
     fn the_committed_table_is_the_generators() {
         let committed = include_bytes!("../../../api/assets/ltc_ggx.bin");
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());

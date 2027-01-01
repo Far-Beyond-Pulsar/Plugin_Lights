@@ -99,9 +99,10 @@ struct DeferredGlobals {
     /// skylight cubemap.
     reflection_capture_count: u32,
     /// 0 on targets where `helio_core::REFLECTIONS_SUPPORTED` is false. Makes
-    /// the shader skip the reflection-capture cube array along with the SSR and
-    /// planar composites, so no reflection path contributes to indirect
-    /// specular. Direct light and ambient are unaffected.
+    /// the shader skip the reflection-capture cube array and the skylight cube.
+    /// Highlights still reflect the atmosphere's sky, the bounced light and the
+    /// published indirect-specular layers (SSR and planar reflections publish
+    /// none there, their passes being left out of the graph; traced ones do).
     enable_reflections: u32,
     /// 0 disables the environment-cubemap indirect specular term specifically.
     ///
@@ -127,6 +128,10 @@ struct DeferredGlobals {
     /// `directional_visibility` (set by `execute`, which knows); 2: with
     /// their contact shadows (`set_traced_contact`).
     infinite_separate: u32,
+    /// 1: the later indirect-specular layer composites under the earlier one
+    /// (`traced_specular::TracedSpecular::set_under`).
+    later_layer_under: u32,
+    _pad: [u32; 3],
 }
 
 /// The deferred lighting's pins.
@@ -235,6 +240,7 @@ pub struct DeferredLightPass {
     sun_traced: bool,
     direct_resampled: bool,
     leaf_transmission_lobe: bool,
+    later_layer_under: bool,
     bgl_0: wgpu::BindGroupLayout,
     fallback_shadow_caster_counts: wgpu::Buffer,
     /// A zeroed `SkyFrame`: no atmosphere, bound until one publishes.
@@ -896,6 +902,7 @@ impl DeferredLightPass {
             contact_reach: helio_light_api::ShadowSettings::default().contact_distance,
             traced_contact: true,
             sun_traced: false,
+            later_layer_under: false,
             direct_resampled: false,
             leaf_transmission_lobe: helio_light_api::ShadowSettings::default()
                 .leaf_transmission_lobe,
@@ -918,6 +925,11 @@ impl DeferredLightPass {
 
     pub fn set_debug_mode(&mut self, mode: u32) {
         self.debug_mode = mode;
+    }
+
+    /// The later indirect-specular layer composites under the earlier one.
+    pub fn set_later_layer_under(&mut self, under: bool) {
+        self.later_layer_under = under;
     }
 
     /// Lights with an IES profile sample `profiles`' layers.
@@ -1033,6 +1045,8 @@ impl RenderPass for DeferredLightPass {
             sun_traced: u32::from(self.sun_traced),
             leaf_transmission_lobe: u32::from(self.leaf_transmission_lobe),
             infinite_separate: 0,
+            later_layer_under: u32::from(self.later_layer_under),
+            _pad: [0; 3],
         };
         ctx.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         Ok(())
@@ -1260,11 +1274,11 @@ impl RenderPass for DeferredLightPass {
             && !matches!(self.debug_mode, 10 | 11 | 38 | 50 | 51 | 52);
         // Traced infinite lights without the composite (the closed-form
         // setting, traced sun rays): `fs_main` has no slot for their array,
-        // so they are added by a second draw in the lit views.
+        // so they are added by a second draw. It leaves out the debug modes
+        // whose picture holds no lights itself (`debug_hides_lights`).
         let draw_infinite = !use_composite
             && self.sun_traced
             && !self.unlit_debug_view
-            && matches!(self.debug_mode, 0 | 22 | 24)
             && occluders.is_some()
             && ctx.try_buffer(self.io.directional_lights_list).is_some();
         // Through the graph's uploads, as `prepare` wrote the block: a queue

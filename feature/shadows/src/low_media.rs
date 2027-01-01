@@ -16,6 +16,10 @@ use helio_frame_api::lighting::{sky, sun_transmittance};
 use sun_transmittance::Maps;
 
 /// The pass's ports.
+#[expect(
+    dead_code,
+    reason = "declared so the graph orders the pass after its writer"
+)]
 pub struct LowMediaPorts {
     sun: Port<Buffer>,
     sky_frame: Opt<Buffer>,

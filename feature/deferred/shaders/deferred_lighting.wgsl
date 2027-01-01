@@ -54,9 +54,9 @@ struct Globals {
     // entirely and falls through to the skylight cubemap (layer 0).
     reflection_capture_count: u32,
     // 0 where the target does not support reflections (Apple platforms). The
-    // cube array, SSR and planar composites are all skipped, leaving indirect
-    // specular at zero — direct light and ambient still apply. SsrPass
-    // and PlanarReflectionPass are not in the graph at all on those targets.
+    // cube array, SSR and planar composites are all skipped; highlights still
+    // reflect the atmosphere's sky and the bounced light, which need no cube.
+    // SsrPass and PlanarReflectionPass are not in the graph at all there.
     enable_reflections: u32,
     // 0 disables the environment-cubemap indirect specular term specifically.
     // The cubemap is the base reflection layer; SSR and planar only composite
@@ -81,6 +81,12 @@ struct Globals {
     // `directional_visibility`: `fs_main` leaves them out. 2: with their
     // contact shadows.
     infinite_separate: u32,
+    // 1: the later specular layer composites under the earlier one, its
+    // misses being geometry it could not see.
+    later_layer_under: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
@@ -426,18 +432,16 @@ fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f
     var accum   = vec3<f32>(0.0);
     var accum_a = 0.0;
 
-    // Reflections compiled out for this target: no capture blend, and no
-    // skylight fallback either — the skylight is layer 0 of the same cube array.
-    if globals.enable_reflections == 0u {
-        return accum;
-    }
+    // A target that cannot read the cube array has neither the captures nor the
+    // skylight cube, its layer 0: the atmosphere's own sky stands in below.
+    let has_cubes = globals.enable_reflections != 0u;
 
     // The smallest captures covering P, by size.
     var nearest: array<u32, MAX_OVERLAPPING_CAPTURES>;
     var weights: array<f32, MAX_OVERLAPPING_CAPTURES>;
     var sizes: array<f32, MAX_OVERLAPPING_CAPTURES>;
     var covering = 0u;
-    let count = min(globals.reflection_capture_count, arrayLength(&reflection_captures));
+    let count = select(0u, min(globals.reflection_capture_count, arrayLength(&reflection_captures)), has_cubes);
     for (var i = 0u; i < count; i = i + 1u) {
         let cap = reflection_captures[i];
         if cap.cubemap_index < 1 { continue; }  // no baked cube
@@ -482,7 +486,7 @@ fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f
         let reached = surface_sky_share(from_camera, N, bands, ambient, under_sky, bounced);
         var sky = vec3<f32>(0.0);
         if reached.share > 0.0 {
-            sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
+            if has_cubes { sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb; }
             if !any(sky > vec3<f32>(0.0)) && sky_frame.planet.w > 0.5 {
                 // No skylight cube: the atmosphere's own sky about R.
                 sky = surface_sky(from_camera, R, bands, ambient, under_sky);
@@ -537,6 +541,18 @@ fn load_deferred_surface(pix: vec2<i32>) -> SurfaceData {
         lobes,
         textureLoad(gbuf_specular, pix, 0).x,
     ));
+}
+
+// Whether the debug mode's picture holds none of the lights `fs_main` adds up,
+// beyond the modes that end before them (`try_gbuffer_debug_before_geometry`,
+// `try_surface_debug`). A mode this pass doesn't know is a lit picture: other
+// passes draw over it, and captures take 250 for the light before the post.
+fn debug_hides_lights() -> bool {
+    let mode = globals.debug_mode;
+    return mode == 10u || mode == 11u || mode == 23u
+        || (mode >= 25u && mode <= 29u)
+        || (mode >= 36u && mode <= 39u)
+        || (mode >= 50u && mode <= 52u);
 }
 
 fn try_gbuffer_debug_before_geometry(
@@ -1232,7 +1248,7 @@ fn fs_infinite(in: VSOut) -> @location(0) vec4<f32> {
     let ao_returned = indirect_occlusion_near(pix, surface);
     let ao_combined = ao_returned * far.visibility;
 
-    if try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined).hit { discard; }
+    if debug_hides_lights() || try_gbuffer_debug_before_geometry(pix, surface, surface_tag, ao_combined).hit { discard; }
     let g = decode_deferred_geometry(pix, in.clip_pos.xy, depth, surface, surface_tag, far, ao_returned, ao_combined, bsdf_has_layers(surface) || globals.infinite_separate == 2u);
     // `fs_main` keeps the remapped surfaces' lights.
     if try_surface_debug(g).hit || g.remapped || !ENABLE_LIGHTING { discard; }
@@ -1263,26 +1279,14 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
         return vec4<f32>(ssr_hit.rgb, 1.0);
     }
 
-    // These modes replace lighting with another diagnostic in fs_main.
-    if globals.unlit_albedo != 0u
-        || globals.debug_mode == 4u || globals.debug_mode == 5u
-        || globals.debug_mode == 6u || globals.debug_mode == 7u
-        || globals.debug_mode == 8u || globals.debug_mode == 9u
-        || globals.debug_mode == 10u || globals.debug_mode == 11u
-        || globals.debug_mode == 12u || globals.debug_mode == 13u
-        || globals.debug_mode == 14u || globals.debug_mode == 15u
-        || globals.debug_mode == 16u || globals.debug_mode == 17u
-        || globals.debug_mode == 18u || globals.debug_mode == 19u
-        || globals.debug_mode == 22u || globals.debug_mode == 23u
-        || globals.debug_mode == 24u || globals.debug_mode == 25u
-        || globals.debug_mode == 26u || globals.debug_mode == 27u
-        || globals.debug_mode == 28u || globals.debug_mode == 29u
-        || globals.debug_mode == 37u || globals.debug_mode == 38u
-        || globals.debug_mode == 34u || globals.debug_mode == 35u
-        || globals.debug_mode == 36u || globals.debug_mode == 39u
-        || globals.debug_mode == 32u || globals.debug_mode == 33u
-        || globals.debug_mode == 50u || globals.debug_mode == 51u
-        || globals.debug_mode == 52u {
+    // These modes replace lighting with another diagnostic in fs_main, or show
+    // it without reflections (22, 24).
+    let mode = globals.debug_mode;
+    if globals.unlit_albedo != 0u || debug_hides_lights()
+        || (mode >= 4u && mode <= 9u)
+        || (mode >= 12u && mode <= 19u)
+        || mode == 22u || mode == 24u
+        || (mode >= 32u && mode <= 35u) {
         return vec4<f32>(0.0);
     }
 
@@ -1328,12 +1332,20 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
 
     // What the reflection layers hold there, the later over the earlier.
     // Screen-space hits are of the host's view; a remapped pixel has none of its own.
+    // A layer is composited wherever one is published: a target that renders a
+    // technique wrongly leaves that technique's pass out of the graph.
     var traced = vec4<f32>(0.0);
     let planar_hit = indirect_specular_at(specular_layer_1, uv);
-    if !remapped && globals.enable_reflections != 0u {
-        if ssr_hit.a > 0.0 { traced = ssr_hit; }
-        if planar_hit.a > 0.0 {
-            traced = vec4<f32>(traced.rgb * (1.0 - planar_hit.a) + planar_hit.rgb, mix(traced.a, 1.0, planar_hit.a));
+    if !remapped {
+        var under = ssr_hit;
+        var over = planar_hit;
+        if globals.later_layer_under != 0u && planar_hit.a > 0.0 {
+            under = planar_hit;
+            over = ssr_hit;
+        }
+        if under.a > 0.0 { traced = under; }
+        if over.a > 0.0 {
+            traced = vec4<f32>(traced.rgb * (1.0 - over.a) + over.rgb, mix(traced.a, 1.0, over.a));
         }
     }
 
