@@ -478,12 +478,16 @@ mod tests {
         drop(meshes);
         let moved = EYE + DVec3::X * 500.0;
         let alone = [(&terrain, SunLayer::Terrain)];
-        // (A plan made before they left may still come.)
+        // A plan made before they left may still come, in any frame: the
+        // planner is a thread.
         graph.run(moved, &alone);
         graph.run(moved, &alone);
-        let plan = graph.until_drawn(moved + DVec3::X * 500.0, &alone);
+        let further = moved + DVec3::X * 500.0;
+        let plan = (0..5000)
+            .map(|_| graph.until_drawn(further, &alone))
+            .find(|plan| pages_of(&plan.draws, SunLayer::Meshes).is_empty())
+            .expect("the mesh casters are still planned for");
         assert!(!pages_of(&plan.draws, SunLayer::Terrain).is_empty());
-        assert!(pages_of(&plan.draws, SunLayer::Meshes).is_empty());
         assert!(plan.draws.iter().all(|d| d.near == TERRAIN_NEAR));
     }
 
