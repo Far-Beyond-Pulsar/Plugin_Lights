@@ -302,3 +302,13 @@ disposition = "keep: direct light from every local light and emitter over the fr
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
 test = "plugins/vendor/lights/feature/direct/tests/direct_gpu.rs"
 status = "unverified"
+
+[[pass]]
+crate = "helio-pass-baked-light"
+in_default_graph = false
+reads = []
+owner = "helio-pass-baked-light"
+disposition = "keep: the lightmap and reflection-probe builders, and the frame's baked indirect light and environment cubes while a host installs a bake"
+target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
+test = "plugins/vendor/meshes/host/tests/lightmap_frame.rs"
+status = "verified"

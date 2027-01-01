@@ -8,14 +8,24 @@
 //! - [`LightComponent`], [`BillboardComponent`], [`ReflectionCaptureComponent`]:
 //!   the rows the lights' passes read, written by the host directly (a
 //!   standalone host's light rows are the light list itself);
+//! - [`bake_lighting`]: lightmaps and reflection probes baked on the
+//!   renderer.
 //!   [`register_columns`] registers the light list up front.
 
+mod bake;
+
+pub use bake::{add_bake_lights, bake_lighting};
 pub use helio_light_api::host_rows::LightComponent;
+pub use helio_pass_baked_light::{
+    BakedLighting, LightBakeConfig, LightmapConfig, ProbeConfig, ProbeSpec,
+};
 pub use helio_pass_billboard::host_rows::BillboardComponent;
 pub use helio_pass_deferred_light::host_rows::ReflectionCaptureComponent;
+// What a bake keeps its results in (`LightBakeConfig::with_store`).
+pub use pulsar_nebula::{ByteStore, DirStore};
 
 /// The lights' Helio features: the shadow views, the light binning, the
-/// light sampler, deferred lighting and the billboards.
+/// light sampler, deferred lighting, the billboards and baked light.
 pub fn features() -> helio_feature_api::FeatureSet {
     helio_feature_api::FeatureSet::new()
         .with(helio_pass_shadow_matrix::ShadowViewsFeature)
@@ -23,6 +33,7 @@ pub fn features() -> helio_feature_api::FeatureSet {
         .with(helio_pass_light_sampler::LightSamplerFeature)
         .with(helio_pass_deferred_light::DeferredLightingFeature)
         .with(helio_pass_light_direct::DirectLightFeature)
+        .with(helio_pass_baked_light::BakedLightingFeature)
         .with(helio_pass_billboard::BillboardFeature::new(vec![
             helio_pass_billboard::IconImage {
                 rows: helio_pass_billboard::BILLBOARD_INSTANCES.name(),

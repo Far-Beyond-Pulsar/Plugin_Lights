@@ -26,6 +26,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         install: |scene| scene.register_subsystem(LiveLights),
     });
 
+    // The light's bakes, as Nebula runs them.
+    for builder in helio_pass_baked_light::builders(p.origin()) {
+        p.add(builder);
+    }
+
     // The project's `shadows` settings group.
     p.add(SettingsGroupRegistration {
         origin: p.origin(),

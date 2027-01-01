@@ -6,7 +6,11 @@ publish = false
 description = "The lights' Helio features and row components for standalone Helio hosts (pulsar.lights): the plugins' examples, tests and demos. Engines register their own components and install the lights' join."
 
 [dependencies]
+helio = { workspace = true }
 helio-feature-api = { workspace = true }
+helio-pass-baked-light = { workspace = true }
+pulsar_nebula = { workspace = true, features = ["bake", "disk"] }
+log = { workspace = true }
 helio-light-api = { workspace = true, features = ["host-rows"] }
 helio-pass-billboard = { workspace = true, features = ["host-rows"] }
 helio-pass-deferred-light = { workspace = true, features = ["host-rows"] }
@@ -19,7 +23,6 @@ wgpu = { workspace = true }
 
 [dev-dependencies]
 glam = { workspace = true }
-helio = { workspace = true }
 helio-core = { workspace = true }
 helio-presets = { workspace = true }
 helio-pass-tsr = { workspace = true }

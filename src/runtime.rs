@@ -67,8 +67,24 @@ mod tests {
             "helio.lights.binning",
             "helio.lights.deferred",
             "helio.lights.direct",
+            "helio.lights.baked",
         ] {
             assert!(ids.contains(&id), "{id} missing from {ids:?}");
+        }
+    }
+
+    /// Nebula finds the light's bakes, as this plugin's.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn registers_its_builders() {
+        let installed = pulsar_nebula::installed();
+        for id in ["bake.lightmap", "bake.probes"] {
+            let builder = installed.builders.iter().find(|b| b.builder.id == id);
+            assert_eq!(
+                builder.map(|b| b.plugin.as_str()),
+                Some("pulsar.lights"),
+                "{id}"
+            );
         }
     }
 
