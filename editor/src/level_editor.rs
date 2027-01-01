@@ -1,12 +1,12 @@
 //! Lights in the level editor: the hierarchy icon, the Create menu's
-//! lights, the environment mixer's lights and reflection captures, and its
+//! lights, the environment mixer's lights, and its
 //! starter setups (a sky and a tuned sun), which the plugin's root registers
 //! through the level editor's extension points (`ui_level_editor::extend`).
 //! Every add is one undoable command through the editor's commands; the
 //! components are this plugin's.
 
 use engine_backend::scene::SceneWorldExt as _;
-use lights_component::{LightComponent, LightType as Shape, ReflectionCaptureComponent};
+use lights_component::{LightComponent, LightType as Shape};
 use pulsar_scenedb::World;
 use ui_level_editor::LevelEditorState;
 use ui_level_editor::commands::{CommandResult, SceneCommand, TypedComponent, execute_command};
@@ -152,17 +152,6 @@ pub fn add_environment_spot_light(state: &mut LevelEditorState) -> CommandResult
 /// [`no_sun`]).
 pub fn add_environment_directional_light(state: &mut LevelEditorState) -> CommandResult {
     environment_light(state, "Directional Light", Shape::Directional)
-}
-
-/// The mixer's reflection capture: a default capture.
-pub fn add_reflection_capture(state: &mut LevelEditorState) -> CommandResult {
-    add_object(
-        state,
-        "Reflection Capture",
-        ObjectType::Empty,
-        Transform::default(),
-        vec![TypedComponent::new(ReflectionCaptureComponent::default())],
-    )
 }
 
 // ── Starter setups ──────────────────────────────────────────────────────────

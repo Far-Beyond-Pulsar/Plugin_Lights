@@ -89,17 +89,6 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         create: level_editor::add_environment_directional_light,
     });
 
-    p.add(CreateEntry {
-        origin: p.origin(),
-        id: "environment_reflection_capture",
-        menu_label: None,
-        environment_label: Some(labels::reflection_capture),
-        quick_add: None,
-        offered: None,
-        order: 440,
-        create: level_editor::add_reflection_capture,
-    });
-
     // The mixer lists the level's lights and reflection captures.
     p.add(EnvironmentListing {
         origin: p.origin(),
@@ -114,7 +103,8 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         class_name: "ReflectionCaptureComponent",
         label: labels::reflection_capture,
         order: 40,
-        create_entry: Some("environment_reflection_capture"),
+        // No add button: a capture does not change the picture yet.
+        create_entry: None,
     });
 
     // A time of day is added to the object it stands the sun of.
