@@ -52,7 +52,7 @@ struct Gpu {
 fn gpu() -> Option<&'static Gpu> {
     static GPU: std::sync::OnceLock<Option<Gpu>> = std::sync::OnceLock::new();
     GPU.get_or_init(|| {
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         // The adapter's limits, as the engine's device asks for them (a batch
         // past 4 M rows binds more than WebGPU's baseline 128 MiB).
