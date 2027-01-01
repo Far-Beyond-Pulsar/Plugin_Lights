@@ -421,7 +421,7 @@ fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f
     var accum   = vec3<f32>(0.0);
     var accum_a = 0.0;
 
-    // Reflections compiled out for this target: no capture blend, and no
+    // Captures are off on this target: no capture blend, and no
     // skylight fallback either — the skylight is layer 0 of the same cube array.
     if globals.enable_reflections == 0u {
         return accum;
@@ -1309,9 +1309,11 @@ fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
 
     // What the reflection layers hold there, the later over the earlier.
     // Screen-space hits are of the host's view; a remapped pixel has none of its own.
+    // A layer is composited wherever one is published: a target that renders a
+    // technique wrongly leaves that technique's pass out of the graph.
     var traced = vec4<f32>(0.0);
     let planar_hit = indirect_specular_at(specular_layer_1, uv);
-    if !remapped && globals.enable_reflections != 0u {
+    if !remapped {
         if ssr_hit.a > 0.0 { traced = ssr_hit; }
         if planar_hit.a > 0.0 {
             traced = vec4<f32>(traced.rgb * (1.0 - planar_hit.a) + planar_hit.rgb, mix(traced.a, 1.0, planar_hit.a));
