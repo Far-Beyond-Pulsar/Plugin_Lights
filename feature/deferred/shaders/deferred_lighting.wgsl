@@ -54,9 +54,9 @@ struct Globals {
     // entirely and falls through to the skylight cubemap (layer 0).
     reflection_capture_count: u32,
     // 0 where the target does not support reflections (Apple platforms). The
-    // cube array, SSR and planar composites are all skipped, leaving indirect
-    // specular at zero — direct light and ambient still apply. SsrPass
-    // and PlanarReflectionPass are not in the graph at all on those targets.
+    // cube array, SSR and planar composites are all skipped; highlights still
+    // reflect the atmosphere's sky and the bounced light, which need no cube.
+    // SsrPass and PlanarReflectionPass are not in the graph at all there.
     enable_reflections: u32,
     // 0 disables the environment-cubemap indirect specular term specifically.
     // The cubemap is the base reflection layer; SSR and planar only composite
@@ -421,13 +421,10 @@ fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f
     var accum   = vec3<f32>(0.0);
     var accum_a = 0.0;
 
-    // Captures are off on this target: no capture blend, and no
-    // skylight fallback either — the skylight is layer 0 of the same cube array.
-    if globals.enable_reflections == 0u {
-        return accum;
-    }
-
-    let count = min(globals.reflection_capture_count, 64u);
+    // A target that cannot read the cube array has neither the captures nor the
+    // skylight cube, its layer 0: the atmosphere's own sky stands in below.
+    let has_cubes = globals.enable_reflections != 0u;
+    let count = select(0u, min(globals.reflection_capture_count, 64u), has_cubes);
     for (var i = 0u; i < count; i = i + 1u) {
         if accum_a >= 0.999 {
             break;
@@ -463,7 +460,7 @@ fn sample_reflection_environment(P: vec3<f32>, from_camera: vec3<f32>, R: vec3<f
         let reached = surface_sky_share(from_camera, N, bands, ambient, under_sky, bounced);
         var sky = vec3<f32>(0.0);
         if reached.share > 0.0 {
-            sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb;
+            if has_cubes { sky = textureSampleLevel(env_cube, env_sampler, R, 0, lod).rgb; }
             if !any(sky > vec3<f32>(0.0)) && sky_frame.planet.w > 0.5 {
                 // No skylight cube: the atmosphere's own sky about R.
                 sky = surface_sky(from_camera, R, bands, ambient, under_sky);
