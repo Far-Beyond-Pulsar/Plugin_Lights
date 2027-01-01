@@ -301,10 +301,21 @@ pub struct ShadowAtlasPass {
     pub(crate) has_transmissive: bool,
     active_spread_job: Option<ShadowSpreadJob>,
 
+    /// Whether the last frame left a face redraw or a fade to finish
+    /// (`needs_frame`).
+    unfinished: bool,
+
     // Reusable scratch
     candidates: Vec<Candidate>,
     clear_scratch: Vec<[u32; 4]>,
     transmittance_clear_scratch: Vec<[u32; 4]>,
+}
+
+/// Whether a face still needs frames: its static depth is stale (waiting for
+/// the budget or a spread redraw, or drawn now and retired next frame, after
+/// which its fade starts), or its fade is under way.
+fn face_unfinished(static_dirty: bool, strength: f32, target: f32) -> bool {
+    static_dirty || strength != target
 }
 
 /// The retire pass's pins: ordering after the atlas's targets and views.
@@ -781,6 +792,7 @@ impl ShadowAtlasPass {
             static_jobs: 0,
             has_transmissive: false,
             active_spread_job: None,
+            unfinished: false,
             candidates: Vec::new(),
             clear_scratch: Vec::new(),
             transmittance_clear_scratch: Vec::new(),
@@ -888,6 +900,13 @@ impl RenderPass for ShadowAtlasPass {
         "ShadowAtlas"
     }
 
+    /// The update budget and a spread redraw leave faces for later frames,
+    /// and a new map fades in over several: a still view must draw until
+    /// they are done.
+    fn needs_frame(&self) -> bool {
+        self.unfinished
+    }
+
     fn declare_frame_demands(&mut self, _ctx: &PrepareContext, demands: &mut Demands<'_>) {
         if self.has_transmissive {
             demands.demand(self.io.sun_maps);
@@ -977,6 +996,7 @@ impl RenderPass for ShadowAtlasPass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         helio_core::cpu_scope!("ShadowAtlas: execute");
         self.work.set(0, 0);
+        self.unfinished = false;
         self.last_visits = (0, 0);
         self.selected.clear();
         self.static_work = false;
@@ -1084,6 +1104,7 @@ impl RenderPass for ShadowAtlasPass {
                 let static_dirty = changed
                     || self.face_static_gen[face] != hints.static_generation
                     || self.material_refresh.due(face, self.schedule_frame);
+                self.unfinished |= face_unfinished(static_dirty, self.face_strength[face], target);
                 let tris = hints.triangles.get(face).copied().unwrap_or(0);
                 let cached = !changed && self.face_last_update[face] != 0;
                 let spread = cached && r.flags & 16 == 0 && spread_slices(tris, limit) > 1;
@@ -1473,6 +1494,8 @@ impl RenderPass for ShadowAtlasPass {
                 .extend_from_slice(&data.per_caster_dirty_gen);
         }
 
+        // A spread redraw moves one slice a frame.
+        self.unfinished |= self.spread_active.is_some();
         self.work.set(updates, texels);
         Ok(())
     }
@@ -1667,6 +1690,16 @@ impl RenderPass for ShadowAtlasRetirePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_face_keeps_frames_coming_until_it_is_drawn_and_faded_in() {
+        // Skipped by the budget, or drawn and not yet retired.
+        assert!(face_unfinished(true, 0.0, 0.0));
+        // Fading in.
+        assert!(face_unfinished(false, 0.5, 1.0));
+        // Drawn and at its strength: nothing more to draw.
+        assert!(!face_unfinished(false, 1.0, 1.0));
+    }
 
     #[test]
     fn spread_slices_follow_the_budget() {
