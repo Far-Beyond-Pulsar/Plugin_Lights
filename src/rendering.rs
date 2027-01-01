@@ -27,8 +27,9 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     });
 
     // The light's bakes, as Nebula runs them.
-    p.add(helio_pass_baked_light::lightmap_builder(p.origin()));
-    p.add(helio_pass_baked_light::probes_builder(p.origin()));
+    for builder in helio_pass_baked_light::builders(p.origin()) {
+        p.add(builder);
+    }
 
     // The project's `shadows` settings group.
     p.add(SettingsGroupRegistration {

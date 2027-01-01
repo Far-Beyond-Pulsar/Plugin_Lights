@@ -3,33 +3,75 @@
 
 use std::sync::Arc;
 
-use pulsar_nebula::bakers::core::{BakePass, NullReporter, SceneGeometry};
-use pulsar_nebula::baking::{self, BakeError};
-use pulsar_nebula::proto::{BuildId, LaneKind};
-use pulsar_nebula::{Build, Builder, BuilderJob, JobContext, NamedOutput, Resources, ResultStore};
+use pulsar_nebula::bakers::core::{NullReporter, SceneGeometry};
+use pulsar_nebula::bakers::light::LightmapBaker;
+use pulsar_nebula::baking::{self, Bake, BakeError, Cards, Split};
+use pulsar_nebula::proto::LaneKind;
+use pulsar_nebula::{Builder, Input, JobContext, NamedOutput, Resources, ResultStore};
 use serde::{Deserialize, Serialize};
 
 use crate::config::LightBakeConfig;
 use crate::data::BakedData;
 use crate::{LightmapConfig, ProbeConfig};
 
-/// Bakes lightmaps: a `(SceneGeometry, LightmapConfig)` in, the atlas and its
-/// regions out. Indirect light only, whatever the settings' `direct` says:
-/// direct light stays the lights' own at runtime (dynamic, shadowed by the
-/// shadow maps), and baking it too would count it twice.
-pub const fn lightmap_builder(origin: &'static str) -> Builder {
+/// The rows one workgroup of the lightmap shader bakes.
+const ROWS_PER_GROUP: u32 = 8;
+
+/// The builders of the light bakes, which the plugin's root registers so that
+/// hosts that look them up (a cluster's agents) have them:
+///
+/// - `bake.lightmap`: a `(SceneGeometry, LightmapConfig)` in, the atlas and its
+///   regions out. Indirect light only, whatever the settings' `direct` says:
+///   direct light stays the lights' own at runtime (dynamic, shadowed by the
+///   shadow maps), and baking it too would count it twice.
+/// - `bake.lightmap.piece` bakes a band of the atlas's rows, and
+///   `bake.lightmap.merge` puts the bands together. The bands meet, so they are
+///   all baked on one kind of card.
+/// - `bake.probes`: a `(SceneGeometry, positions, ProbeConfig)` in, each
+///   position's cube mip chain out. A probe is baked on one card, so its
+///   pieces are the same builder on a part of the positions, and
+///   `bake.probes.merge` puts them together.
+pub fn builders(origin: &'static str) -> [Builder; 5] {
+    [
+        lightmap_builder(origin),
+        lightmap_piece_builder(origin),
+        lightmap_merge_builder(origin),
+        probes_builder(origin),
+        probes_merge_builder(origin),
+    ]
+}
+
+const fn lightmap_builder(origin: &'static str) -> Builder {
     Builder {
         origin,
         id: "bake.lightmap",
-        version: 1,
+        version: 2,
         lane: LaneKind::Gpu,
         build: build_lightmap,
     }
 }
 
-/// Bakes reflection probes: a `(SceneGeometry, positions, ProbeConfig)` in,
-/// each position's cube mip chain out.
-pub const fn probes_builder(origin: &'static str) -> Builder {
+const fn lightmap_piece_builder(origin: &'static str) -> Builder {
+    Builder {
+        origin,
+        id: "bake.lightmap.piece",
+        version: 2,
+        lane: LaneKind::Gpu,
+        build: build_lightmap_piece,
+    }
+}
+
+const fn lightmap_merge_builder(origin: &'static str) -> Builder {
+    Builder {
+        origin,
+        id: "bake.lightmap.merge",
+        version: 2,
+        lane: LaneKind::Cpu,
+        build: merge_lightmap,
+    }
+}
+
+const fn probes_builder(origin: &'static str) -> Builder {
     Builder {
         origin,
         id: "bake.probes",
@@ -39,10 +81,37 @@ pub const fn probes_builder(origin: &'static str) -> Builder {
     }
 }
 
-/// The builders a bake on this device runs. The plugin's root registers the
-/// same ones, for hosts that look them up.
-static LIGHTMAP: Builder = lightmap_builder(env!("CARGO_PKG_NAME"));
-static PROBES: Builder = probes_builder(env!("CARGO_PKG_NAME"));
+const fn probes_merge_builder(origin: &'static str) -> Builder {
+    Builder {
+        origin,
+        id: "bake.probes.merge",
+        version: 1,
+        lane: LaneKind::Cpu,
+        build: merge_probes,
+    }
+}
+
+/// The builders a bake on this device runs, the same as [`builders`] gives.
+const ENGINE: &str = env!("CARGO_PKG_NAME");
+static LIGHTMAP: Builder = lightmap_builder(ENGINE);
+static LIGHTMAP_PIECE: Builder = lightmap_piece_builder(ENGINE);
+static LIGHTMAP_MERGE: Builder = lightmap_merge_builder(ENGINE);
+static PROBES: Builder = probes_builder(ENGINE);
+static PROBES_MERGE: Builder = probes_merge_builder(ENGINE);
+
+/// The input of `bake.lightmap.piece`: the scene, the settings, the band's
+/// first row and row count, and the kind of card the band is baked for, so
+/// that a kept band of another kind is not taken for it.
+type PieceInput = (SceneGeometry, LightmapConfig, u32, u32, Option<String>);
+
+/// A band of the atlas, and the adapter that baked it.
+#[derive(Serialize, Deserialize)]
+struct LightmapPiece {
+    adapter: String,
+    first_row: u32,
+    /// The band: `height` is its rows.
+    lightmap: CachedLightmap,
+}
 
 /// A lightmap atlas as its builder makes it.
 #[derive(Serialize, Deserialize)]
@@ -79,29 +148,34 @@ pub(crate) struct CachedProbes {
     pub positions: Vec<[f32; 3]>,
 }
 
-fn build_lightmap(
+/// Bake the rows `rows` of the atlas: `(first, count)`, or all of it.
+fn bake_rows(
     job: &JobContext<'_>,
     resources: &Resources,
-    input: &[u8],
-) -> Result<Vec<u8>, String> {
-    let (scene, mut config): (SceneGeometry, LightmapConfig) = baking::decode(input)?;
+    scene: &SceneGeometry,
+    mut config: LightmapConfig,
+    rows: Option<(u32, u32)>,
+) -> Result<(CachedLightmap, String), String> {
     config.direct = false;
     let context = baking::context(resources)?;
+    let res = LightmapBaker::resolution(&config);
+    let (first, count) = rows.unwrap_or((0, res));
     job.log(format!(
-        "Baking indirect lightmap ({0}×{0}, {1}spp, {2} bounces)",
-        config.resolution, config.samples_per_texel, config.bounce_count
+        "Baking indirect lightmap ({count} rows of {res}×{res}, {}spp, {} bounces)",
+        config.samples_per_texel, config.bounce_count
     ));
-    let out = pollster::block_on(pulsar_nebula::bakers::light::LightmapBaker.execute(
-        &scene,
+    let out = LightmapBaker::bake_rows(
+        scene,
         &config,
         &context,
+        first..first + count,
         &NullReporter,
-    ))
+    )
     .map_err(|e| e.to_string())?;
-    baking::encode(&CachedLightmap {
-        width: out.width,
-        height: out.height,
-        is_f32: out.is_f32,
+    let lightmap = CachedLightmap {
+        width: out.resolution,
+        height: count,
+        is_f32: config.hdr_output,
         atlas_regions: out
             .atlas_regions
             .iter()
@@ -112,7 +186,90 @@ fn build_lightmap(
             })
             .collect(),
         texels: out.texels,
+    };
+    Ok((lightmap, context.adapter_info.name))
+}
+
+fn build_lightmap(
+    job: &JobContext<'_>,
+    resources: &Resources,
+    input: &[u8],
+) -> Result<Vec<u8>, String> {
+    let (scene, config): (SceneGeometry, LightmapConfig) = baking::decode(input)?;
+    let (lightmap, _) = bake_rows(job, resources, &scene, config, None)?;
+    baking::encode(&lightmap)
+}
+
+fn build_lightmap_piece(
+    job: &JobContext<'_>,
+    resources: &Resources,
+    input: &[u8],
+) -> Result<Vec<u8>, String> {
+    let (scene, config, first_row, rows, _card): PieceInput = baking::decode(input)?;
+    let (lightmap, adapter) = bake_rows(job, resources, &scene, config, Some((first_row, rows)))?;
+    baking::encode(&LightmapPiece {
+        adapter,
+        first_row,
+        lightmap,
     })
+}
+
+/// Put the bands of an atlas, in row order, together.
+fn merge_lightmap(
+    job: &JobContext<'_>,
+    _resources: &Resources,
+    _input: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut whole: Option<(String, CachedLightmap)> = None;
+    for bytes in job.needed() {
+        let piece: LightmapPiece = baking::decode(bytes)?;
+        let next_row = whole.as_ref().map_or(0, |(_, atlas)| atlas.height);
+        if piece.first_row != next_row {
+            return Err(format!("the band at row {next_row} is missing"));
+        }
+        match &mut whole {
+            None => whole = Some((piece.adapter, piece.lightmap)),
+            Some((adapter, atlas)) => {
+                // Two kinds of card may round differently, which would show
+                // where their bands meet.
+                if *adapter != piece.adapter {
+                    return Err(format!(
+                        "the bands were baked on different cards ({adapter}, {})",
+                        piece.adapter
+                    ));
+                }
+                atlas.height += piece.lightmap.height;
+                atlas.texels.extend(piece.lightmap.texels);
+            }
+        }
+    }
+    match whole {
+        Some((_, atlas)) if atlas.height == atlas.width => baking::encode(&atlas),
+        _ => Err("the atlas lacks rows".to_owned()),
+    }
+}
+
+/// Put the probes of the pieces together, in the order of the pieces.
+fn merge_probes(
+    job: &JobContext<'_>,
+    _resources: &Resources,
+    _input: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut whole: Option<CachedProbes> = None;
+    for bytes in job.needed() {
+        let piece: CachedProbes = baking::decode(bytes)?;
+        match &mut whole {
+            None => whole = Some(piece),
+            Some(probes) => {
+                if probes.bytes_per_probe != piece.bytes_per_probe {
+                    return Err("the pieces disagree on the size of a probe".to_owned());
+                }
+                probes.positions.extend(piece.positions);
+                probes.face_data.extend(piece.face_data);
+            }
+        }
+    }
+    baking::encode(&whole.ok_or("no pieces to merge")?)
 }
 
 fn build_probes(
@@ -162,6 +319,59 @@ fn lightmap_input(scene: &SceneGeometry, config: &LightmapConfig) -> Result<Vec<
     baking::encode(&(scene, config)).map_err(BakeError)
 }
 
+/// The atlas cut into bands for `cards`.
+fn split_lightmap<'a>(
+    scene: &'a SceneGeometry,
+    config: &'a LightmapConfig,
+    cards: Cards,
+) -> Split<'a> {
+    let res = LightmapBaker::resolution(config);
+    let requirements = cards.requirements().clone();
+    // Whole workgroups of rows, so that no band does a part of one.
+    let groups = res.div_ceil(ROWS_PER_GROUP);
+    let pieces = cards.pieces(groups);
+    let inputs = (0..pieces)
+        .map(|n| {
+            let first = groups * n / pieces * ROWS_PER_GROUP;
+            let end = (groups * (n + 1) / pieces * ROWS_PER_GROUP).min(res);
+            let card = requirements.gpu.clone();
+            Input::lazy(move || baking::encode(&(scene, config, first, end - first, card)))
+        })
+        .collect();
+    Split {
+        piece: &LIGHTMAP_PIECE,
+        inputs,
+        merge: &LIGHTMAP_MERGE,
+        merge_input: Vec::new(),
+        requirements,
+    }
+}
+
+/// The probes cut into runs of positions for `cards`.
+fn split_probes<'a>(
+    scene: &'a SceneGeometry,
+    positions: &'a [[f32; 3]],
+    config: &'a ProbeConfig,
+    cards: Cards,
+) -> Split<'a> {
+    let count = positions.len() as u32;
+    let pieces = cards.pieces(count);
+    let inputs = (0..pieces)
+        .map(|n| {
+            let part =
+                &positions[(count * n / pieces) as usize..(count * (n + 1) / pieces) as usize];
+            Input::lazy(move || baking::encode(&(scene, part, config)))
+        })
+        .collect();
+    Split {
+        piece: &PROBES,
+        inputs,
+        merge: &PROBES_MERGE,
+        merge_input: Vec::new(),
+        requirements: cards.requirements().clone(),
+    }
+}
+
 /// Bake what `config` asks for of `scene`'s light, on the renderer's device,
 /// and upload it there. Blocks until done.
 ///
@@ -169,12 +379,25 @@ fn lightmap_input(scene: &SceneGeometry, config: &LightmapConfig) -> Result<Vec<
 /// scene, the settings, the builder's version) is read from it without GPU
 /// work; any other is baked and stored. Without a store every bake runs. Each
 /// bake is a job in Nebula's GPU lane, so bakes from different places queue
-/// instead of sharing the card.
+/// instead of sharing the card. On a cluster with several cards a bake is cut
+/// into pieces, and comes out as it would have whole.
 pub fn run_bake_blocking(
     device: &Arc<wgpu::Device>,
     queue: &Arc<wgpu::Queue>,
     scene: &SceneGeometry,
     config: &LightBakeConfig,
+) -> Result<BakedData, BakeError> {
+    bake_across(device, queue, scene, config, &Cards::available)
+}
+
+/// [`run_bake_blocking`] across the cards `cards` gives, of one kind when
+/// asked for `true`.
+fn bake_across(
+    device: &Arc<wgpu::Device>,
+    queue: &Arc<wgpu::Queue>,
+    scene: &SceneGeometry,
+    config: &LightBakeConfig,
+    cards: &dyn Fn(bool) -> Cards,
 ) -> Result<BakedData, BakeError> {
     // A lightmap needs a mesh with lightmap UVs (UV1); without one there is
     // nothing to bake into it.
@@ -186,54 +409,48 @@ pub fn run_bake_blocking(
         );
     }
 
-    let mut jobs = Vec::new();
     let name = &config.scene_name;
     let store_of = |pass: &str| {
         let store = config.store.as_deref()?;
         Some(NamedOutput::new(store, format!("{name}_{pass}")))
     };
     let (lightmap_store, probes_store) = (store_of("lightmap"), store_of("probes"));
-    let (mut lightmap, mut probes) = (None, None);
-    if let Some(settings) = config.lightmap.as_ref().filter(|_| lightmapped) {
-        jobs.push((
-            format!("Lightmap: {name}"),
-            &LIGHTMAP,
-            lightmap_input(scene, settings)?,
-            lightmap_store.as_ref(),
-            &mut lightmap,
-        ));
+    let mut bakes = Vec::new();
+    let lightmap = config.lightmap.as_ref().filter(|_| lightmapped);
+    if let Some(settings) = lightmap {
+        bakes.push(Bake {
+            title: format!("Lightmap: {name}"),
+            whole: &LIGHTMAP,
+            input: lightmap_input(scene, settings)?,
+            store: lightmap_store.as_ref().map(|s| s as &dyn ResultStore),
+            split: Some(Box::new(move || {
+                split_lightmap(scene, settings, cards(true))
+            })),
+        });
     }
     if let Some(spec) = &config.probes {
-        jobs.push((
-            format!("Probes: {name}"),
-            &PROBES,
-            baking::encode(&(scene, &spec.positions, &spec.config)).map_err(BakeError)?,
-            probes_store.as_ref(),
-            &mut probes,
-        ));
+        bakes.push(Bake {
+            title: format!("Probes: {name}"),
+            whole: &PROBES,
+            input: baking::encode(&(scene, &spec.positions, &spec.config)).map_err(BakeError)?,
+            store: probes_store.as_ref().map(|s| s as &dyn ResultStore),
+            split: Some(Box::new(move || {
+                split_probes(scene, &spec.positions, &spec.config, cards(false))
+            })),
+        });
     }
 
-    let mut build = Build::new(BuildId::new());
-    let resources = baking::resources(device, queue);
-    for (title, builder, input, store, output) in jobs {
-        build
-            .builder_job(
-                BuilderJob {
-                    title,
-                    builder,
-                    input: input.into(),
-                    store: store.map(|store| store as &dyn ResultStore),
-                    resources: resources.clone(),
-                    output,
-                },
-                &[],
-            )
-            .map_err(|e| BakeError(e.to_string()))?;
-    }
-    baking::run(build)?;
-
-    let lightmap = lightmap.map(|bytes| baking::decode(&bytes)).transpose();
-    let probes = probes.map(|bytes| baking::decode(&bytes)).transpose();
+    let mut made = baking::bake(bakes, &baking::resources(device, queue))?.into_iter();
+    let lightmap = lightmap
+        .and_then(|_| made.next())
+        .map(|bytes| baking::decode(&bytes))
+        .transpose();
+    let probes = config
+        .probes
+        .as_ref()
+        .and_then(|_| made.next())
+        .map(|bytes| baking::decode(&bytes))
+        .transpose();
     Ok(BakedData::upload_to_gpu(
         device,
         queue,
@@ -249,6 +466,7 @@ mod tests {
 
     use helio_mesh_api::bake_mesh_id;
     use pulsar_nebula::bakers::core::{BakeMesh, LightSource, LightSourceKind};
+    use pulsar_nebula::proto::{BuildId, Event, EventKind, Graph, Outcome};
     use pulsar_nebula::ByteStore;
 
     use super::*;
@@ -436,6 +654,127 @@ mod tests {
             brightest < 1e-5,
             "floor B is in the dark but its region holds {brightest}"
         );
+    }
+
+    /// Bake `scene` with its lightmap and probes across `cards` cards, and
+    /// return what was stored of each.
+    fn stored_bakes(
+        device: &Arc<wgpu::Device>,
+        queue: &Arc<wgpu::Queue>,
+        scene: &SceneGeometry,
+        cards: u32,
+    ) -> (Vec<u8>, Vec<u8>, usize) {
+        let store = Arc::new(Memory::default());
+        let mut config = LightBakeConfig::fast("split").with_store(store.clone());
+        let lightmap = config.lightmap.as_mut().expect("a lightmap");
+        lightmap.resolution = 128;
+        lightmap.samples_per_texel = 8;
+        let mut probes = ProbeConfig::fast();
+        probes.face_resolution = 32;
+        probes.samples_per_face = 16;
+        config.probes = Some(crate::ProbeSpec {
+            positions: (0..5).map(|i| [i as f32 * 0.4 - 0.8, 1.0, 0.0]).collect(),
+            config: probes,
+        });
+        bake_across(device, queue, scene, &config, &move |_| {
+            Cards::new(cards, Default::default())
+        })
+        .expect("bake");
+        let lightmap = store.read("split_lightmap").expect("a stored lightmap");
+        let probes = store.read("split_probes").expect("stored probes");
+        let names = store.0.lock().unwrap().len();
+        (lightmap, probes, names)
+    }
+
+    /// The titles of the merge jobs that have succeeded, of every build: a
+    /// bake whose pieces failed would have run again whole and shown none.
+    #[derive(Default)]
+    struct Merged(Mutex<Vec<String>>);
+
+    impl pulsar_nebula::Observer for Merged {
+        fn event(&self, _: BuildId, graph: &Graph, event: &Event) {
+            if event.kind == EventKind::Finished(Outcome::Succeeded) {
+                let title = &graph.jobs()[event.job.0 as usize].title;
+                if title.ends_with("(merge)") {
+                    self.0.lock().unwrap().push(title.clone());
+                }
+            }
+        }
+    }
+
+    /// A bake cut across cards (here pieces on one device) comes out byte for
+    /// byte as it does whole, and is stored the same way.
+    #[test]
+    fn a_bake_in_pieces_is_the_whole_bake() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let mut scene = SceneGeometry::new();
+        scene.add_mesh(quad(
+            bake_mesh_id(1),
+            (-1.0, 1.0),
+            (-1.0, 1.0),
+            0.0,
+            1.0,
+            true,
+        ));
+        scene.add_mesh(quad(
+            bake_mesh_id(2),
+            (-2.0, 2.0),
+            (-2.0, 2.0),
+            2.0,
+            -1.0,
+            true,
+        ));
+        scene.add_light(LightSource {
+            kind: LightSourceKind::Point {
+                position: [0.3, 1.0, 0.2],
+                range: 5.0,
+            },
+            color: [1.0, 0.8, 0.6],
+            intensity: 10.0,
+            bake_enabled: true,
+            casts_shadows: true,
+        });
+        let merged = Arc::new(Merged::default());
+        pulsar_nebula::local().observe(merged.clone());
+        let whole = stored_bakes(&device, &queue, &scene, 1);
+        let pieces = stored_bakes(&device, &queue, &scene, 3);
+        let mut merged = merged.0.lock().unwrap().clone();
+        merged.retain(|title| title.contains(": split "));
+        merged.sort();
+        assert_eq!(merged, ["Lightmap: split (merge)", "Probes: split (merge)"]);
+        assert!(whole.0 == pieces.0, "the lightmaps differ");
+        assert!(whole.1 == pieces.1, "the probes differ");
+        // The pieces keep nothing of their own.
+        assert_eq!((whole.2, pieces.2), (2, 2));
+    }
+
+    /// Bands baked on different cards are not put together.
+    #[test]
+    fn a_lightmap_of_two_kinds_of_card_is_refused() {
+        let band = |adapter: &str, first_row| {
+            let piece = LightmapPiece {
+                adapter: adapter.into(),
+                first_row,
+                lightmap: CachedLightmap {
+                    width: 16,
+                    height: 8,
+                    is_f32: true,
+                    texels: vec![0; 16 * 8 * 16],
+                    atlas_regions: Vec::new(),
+                },
+            };
+            Arc::new(baking::encode(&piece).unwrap())
+        };
+        let merge = |needed: &[Arc<Vec<u8>>]| {
+            let context = JobContext::new(&|_| {}, &|_| {}, needed);
+            merge_lightmap(&context, &Resources::default(), &[])
+        };
+        assert!(merge(&[band("a", 0), band("a", 8)]).is_ok());
+        assert!(merge(&[band("a", 0), band("b", 8)]).is_err_and(|e| e.contains("different cards")));
+        assert!(merge(&[band("a", 0)]).is_err());
     }
 
     /// A scene with no UV1 mesh bakes no lightmap: the frame then requests
