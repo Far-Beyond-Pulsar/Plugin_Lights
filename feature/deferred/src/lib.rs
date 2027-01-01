@@ -98,11 +98,10 @@ struct DeferredGlobals {
     /// skylight cubemap.
     reflection_capture_count: u32,
     /// 0 on targets where `helio_core::REFLECTIONS_SUPPORTED` is false. Makes
-    /// the shader skip the reflection-capture cube array. Highlights still
-    /// reflect the atmosphere's sky and the bounced light, and the
-    /// indirect-specular layers still composite: SSR and planar reflections
-    /// publish none there (their passes are left out of the graph), traced
-    /// reflections do.
+    /// the shader skip the reflection-capture cube array and the skylight cube.
+    /// Highlights still reflect the atmosphere's sky, the bounced light and the
+    /// published indirect-specular layers (SSR and planar reflections publish
+    /// none there, their passes being left out of the graph; traced ones do).
     enable_reflections: u32,
     /// 0 disables the environment-cubemap indirect specular term specifically.
     ///

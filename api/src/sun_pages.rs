@@ -2507,7 +2507,7 @@ mod tests {
     /// --ignored --nocapture): ~3000 pages asked, the atlas full, refined
     /// boxes every frame.
     #[test]
-    #[ignore]
+    #[ignore = "a measurement to read, not a check"]
     fn planner_cpu_in_a_flight() {
         use std::time::Instant;
         let mut pages = on_a_planet(0.1);
