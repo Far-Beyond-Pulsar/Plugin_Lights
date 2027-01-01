@@ -1145,9 +1145,14 @@ fn shade_closed_form(in: VSOut) -> vec4<f32> {
     return finish_deferred_lighting(in.clip_pos.xy, g, diffuse_ref, lo);
 }
 
+// Light as the scene colour holds it.
+fn scene_texel(light: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(helio_scene_color(light.rgb, cameras[0].view_info.z), light.a);
+}
+
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
-    return shade_closed_form(in);
+    return scene_texel(shade_closed_form(in));
 }
 
 // Drawn over `fs_composite` while the frame has view remaps: the sampled
@@ -1157,7 +1162,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 fn fs_remapped(in: VSOut) -> @location(0) vec4<f32> {
     let tag = textureLoad(gbuf_surface, vec2<i32>(in.clip_pos.xy), 0).rg;
     if gbuffer_remap_of(tag) < 0 { discard; }
-    return shade_closed_form(in);
+    return scene_texel(shade_closed_form(in));
 }
 
 // Piece 5 composite entry point: combines the denoised ReSTIR DI diffuse and
@@ -1166,6 +1171,10 @@ fn fs_remapped(in: VSOut) -> @location(0) vec4<f32> {
 // with `directional_visibility` / `sun_visibility`. Keeps sampled textures <= 16.
 @fragment
 fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
+    return scene_texel(shade_composite(in));
+}
+
+fn shade_composite(in: VSOut) -> vec4<f32> {
     let pix = vec2<i32>(i32(in.clip_pos.x), i32(in.clip_pos.y));
 
     let depth = textureLoad(gbuf_depth, pix, 0);
@@ -1216,6 +1225,10 @@ fn fs_composite(in: VSOut) -> @location(0) vec4<f32> {
 // bindings.
 @fragment
 fn fs_infinite(in: VSOut) -> @location(0) vec4<f32> {
+    return scene_texel(shade_infinite(in));
+}
+
+fn shade_infinite(in: VSOut) -> vec4<f32> {
     let pix = vec2<i32>(i32(in.clip_pos.x), i32(in.clip_pos.y));
 
     let depth = textureLoad(gbuf_depth, pix, 0);
@@ -1244,6 +1257,10 @@ fn fs_infinite(in: VSOut) -> @location(0) vec4<f32> {
 // companion replacement pipeline.
 @fragment
 fn fs_reflection(in: VSOut) -> @location(0) vec4<f32> {
+    return scene_texel(shade_reflection(in));
+}
+
+fn shade_reflection(in: VSOut) -> vec4<f32> {
     let pix = vec2<i32>(i32(in.clip_pos.x), i32(in.clip_pos.y));
     let depth = textureLoad(gbuf_depth, pix, 0);
     if helio_is_sky(depth) { discard; }
