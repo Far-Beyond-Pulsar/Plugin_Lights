@@ -127,6 +127,10 @@ struct DeferredGlobals {
     /// `directional_visibility` (set by `execute`, which knows); 2: with
     /// their contact shadows (`set_traced_contact`).
     infinite_separate: u32,
+    /// 1: the later indirect-specular layer composites under the earlier one
+    /// (`traced_specular::TracedSpecular::set_under`).
+    later_layer_under: u32,
+    _pad: [u32; 3],
 }
 
 /// The deferred lighting's pins.
@@ -235,6 +239,7 @@ pub struct DeferredLightPass {
     sun_traced: bool,
     direct_resampled: bool,
     leaf_transmission_lobe: bool,
+    later_layer_under: bool,
     bgl_0: wgpu::BindGroupLayout,
     fallback_shadow_caster_counts: wgpu::Buffer,
     /// A zeroed `SkyFrame`: no atmosphere, bound until one publishes.
@@ -896,6 +901,7 @@ impl DeferredLightPass {
             contact_reach: helio_light_api::ShadowSettings::default().contact_distance,
             traced_contact: true,
             sun_traced: false,
+            later_layer_under: false,
             direct_resampled: false,
             leaf_transmission_lobe: helio_light_api::ShadowSettings::default()
                 .leaf_transmission_lobe,
@@ -918,6 +924,11 @@ impl DeferredLightPass {
 
     pub fn set_debug_mode(&mut self, mode: u32) {
         self.debug_mode = mode;
+    }
+
+    /// The later indirect-specular layer composites under the earlier one.
+    pub fn set_later_layer_under(&mut self, under: bool) {
+        self.later_layer_under = under;
     }
 
     /// Lights with an IES profile sample `profiles`' layers.
@@ -1033,6 +1044,8 @@ impl RenderPass for DeferredLightPass {
             sun_traced: u32::from(self.sun_traced),
             leaf_transmission_lobe: u32::from(self.leaf_transmission_lobe),
             infinite_separate: 0,
+            later_layer_under: u32::from(self.later_layer_under),
+            _pad: [0; 3],
         };
         ctx.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         Ok(())
