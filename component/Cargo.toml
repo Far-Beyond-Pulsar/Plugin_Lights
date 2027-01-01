@@ -27,6 +27,7 @@ gpu = [
     "dep:helio-pass-light-cull",
     "dep:helio-pass-light-sampler",
     "dep:helio-pass-light-direct",
+    "dep:helio-pass-denoise",
     "dep:helio-pass-shadow-matrix",
     "helio_component/gpu",
     "pulsar_scenedb/gpu",
@@ -74,6 +75,7 @@ helio-pass-deferred-light = { workspace = true, optional = true }
 helio-pass-light-cull = { workspace = true, optional = true }
 helio-pass-light-sampler = { workspace = true, optional = true }
 helio-pass-light-direct = { workspace = true, optional = true }
+helio-pass-denoise = { workspace = true, optional = true }
 helio-pass-shadow-matrix = { workspace = true, optional = true }
 
 [lints]
