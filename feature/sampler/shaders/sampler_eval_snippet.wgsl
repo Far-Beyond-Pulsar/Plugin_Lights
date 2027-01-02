@@ -7,8 +7,8 @@
 // evaluates every analytical and distant light (point, spot, rect, disk,
 // sphere, tube, directional) directly inside consumer compute kernels.
 
-fn lights_air(light: GpuLight, p: vec3<f32>) -> f32 {
-    if light.light_type != LIGHT_DIRECTIONAL { return 1.0; }
+fn lights_air(light: GpuLight, p: vec3<f32>) -> vec3<f32> {
+    if light.light_type != LIGHT_DIRECTIONAL { return vec3<f32>(1.0); }
     return sun_transmittance_towards(normalize(-light.direction_outer.xyz), p - light_evaluate_eye());
 }
 
