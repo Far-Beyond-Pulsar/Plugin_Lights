@@ -15,7 +15,6 @@ use post_plugin as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use lights_plugin::lights_bake::{bake, extract, file, loaded};
 use engine_backend::scene::{
     RuntimeLevel, SceneWorldExt as _, SharedScene, attachments, pump_assets,
 };
@@ -25,6 +24,7 @@ use engine_backend::subsystems::render::{
     DeviceOwner, FrameProjection, FrameView, SceneRenderer, SceneRendererOptions,
 };
 use glam::Vec3;
+use lights_plugin::lights_bake::{bake, extract, file, loaded};
 use lights_plugin::lights_component::ReflectionCaptureComponent;
 use meshes_plugin::meshes_component::components::StaticMeshComponent;
 use serde_json::{Value, json};
