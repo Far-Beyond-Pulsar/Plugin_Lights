@@ -4,7 +4,7 @@ use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports, Texture, Value
 use helio_core::{PassContext, PassIo, RenderPass, Result as HelioResult};
 use helio_frame_api::lighting::{ENVIRONMENT_CUBES, ENVIRONMENT_CUBES_SAMPLER};
 
-use crate::BakedData;
+use crate::data::BakedData;
 
 /// The inject pass's ports: what a bake supplies to the frame.
 #[derive(Clone, Copy)]
@@ -26,8 +26,8 @@ impl Ports for InjectPorts {
 
 /// Publishes a bake's results: the lightmap regions
 /// (`helio_mesh_api::LIGHTMAP_REGIONS`, which the meshes' G-buffer drawer
-/// reads) and the reflection probes (the frame's environment cubes). What the
-/// bake does not hold stays unpublished.
+/// reads) and the reflection captures (the frame's environment cubes). What
+/// the bake does not hold stays unpublished.
 ///
 /// No GPU work.
 pub struct BakeInjectPass {
@@ -58,7 +58,7 @@ impl RenderPass for BakeInjectPass {
 
     fn publish(&self, ports: &mut PassIo<'_>) {
         if let Some(lightmap) = &self.data.lightmap {
-            ports.publish_buffer(self.io.regions, &lightmap.regions);
+            ports.publish_buffer(self.io.regions, &lightmap.regions.lock().unwrap());
         }
         if let Some(reflection) = &self.data.reflection {
             ports.publish_view(self.io.cubes, &reflection.view);

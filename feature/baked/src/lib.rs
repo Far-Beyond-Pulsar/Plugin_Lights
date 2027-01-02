@@ -1,30 +1,38 @@
 //! # Baked light (`pulsar.lights`)
 //!
-//! What lights leave behind is computed once, through Nebula, and rendered
-//! through the frame's contracts.
+//! Light traced once, at rest, and rendered through the frame's contracts.
 //!
-//! | Bake | What it produces | How the frame reads it |
+//! | Bake | What it holds | How the frame reads it |
 //! |---|---|---|
-//! | Lightmap | Each object's indirect (bounced) irradiance in an atlas | The objects' atlas UV as the G-buffer surface payload; [`BakedIrradiancePass`] writes it into the frame's indirect diffuse, over the GI probes' |
-//! | Reflection probes | A pre-filtered cube array | The frame's environment cubes |
+//! | Lightmap | The indirect light on each surface, in an atlas | The surfaces' atlas UV as the G-buffer surface payload; [`BakedIrradiancePass`] writes it into the frame's indirect diffuse, over the GI probes' |
+//! | Reflection captures | A pre-filtered cube array | The frame's environment cubes |
 //!
-//! Lights stay dynamic: the lightmap holds indirect light only (stationary
-//! lights in another engine's terms), so a moved light's direct light and
-//! shadows stay right and nothing is counted twice.
+//! Lights stay dynamic: the lightmap holds indirect light only, so nothing is
+//! counted twice.
 //!
-//! Each bake is a Nebula builder ([`builders`]), which the plugin's root
-//! registers: scene and settings in, result out. On a cluster with several
-//! graphics cards a bake runs as pieces (bands of the atlas, runs of probes)
-//! and a job that merges them, with the same result.
-//! A standalone host runs them on its renderer's device with
-//! `helio_light_host::bake_lighting`, which installs the result.
+//! A [`Bake`] comes from one of two producers:
+//!
+//! - [`BakeJob`]: the renderer's own path tracer (`helio_pass_reference`), with
+//!   the scene's own materials, lights, sky and media. The editor bakes with
+//!   it. A host with a renderer built with [`BakeQuality::reference`] draws the
+//!   job's frames.
+//! - The Nebula builders ([`builders`], [`run_bake_blocking`]): a scene's
+//!   triangles and lights as bytes in, the result out, so they run on a
+//!   cluster too.
 
 mod bake;
 mod config;
+mod cubes;
 mod data;
 mod feature;
+mod filter;
 mod inject;
 mod irradiance;
+mod job;
+mod lightmap;
+mod scene;
+mod store;
+mod unwrap;
 
 pub use bake::{builders, run_bake_blocking};
 pub use config::{LightBakeConfig, ProbeSpec};
@@ -32,7 +40,12 @@ pub use data::BakedData;
 pub use feature::{BakedLighting, BakedLightingFeature};
 pub use inject::{BakeInjectPass, InjectPorts};
 pub use irradiance::{BakedIrradiancePass, IrradiancePorts};
+pub use job::BakeJob;
+pub use lightmap::is_laid_out;
+pub use scene::{BakeCapture, BakeQuality, BakeScene, BakeSurface, SurfaceKey};
+pub use store::Bake;
+pub use unwrap::Layout;
 
-// The settings of the bakers, which a bake's config holds.
+// The settings of the bakers, which a builder bake's config holds.
 pub use pulsar_nebula::bakers::light::LightmapConfig;
 pub use pulsar_nebula::bakers::probe::ProbeConfig;

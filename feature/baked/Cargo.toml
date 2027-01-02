@@ -1,8 +1,8 @@
 [package]
 name = "helio-pass-baked-light"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Helio pass: the lights' baked light. The lightmap and reflection-probe builders Nebula runs, and the feature that renders their results through the frame's contracts"
+description = "Helio pass: the lights' baked light. Lightmaps and reflection captures traced by the renderer's own path tracer or by the Nebula builders, and the feature that renders them through the frame's contracts"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
@@ -11,6 +11,8 @@ helio-feature-api = { workspace = true }
 helio-frame-api = { workspace = true }
 # The lightmap regions the meshes' G-buffer drawer reads.
 helio-mesh-api = { workspace = true }
+# Traces the light.
+helio-pass-reference = { workspace = true }
 # Nebula: the bakers, and the builds they run as.
 pulsar_nebula = { workspace = true, features = ["bake"] }
 
@@ -21,7 +23,12 @@ glam = { workspace = true }
 log = { workspace = true }
 # Blocking wrapper around Nebula's async bake API.
 pollster = { workspace = true }
+# The atlas's regions and the captures' cubes, a core each.
+rayon = { workspace = true }
+# A bake's bytes.
 serde = { workspace = true, features = ["derive"] }
+bincode = { workspace = true, features = ["default", "serde"] }
+lz4_flex = { workspace = true, features = ["std", "safe-encode", "safe-decode"] }
 
 [dev-dependencies]
 uuid = { workspace = true }

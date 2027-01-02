@@ -9,6 +9,14 @@ name = "lights_editor"
 
 [dependencies]
 lights_component = { workspace = true }
+# What a level holds its bake with, and the bake (`bake`).
+lights_bake = { workspace = true, features = ["editor"] }
+editor_task_queue = { workspace = true }
+parking_lot = { workspace = true }
+anyhow = { workspace = true }
+tool_registry = { workspace = true }
+tool_registry_macros = { workspace = true }
+ui_common = { workspace = true }
 # The level editor UI the root registers through its extension points
 # (`ui_level_editor::extend`).
 ui_level_editor = { workspace = true }

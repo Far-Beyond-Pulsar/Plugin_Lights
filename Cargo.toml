@@ -14,6 +14,7 @@ default = ["gpu"]
 gpu = [
     "dep:helio-light-api",
     "dep:helio-pass-baked-light",
+    "lights_bake/gpu",
     "dep:pulsar_nebula",
     "lights_component/gpu",
     "helio_component/gpu",
@@ -25,7 +26,7 @@ dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_ed
 # The editor's registrations (the hierarchy icon, the Create menu's lights,
 # the environment mixer's entries and starter setups) and the crates they
 # need. A game links the root without it, so it takes no editor dependency.
-editor = ["gpu", "dep:asset_import", "dep:lights_editor", "dep:ui_level_editor", "lights_component/editor", "dep:rust-i18n"]
+editor = ["gpu", "dep:asset_import", "dep:lights_editor", "lights_bake/editor", "dep:ui_level_editor", "lights_component/editor", "dep:rust-i18n"]
 
 [dependencies]
 rust-i18n = { workspace = true, optional = true }
@@ -35,6 +36,8 @@ plugin_editor_api = { workspace = true, optional = true }
 pulsar_plugins = { workspace = true }
 # The plugin's crates.
 lights_component = { path = "component", default-features = false }
+# What a level holds its baked light with, and what loads, shows and bakes it.
+lights_bake = { path = "bake", default-features = false }
 helio-light-api = { workspace = true, optional = true }
 # The lightmap and probe bakes, registered as Nebula builders.
 helio-pass-baked-light = { workspace = true, optional = true }
@@ -47,6 +50,7 @@ pulsar_settings = { workspace = true }
 # Where the sun is, for whatever follows the hour.
 pulsar_air = { workspace = true }
 pulsar_world_registry = { workspace = true }
+pulsar_scenedb = { workspace = true }
 # The editor's extension points.
 asset_import = { workspace = true, optional = true }
 ui_level_editor = { workspace = true, optional = true }
