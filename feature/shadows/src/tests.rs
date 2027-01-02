@@ -1,3 +1,5 @@
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use super::*;
 use helio_core::StandalonePorts;
 
@@ -1176,7 +1178,7 @@ fn main() {
     );
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("glass tint"),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
+        source: wgpu::ShaderSource::Wgsl(source),
     });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("glass tint"),
@@ -1192,7 +1194,7 @@ fn main() {
     // `1 - depth` 0.5; then the optical depth -1, 0, 2.
     let half = |v: f32| -> u16 {
         match v {
-            v if v == 0.0 => 0,
+            0.0 => 0,
             0.5 => 0x3800,
             -1.0 => 0xbc00,
             2.0 => 0x4000,

@@ -5,6 +5,10 @@ edition = "2021"
 description = "The lights' public contract: the light list and its directional light, the screen-tile binning, the shadow views' matrices, budget, settings and dirty flags, the sun's occlusion pages, and their WGSL (the light row, the forward light function, the shadow atlas). The one crate another kind reads a light concept from."
 license = "MPL-2.0"
 
+[package.metadata.cargo-shear]
+# Named only by what the macros expand to.
+ignored = ["pulsar_reflection"]
+
 [features]
 default = ["gpu"]
 # The passes. Without it the crate is its rows' plain data: what a dedicated
@@ -25,7 +29,7 @@ gpu = [
 # The light list's row as a SceneDB component for standalone hosts
 # (`host_rows`): examples and tests enable it; engines join the rows from
 # their own components.
-host-rows = ["gpu", "dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pulsar_reflection", "dep:serde_json"]
+host-rows = ["gpu", "dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pulsar_reflection"]
 
 [dependencies]
 bytemuck = { workspace = true, features = ["derive"], optional = true }
@@ -44,9 +48,8 @@ pulsar_scenedb = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 helio-components = { workspace = true, optional = true }
 pulsar_scenedb_derive = { workspace = true, optional = true }
-# `#[derive(SceneStore)]` expands to `::serde_json`, `::wgpu` and reflection paths.
+# `#[derive(SceneStore)]` expands to reflection paths.
 pulsar_reflection = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The sun pages' sharing is tested on wgpu's no-op device.

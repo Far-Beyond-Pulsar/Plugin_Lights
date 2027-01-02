@@ -7,6 +7,9 @@
 //! One test, because the host bus is process-wide.
 
 // The plugin as a game links it: its root, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use lights_plugin as _;
 
 use std::path::{Path, PathBuf};

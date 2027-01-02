@@ -178,7 +178,7 @@ fn sparse_light_ids_reach_every_tile_and_deleted_lights_disappear() {
     let (device, queue) = gpu_device();
     let mut pass = LightCullPass::new(&device, 32, 32);
     let row = crate::GPU_LIGHT_BYTES as u64;
-    let max_lights = device.limits().max_storage_buffer_binding_size as u64 / row;
+    let max_lights = device.limits().max_storage_buffer_binding_size / row;
     let high = 2_000_003u32.min((max_lights - 2) as u32);
     let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
     let lights = device.create_buffer(&wgpu::BufferDescriptor {

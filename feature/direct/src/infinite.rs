@@ -1472,7 +1472,8 @@ mod tests {
         let mut camera_data: helio_core::GpuCameraUniforms = Zeroable::zeroed();
         camera_data.inv_view_proj = glam::Mat4::IDENTITY.to_cols_array();
         camera_data.proj =
-            glam::Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 0.1).to_cols_array();
+            glam::camera::rh::proj::directx::perspective_infinite_reverse(1.0, 1.0, 0.1)
+                .to_cols_array();
         let camera = storage_buffer(
             &device,
             "camera",

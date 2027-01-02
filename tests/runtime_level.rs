@@ -5,6 +5,9 @@
 //! `engine_backend::scene::runtime_level`'s tests with the light component.)
 
 // The plugin as a game links it: its root, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use lights_plugin as _;
 
 use engine_backend::scene::{RuntimeLevel, RuntimeLevelError, SceneWorldExt};
