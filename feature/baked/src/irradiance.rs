@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use helio_core::graph::ports::{Access, Buffer, Io, Port, PortDecl, Ports, Texture};
 use helio_core::{PassContext, PassIo, PortReads, RenderPass, Result as HelioResult};
+use helio_frame_api::rays::light_samples::PixelsSampled;
 use helio_frame_api::{gbuffer, lighting::INDIRECT_DIFFUSE};
 
-use crate::BakedData;
+use crate::data::BakedData;
 
 /// Writes the lightmap's indirect irradiance into [`INDIRECT_DIFFUSE`] at
 /// every pixel whose G-buffer surface carries the bake's payload
@@ -41,6 +42,11 @@ pub struct BakedIrradiancePass {
     decls: Vec<PortDecl>,
     io: IrradiancePorts,
     data: Arc<BakedData>,
+    /// Whether the frame's pixels sample the emitting surfaces themselves: the
+    /// light those give is then direct light, and not added here.
+    sampled: PixelsSampled,
+    /// Stands in for the emitters' light that is not added.
+    dark: wgpu::TextureView,
     layout: wgpu::BindGroupLayout,
     /// `[publish, refine]`: the `REFINE` override's two values.
     pipelines: [wgpu::ComputePipeline; 2],
@@ -53,7 +59,7 @@ pub struct BakedIrradiancePass {
 }
 
 impl BakedIrradiancePass {
-    pub fn new(device: &wgpu::Device, data: Arc<BakedData>) -> Self {
+    pub fn new(device: &wgpu::Device, data: Arc<BakedData>, sampled: PixelsSampled) -> Self {
         let texture = |binding: u32, filterable: bool| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -69,6 +75,7 @@ impl BakedIrradiancePass {
             entries: &[
                 texture(0, false),
                 texture(1, true),
+                texture(4, true),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -114,11 +121,29 @@ impl BakedIrradiancePass {
                 },
             )
         };
+        // Zeroed by the API's rules.
+        let dark = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("No emitters' light"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
         let (decls, io) = IrradiancePorts::declared(Vec::new());
         Self {
             decls,
             io,
             data,
+            sampled,
+            dark: dark.create_view(&Default::default()),
             layout,
             pipelines: [pipeline(false), pipeline(true)],
             own: None,
@@ -154,7 +179,7 @@ impl RenderPass for BakedIrradiancePass {
                     ctx.device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("Baked indirect diffuse"),
                         size: u64::from(size[0]) * u64::from(size[1]) * 8,
-                        usage: wgpu::BufferUsages::STORAGE,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                         mapped_at_creation: false,
                     }),
                     size,
@@ -167,6 +192,11 @@ impl RenderPass for BakedIrradiancePass {
             (None, Some((own, _))) => own,
             (None, None) => unreachable!("allocated above"),
         };
+        let emitters = lightmap
+            .emitters
+            .as_ref()
+            .filter(|_| !self.sampled.get())
+            .unwrap_or(&self.dark);
         self.cache.end_frame();
         let group = self.cache.bind_group(
             ctx.device,
@@ -180,7 +210,11 @@ impl RenderPass for BakedIrradiancePass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&lightmap.view),
+                        resource: wgpu::BindingResource::TextureView(&lightmap.light),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(emitters),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,

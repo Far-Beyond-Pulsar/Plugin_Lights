@@ -3,24 +3,11 @@
 //! `ReflectionCaptureRow` is field-for-field identical to
 //! `crate::GpuReflectionCapture`'s ABI: one placed capture volume (sphere
 //! or oriented box), its parallax transform, and which cube-array layer its
-//! baked (or not-yet-baked) cubemap lives in.
+//! baked cubemap lives in.
 //!
-//! # Blend-order caveat
-//!
-//! `deferred_lighting.wgsl`'s `sample_reflection_environment` accumulates
-//! captures front-to-back and saturates, so overlapping captures are meant
-//! to be fed smallest-influence-first (a small capture gets first claim on
-//! a pixel, matching how a level designer expects a small "override" probe
-//! nested inside a large one to win). Iterating this SceneDB buffer in raw
-//! entity-index order does not guarantee that ordering -- unlike `lights`/
-//! `decals`/etc, whose zero-row default is inert regardless of iteration
-//! order, `ReflectionCaptureRow` rows are semantically order-sensitive
-//! when captures overlap. A single capture, or non-overlapping captures,
-//! blend identically either way; only deliberately-nested capture volumes
-//! may pick a different (still plausible, not incorrect-looking) winner
-//! than before. Sorting this buffer by influence volume is the same class
-//! of cross-entity GPU-sort work already specified (not yet implemented)
-//! for batched object instances -- tracked, not silently dropped.
+//! The rows need no order: `deferred_lighting.wgsl`'s
+//! `sample_reflection_environment` takes the captures that cover a point
+//! smallest first, so a small one inside a large one covers it.
 
 #[derive(bytemuck::Pod, bytemuck::Zeroable, Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
@@ -30,7 +17,7 @@ pub struct ReflectionCaptureRow {
     pub world_to_local: [[f32; 4]; 4],
     pub cubemap_index: i32,
     pub shape: u32,
-    pub mobility: u32,
+    pub _pad: u32,
     pub brightness: f32,
 }
 
@@ -54,11 +41,8 @@ impl From<ReflectionCaptureRow> for crate::GpuReflectionCapture {
     }
 }
 
-/// Fixed capacity for the `"environment_probes"` SceneDB buffer --
-/// `deferred_lighting.wgsl` already clamped its old CPU-driven count to this
-/// exact number (`min(globals.reflection_capture_count, 64u)`), so keeping
-/// it at 64 changes nothing about the shader's own worst-case cost, only
-/// where the row data and the iteration bound come from.
+/// Rows deferred lighting reads of [`REFLECTION_CAPTURES`]; placed captures
+/// beyond these are not drawn.
 pub const MAX_REFLECTION_CAPTURES: u32 = 64;
 
 #[cfg(test)]
@@ -72,6 +56,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-mod lifecycle_tests {}

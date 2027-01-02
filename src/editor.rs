@@ -2,9 +2,11 @@
 //! its level editor entries and the lights of imported models.
 
 use engine_backend::subsystems::render::EditorLinesRegistration;
+use lights_editor::bake::{LightingMode, ai_tools};
 use lights_editor::{labels, level_editor};
 use ui_level_editor::extend::{
-    CreateEntry, EnvironmentListing, EnvironmentPreset, ObjectIconRegistration,
+    AiToolNamespace, CreateEntry, EnvironmentListing, EnvironmentPreset, ObjectIconRegistration,
+    ToolModeRegistration,
 };
 
 /// The Create menu's lights ([`level_editor::MENU_LIGHTS`]).
@@ -25,6 +27,19 @@ macro_rules! menu_lights {
 
 /// Everything the plugin registers for the editor.
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
+    // ── Baking ──────────────────────────────────────────────────────────────
+
+    p.add(ToolModeRegistration {
+        origin: p.origin(),
+        id: "lights.baking",
+        order: 40,
+        make: || Box::new(LightingMode),
+    });
+    p.add(AiToolNamespace {
+        origin: p.origin(),
+        namespace: ai_tools::AI_TOOL_NAMESPACE,
+    });
+
     p.add(EditorLinesRegistration {
         origin: p.origin(),
         name: "lights.selection_guides",

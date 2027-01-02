@@ -21,7 +21,9 @@
 //   on a side that emits toward the ray's origin, in the ray's space); a ray
 //   that met nothing nearer and goes toward a sun's disc meets it at its
 //   whole length (a miss's direction). The nearer of that and the row's hit
-//   stands (`scene_nearest`); the payload is the light's row.
+//   stands (`scene_nearest`); the payload is the light's row. A ray that does
+//   not ask for them (`RAY_MASK_LIGHTS`) passes them all, one that asks for no
+//   mover those that may move.
 // - `light_rays_surface`: every row whose hit stayed the lights' gets the
 //   light's surface: black, no reflectance, emitting what a light sample of
 //   that direction carries times its density (`light_seen`, the clouds'
@@ -79,6 +81,12 @@ fn leaf_light(n: LightTreeNode) -> u32 {
     return row;
 }
 
+// Whether the ray sees `light`: in its space, of the casters it asks for.
+fn sees_light(ray: SceneRay, light: GpuLight) -> bool {
+    return scene_ray_sees_space(ray, light_space(light))
+        && (!light_is_movable(light) || (scene_ray_mask(ray) & RAY_MASK_MOVABLE) != 0u);
+}
+
 // The nearest light's surface a ray meets (its row, 0xffffffff: none, and
 // distance).
 struct Met {
@@ -105,7 +113,7 @@ fn nearest_light(ray: SceneRay, reach: f32) -> Met {
             let r = leaf_light(n);
             if r == 0xffffffffu { continue; }
             let light = lights[r];
-            if !light_has_extent(light) || !scene_ray_sees_space(ray, light_space(light)) { continue; }
+            if !light_has_extent(light) || !sees_light(ray, light) { continue; }
             let h = light_shape_hit(light, ray.origin, ray.dir);
             if h.t > 0.0 && h.t < best && h.cos_l > 0.0 && any(light_shape_radiance(light, ray.origin) > vec3<f32>(0.0)) {
                 best = h.t;
@@ -138,7 +146,7 @@ fn disc_light(ray: SceneRay) -> u32 {
         let r = leaf_light(light_tree_nodes[first + k]);
         if r == 0xffffffffu { continue; }
         let light = lights[r];
-        if light_disc_hit(light, ray.dir) && scene_ray_sees_space(ray, light_space(light)) { return r; }
+        if light_disc_hit(light, ray.dir) && sees_light(ray, light) { return r; }
     }
     return 0xffffffffu;
 }
@@ -148,6 +156,7 @@ fn light_rays_nearest(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = ray_stream_row(id);
     if i >= header.count || i >= arrayLength(&rays) { return; }
     let ray = rays[i];
+    if (scene_ray_mask(ray) & RAY_MASK_LIGHTS) == 0u { return; }
     let held = hits[i];
     let reach = scene_hit_reach(ray, held);
     let found = nearest_light(ray, reach);
@@ -215,5 +224,7 @@ fn light_rays_density(@builtin(global_invocation_id) id: vec3<u32>) {
     let chosen = light_tree_probability(q, light_tree_record(params.info.y, row));
     let ray = rays[question.row];
     densities[i] = chosen * light_shape_pdf(lights[row], q.position, ray.dir);
-    pdf_radiances[i] = vec4<f32>(seen_radiance(row, ray.origin, ray.dir), 1.0);
+    // As the sampler's own draws give it to the point (`lights_share`).
+    let share = select(1.0, lights[row].indirect_intensity, light_query_is_bounced(q));
+    pdf_radiances[i] = vec4<f32>(seen_radiance(row, ray.origin, ray.dir) * share, 1.0);
 }

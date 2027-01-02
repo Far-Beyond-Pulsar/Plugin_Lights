@@ -1,9 +1,13 @@
 //! What the lights plugin registers for a game (and the editor): every
 //! runtime contribution, grouped by the engine seam it plugs into.
 
+use engine_backend::scene::level_rules::{LevelSingletonRegistration, attached_in_level_order};
+use engine_backend::scene::level_streaming::StreamingRole;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use helio_component::components::MovabilityRegistration;
+use lights_bake::{BAKED_LIGHTING_CLASS_NAME, BakedLightingComponent};
 use lights_component::{LightComponent, ReflectionCaptureComponent, TimeOfDayComponent};
+use pulsar_scenedb::{Entity, World};
 use pulsar_world_registry::{System, systems::COMPONENTS};
 
 /// Passes the time of day and stands the sun, in the editor too.
@@ -13,6 +17,12 @@ const TIME_OF_DAY: System = System::new(
 )
 .after(&[COMPONENTS])
 .while_editing(|_| false);
+
+/// Every bake the level holds, enabled or not, in level order.
+fn bakes(world: &World) -> Vec<Entity> {
+    let held = world.query::<&BakedLightingComponent>();
+    attached_in_level_order(world, held.map(|(instance, _)| instance))
+}
 
 /// Everything the plugin registers for a game (and the editor).
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
@@ -28,7 +38,24 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         .class::<TimeOfDayComponent>(ClassSpec {
             systems: &[TIME_OF_DAY],
             ..ClassSpec::default()
+        })
+        .class::<BakedLightingComponent>(ClassSpec {
+            role: Some(StreamingRole::Resident),
+            ..ClassSpec::default()
         });
+
+    // A level has one bake, all of its light at once.
+    p.add(LevelSingletonRegistration {
+        origin: p.origin(),
+        class_name: BAKED_LIGHTING_CLASS_NAME,
+        refusal: lights_bake::ONE_BAKE,
+        instances: bakes,
+        is: |value| value.is::<BakedLightingComponent>(),
+        held: |world, instance| world.get::<BakedLightingComponent>(instance).is_some(),
+        default_is: true,
+        enabled_only: false,
+        edits_checked: false,
+    });
 
     // ── Scene ───────────────────────────────────────────────────────────────
 
@@ -78,7 +105,7 @@ mod tests {
     #[test]
     fn registers_its_builders() {
         let installed = pulsar_nebula::installed();
-        for id in ["bake.lightmap", "bake.probes"] {
+        for id in ["bake.lightmap", "bake.probes", "bake.level.light"] {
             let builder = installed.builders.iter().find(|b| b.builder.id == id);
             assert_eq!(
                 builder.map(|b| b.plugin.as_str()),

@@ -1,14 +1,17 @@
 //! What the lights plugin registers for a game that draws (and the editor). A
 //! dedicated server is built without it.
 
-use engine_backend::scene::ObjectJoinRegistration;
+use engine_backend::scene::{ObjectJoinRegistration, SceneRowsRegistration};
 use engine_backend::subsystems::render::RenderFeatureRegistration;
+use engine_backend::subsystems::render::helio_renderer::RenderHostPartRegistration;
 use engine_backend::subsystems::render::helio_renderer::{
     ViewIconImageRegistration, ViewIconRegistration,
 };
+use lights_bake::host_part::BakedLightPart;
+use lights_bake::loaded::{self, BakedLightLoader};
 use lights_component::live::LiveLights;
 use pulsar_settings::project::rendering::SettingsGroupRegistration;
-use pulsar_world_registry::SceneSubsystemRegistration;
+use pulsar_world_registry::{ScenePayloadRegistration, SceneSubsystemRegistration};
 
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // The shadow views, the light binning, the light sampler, deferred
@@ -30,6 +33,31 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     for builder in helio_pass_baked_light::builders(p.origin()) {
         p.add(builder);
     }
+
+    // The level's bake, from its file.
+    p.add(SceneSubsystemRegistration {
+        origin: p.origin(),
+        name: BakedLightLoader::NAME,
+        install: |scene| scene.register_subsystem(BakedLightLoader::default()),
+    });
+
+    // Nothing is handed to the renderer: this keeps a host that draws on
+    // demand stepping the scene while the file is read and laid out.
+    p.add(ScenePayloadRegistration {
+        origin: p.origin(),
+        key: BakedLightLoader::NAME,
+        publish: |_, _| None,
+        settling: loaded::is_settling,
+    });
+
+    p.add(RenderHostPartRegistration {
+        origin: p.origin(),
+        name: "lights.baked",
+        new: || Box::new(BakedLightPart::default()),
+    });
+
+    // The editor's bake of a level, as Nebula runs it, on an agent too.
+    p.add(lights_bake::remote::builder(p.origin()));
 
     // The project's `shadows` settings group.
     p.add(SettingsGroupRegistration {
@@ -53,6 +81,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         owner_bounds: None,
         register_columns: lights_component::register_columns,
         derivation: lights_component::light_join,
+    });
+
+    // The reflection captures' source rows and the row join that places them.
+    p.add(SceneRowsRegistration {
+        origin: p.origin(),
+        name: "lights.reflection_captures",
+        register_columns: lights_component::register_capture_columns,
+        derivation: Some(lights_component::capture_derivation),
     });
 
     // The light icons' image, drawn over the rows the lights' join publishes.

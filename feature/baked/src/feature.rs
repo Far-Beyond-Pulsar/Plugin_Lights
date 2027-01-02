@@ -1,7 +1,7 @@
 //! Baked lighting as a feature: what it adds to a graph while a bake is
 //! installed.
 //!
-//! A host bakes (`helio_light_host::bake_lighting`) and installs the result as the
+//! A host bakes ([`crate::BakeJob`]) and installs the result as the
 //! [`BakedLighting`] setting, which rebuilds the graph. Building, the
 //! feature's preparer requests the G-buffer surface payload
 //! `helio_mesh_api::LIGHTMAP_UV` (so the meshes' drawer writes each
@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar, NodeBuild, NodeDescriptor};
 use helio_frame_api::lighting::{inputs_order, InputsOrder};
+use helio_frame_api::rays::light_samples;
 use helio_frame_api::{FrameNode, Slot};
 
 use crate::data::BakedData;
@@ -76,7 +77,7 @@ impl Feature for BakedLightingFeature {
             node(
                 "bake_inject",
                 "Bake: Inject",
-                "Publishes the installed bake's frame inputs: lightmap regions and reflection probes. Builds nothing without a bake.",
+                "Publishes the installed bake's frame inputs: lightmap regions and reflection captures' cubes. Builds nothing without a bake.",
                 |build| {
                     if let Some(data) = installed(build) {
                         build.graph.add_pass(Box::new(BakeInjectPass::new(data)));
@@ -97,7 +98,9 @@ impl Feature for BakedLightingFeature {
                     let read = inputs_order(build.env) == InputsOrder::BeforeLighting;
                     match installed(build) {
                         Some(data) if read && data.has_lightmap() => {
-                            let pass = BakedIrradiancePass::new(build.env.device, data);
+                            let sampled = light_samples::pixels_sampled(build.env);
+                            let device = build.env.device;
+                            let pass = BakedIrradiancePass::new(device, data, sampled);
                             build.graph.add_pass(Box::new(pass));
                         }
                         _ => {}

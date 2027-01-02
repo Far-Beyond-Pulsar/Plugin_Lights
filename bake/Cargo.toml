@@ -1,0 +1,83 @@
+[package]
+name = "lights_bake"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Baked lighting (pulsar.lights): the component a level holds its bake with, what loads and shows it, and the bake of a level"
+
+[features]
+default = ["gpu"]
+# What traces and shows the light. A dedicated server builds the component
+# without it.
+gpu = [
+    "dep:wgpu",
+    "dep:helio",
+    "dep:helio-pass-baked-light",
+    "dep:helio-mesh-api",
+    "dep:helio-pass-reference",
+    "dep:meshes_component",
+    "dep:lights_component",
+    "dep:engine_backend",
+    "dep:pulsar_nebula",
+    "dep:tempfile",
+    "dep:pulsar_content",
+    "dep:pulsar_plugins",
+    "dep:engine_fs",
+    "dep:engine_state",
+    "dep:editor_task_queue",
+    "dep:profiling",
+    "dep:twox-hash",
+    "dep:rayon",
+    "dep:bincode",
+    "dep:lz4_flex",
+    "dep:bytemuck",
+]
+# The asset picker of the bake's path.
+editor = ["gpu", "dep:ui_common", "dep:gpui-ce", "pulsar_reflection/prims-gpui"]
+
+[dependencies]
+engine_class_derive = { workspace = true }
+pulsar_reflection = { workspace = true }
+pulsar_scenedb = { workspace = true }
+pulsar_scene_model = { workspace = true }
+pulsar_world_registry = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+# The engine-class derive logs through it.
+tracing = { workspace = true }
+glam = { workspace = true }
+wgpu = { workspace = true, optional = true }
+helio = { workspace = true, optional = true }
+helio-pass-baked-light = { workspace = true, optional = true }
+helio-mesh-api = { workspace = true, optional = true }
+# The path tracer that finds the light.
+helio-pass-reference = { workspace = true, optional = true }
+# What a bake lights, and the captures it gives cubes.
+meshes_component = { path = "../../meshes/component", optional = true }
+lights_component = { path = "../component", optional = true }
+engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false, features = ["render"], optional = true }
+engine_fs = { workspace = true, optional = true }
+engine_state = { workspace = true, optional = true }
+editor_task_queue = { workspace = true, optional = true }
+profiling = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+# The bake as a job, and the project it unpacks on an agent.
+pulsar_nebula = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+# What of the project the level needs.
+pulsar_content = { workspace = true, optional = true }
+pulsar_plugins = { workspace = true, optional = true }
+twox-hash = { workspace = true, features = ["xxhash3_64", "xxhash3_128"], optional = true }
+# The file's bytes.
+bincode = { workspace = true, features = ["default", "serde"], optional = true }
+lz4_flex = { workspace = true, features = ["std", "safe-encode", "safe-decode"], optional = true }
+bytemuck = { workspace = true, optional = true }
+# What `asset_path_type!` expands to for the editor.
+ui_common = { workspace = true, optional = true }
+gpui-ce = { workspace = true, optional = true }
+
+[package.metadata.cargo-shear]
+ignored = ["gpui-ce", "ui_common"]
+
+[lints]
+workspace = true

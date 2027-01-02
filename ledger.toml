@@ -162,7 +162,7 @@ crate = "helio-pass-deferred-light"
 in_default_graph = false
 reads = ["environment_probes", "scene_lights"]
 owner = "helio-presets (mapping); helio-pass-deferred-light (algorithm)"
-disposition = "keep: reads scene_lights (joined from LightSourceRow) and water_volumes (joined from WaterVolumeSourceRow); environment_probes (reflection captures) has no authored producer yet (#1054)"
+disposition = "keep: reads scene_lights (joined from LightSourceRow) and water_volumes (joined from WaterVolumeSourceRow); environment_probes (joined from ReflectionCaptureSourceRow)"
 target_contract = "Phase 6; 03-gpu-reflection-and-rendering.md"
 test = "plugins/installed/tests/render_acceptance.rs (meshes_and_lights_reach_the_frame_from_every_producer); plugins/installed/tests/render_acceptance.rs (environment_components_reach_the_frame); plugins/vendor/water/tests/scene_rows.rs; plugins/installed/tests/render_acceptance.rs (every_pass_of_the_editor_graph_runs)"
 status = "verified"
@@ -213,11 +213,11 @@ status = "verified"
 key = "environment_probes"
 producers = ["ReflectionCaptureComponent"]
 consumers = ["helio-pass-deferred-light"]
-owner = "helio_pass_deferred_light::components::ReflectionCaptureComponent (the only schema); no engine writer"
-disposition = "unfinished (Phase 4; tracked in #1054): captures need baked cubemap layers; the engine runs no probe baker"
+owner = "helio_pass_deferred_light::components::ReflectionCaptureRow (the only schema); written by helio_pass_deferred_light::scene_rows"
+disposition = "derived: the captures' row join places each enabled capture that has a baked cube (pulsar.bake) by its owner's transform"
 target_contract = "Phase 4; 03-gpu-reflection-and-rendering.md"
-test = "tracked in #1054"
-status = "unfinished"
+test = "plugins/vendor/lights/tests/scene_join_rows.rs (reflection_captures_with_a_cube_are_placed_and_packed)"
+status = "verified"
 
 [[class]]
 name = "LightComponent"
@@ -235,12 +235,12 @@ notes = "Phase 0's failures (payloads that did not hydrate, lights added after t
 name = "ReflectionCaptureComponent"
 category = "Rendering"
 world_registered = true
-own_gpu_columns = false
-owner = "helio_component::components::reflection_capture_component"
-disposition = "unfinished, Phase 4 (tracked in #1054): a capture contributes only through a baked cubemap layer and the engine runs no probe baker. Declared with declare_unfinished_component!: the properties card shows the reason and issue, and the first attach logs them once"
+own_gpu_columns = true
+owner = "lights_component::reflection_capture"
+disposition = "render: every write derives its ReflectionCaptureSourceRow (reflection_capture_sources), which the captures' row join places by the owner; a capture shows the cube the level's lighting bake (pulsar.bake) traced for it"
 target_contract = "Phase 4; 03-gpu-reflection-and-rendering.md"
-test = "plugins/vendor/lights/tests/unfinished_components.rs; tracked in #1054"
-status = "unfinished"
+test = "plugins/vendor/lights/tests/scene_join_rows.rs (reflection_captures_with_a_cube_are_placed_and_packed)"
+status = "verified"
 
 [[class]]
 name = "TimeOfDayComponent"

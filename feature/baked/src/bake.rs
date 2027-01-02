@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::LightBakeConfig;
 use crate::data::BakedData;
-use crate::{LightmapConfig, ProbeConfig};
+use crate::{Bake as Baked, LightmapConfig, ProbeConfig, SurfaceKey};
+use glam::Vec3;
+use helio_mesh_api::{baked_object_row, LightmapRegion};
 
 /// The rows one workgroup of the lightmap shader bakes.
 const ROWS_PER_GROUP: u32 = 8;
@@ -451,12 +453,102 @@ fn bake_across(
         .and_then(|_| made.next())
         .map(|bytes| baking::decode(&bytes))
         .transpose();
-    Ok(BakedData::upload_to_gpu(
-        device,
-        queue,
-        lightmap.map_err(BakeError)?,
-        probes.map_err(BakeError)?,
-    ))
+    let bake = to_bake(lightmap.map_err(BakeError)?, probes.map_err(BakeError)?);
+    let data = BakedData::upload(device, queue, &bake);
+    // A builder's mesh id names its object's row.
+    let rows = bake.surfaces().map(|key| (key, key.object as u32));
+    data.place(device, queue, rows);
+    Ok(data)
+}
+
+/// The builders' results as a [`Bake`]: one surface a mesh, named by its object
+/// row, and a cube a probe position.
+fn to_bake(lightmap: Option<CachedLightmap>, probes: Option<CachedProbes>) -> Baked {
+    Baked::from_parts(
+        lightmap.map(|lm| {
+            let size = [lm.width, lm.height];
+            let light: Vec<_> = rgb(&lm.texels, lm.is_f32)
+                // The bakers give irradiance; the frame reads it over pi.
+                .map(|light| light * std::f32::consts::FRAC_1_PI)
+                .collect();
+            let half = [0.5 / lm.width.max(1) as f32, 0.5 / lm.height.max(1) as f32];
+            let regions = lm
+                .atlas_regions
+                .iter()
+                .filter_map(|r| {
+                    let key = SurfaceKey {
+                        object: u128::from(baked_object_row(r.mesh_id)?),
+                        section: 0,
+                    };
+                    let region = LightmapRegion {
+                        offset: r.uv_offset,
+                        scale: r.uv_scale,
+                        clamp_min: [r.uv_offset[0] + half[0], r.uv_offset[1] + half[1]],
+                        clamp_max: [
+                            r.uv_offset[0] + r.uv_scale[0] - half[0],
+                            r.uv_offset[1] + r.uv_scale[1] - half[1],
+                        ],
+                    };
+                    Some((key, region))
+                })
+                .collect();
+            (size, regions, light)
+        }),
+        probes
+            .filter(|probes| !probes.positions.is_empty() && !probes.is_rgbe)
+            .map(|probes| cubes_of(&probes)),
+    )
+}
+
+/// The RGB of RGBA texels.
+fn rgb(texels: &[u8], is_f32: bool) -> impl Iterator<Item = Vec3> + '_ {
+    let size = if is_f32 { 16 } else { 8 };
+    texels.chunks_exact(size).map(move |texel| {
+        let channel = |c: usize| {
+            if is_f32 {
+                bytemuck::pod_read_unaligned::<f32>(&texel[4 * c..4 * c + 4])
+            } else {
+                half::f16::from_le_bytes([texel[2 * c], texel[2 * c + 1]]).to_f32()
+            }
+        };
+        Vec3::new(channel(0), channel(1), channel(2))
+    })
+}
+
+/// The probes' cubes with every mip down to one texel: the face size, and each
+/// probe's texels. A mip the baker left out is averaged from the one above.
+fn cubes_of(probes: &CachedProbes) -> (u32, Vec<Vec<Vec3>>) {
+    let face = probes.face_resolution;
+    let cubes = probes
+        .face_data
+        .chunks_exact(probes.bytes_per_probe.max(1))
+        .map(|bytes| {
+            let texels: Vec<Vec3> = rgb(bytes, true).collect();
+            let mut cube: Vec<Vec3> = Vec::new();
+            let (mut from, mut above) = (0, 0);
+            for mip in 0..crate::cubes::mips(face) {
+                let side = (face >> mip) as usize;
+                let len = 6 * side * side;
+                let start = cube.len();
+                if mip < probes.mip_levels && from + len <= texels.len() {
+                    cube.extend_from_slice(&texels[from..from + len]);
+                    from += len;
+                } else {
+                    for i in 0..len {
+                        let (f, x, y) = (i / (side * side), i % side, (i / side) % side);
+                        let up = |dx: usize, dy: usize| {
+                            cube[above + f * 4 * side * side + (2 * y + dy) * 2 * side + 2 * x + dx]
+                        };
+                        let sum = up(0, 0) + up(1, 0) + up(0, 1) + up(1, 1);
+                        cube.push(sum * 0.25);
+                    }
+                }
+                above = start;
+            }
+            cube
+        })
+        .collect();
+    (face, cubes)
 }
 
 #[cfg(test)]
