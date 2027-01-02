@@ -62,7 +62,6 @@ fn a_crowns_light_through_its_leaves_is_a_broad_lobe() {
         return;
     };
     let source = helio_core::shader::resolve_with(KERNEL, &[SURFACE_SNIPPET, BSDF_SNIPPET]);
-    #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(source),

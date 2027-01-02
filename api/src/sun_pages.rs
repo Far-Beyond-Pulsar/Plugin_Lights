@@ -2422,7 +2422,7 @@ mod tests {
                 primary: 0,
                 settled: frame > 30,
                 asked: asking.into_iter().map(|a| (a, words.clone())).collect(),
-                changes: if frame % 7 == 0 {
+                changes: if frame.is_multiple_of(7) {
                     vec![ChangedBox {
                         volume: Some(0),
                         corners: corners(c, c + DVec3::splat(3.0)),
@@ -2865,12 +2865,12 @@ mod tests {
             primary: 0,
             settled: frame % 100 > 60,
             asked: asking.into_iter().map(|a| (a, words.clone())).collect(),
-            changes: if frame % 7 == 0 {
+            changes: if frame.is_multiple_of(7) {
                 vec![changed(1.5, f64::INFINITY)]
             } else {
                 Vec::new()
             },
-            refined: if frame % 3 == 0 {
+            refined: if frame.is_multiple_of(3) {
                 vec![changed(10.0, 0.2)]
             } else {
                 Vec::new()

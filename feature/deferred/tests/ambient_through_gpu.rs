@@ -54,7 +54,6 @@ fn run(kernel: &str, names: &[&str], count: u64) -> Option<Vec<[f32; 4]>> {
             name,
         ));
     }
-    #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(source.into()),

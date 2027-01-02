@@ -6,14 +6,14 @@
 use lights_plugin as _;
 
 // Link the components into this test binary.
-#[allow(unused_imports)]
+#[expect(unused_imports)]
 use lights_component::ReflectionCaptureComponent as _;
-#[allow(unused_imports)]
 use meshes_component as _;
 
 #[test]
 fn unfinished_components_declare_why_and_their_issue() {
-    for (class, issue) in [("ReflectionCaptureComponent", 1054)] {
+    {
+        let (class, issue) = ("ReflectionCaptureComponent", 1054);
         let unfinished = pulsar_world_registry::unfinished_component(class)
             .unwrap_or_else(|| panic!("{class} is not declared unfinished"));
         assert!(!unfinished.reason.is_empty(), "{class} declares no reason");

@@ -267,23 +267,6 @@ impl Default for GpuLight {
         }
     }
 }
-#[cfg(test)]
-mod ray_shadow_tests {
-    use super::*;
-    #[test]
-    fn explicit_shadow_intent_survives_atlas_assignment() {
-        let mut light = GpuLight::default();
-        light.shadow_index = 0;
-        assert!(light.ray_traced_shadows());
-        light.set_ray_traced_shadows(true);
-        light.shadow_index = u32::MAX;
-        assert!(light.ray_traced_shadows());
-        light.set_ray_traced_shadows(false);
-        light.shadow_index = 0;
-        assert!(!light.ray_traced_shadows());
-    }
-}
-
 // ── The authored row ──────────────────────────────────────────────────────
 
 /// The light list's row as SceneDB stores it: [`GpuLight`] itself, so no
@@ -300,3 +283,20 @@ unsafe impl pulsar_scenedb::Pod for GpuLight {}
 /// (a SceneDB component stored under this key, or a scene derivation).
 pub const SCENE_LIGHTS: helio_core::BufferContract<LightRow> =
     helio_core::BufferContract::new(LIGHT_LIST);
+
+#[cfg(test)]
+mod ray_shadow_tests {
+    use super::*;
+    #[test]
+    fn explicit_shadow_intent_survives_atlas_assignment() {
+        let mut light = GpuLight::default();
+        light.shadow_index = 0;
+        assert!(light.ray_traced_shadows());
+        light.set_ray_traced_shadows(true);
+        light.shadow_index = u32::MAX;
+        assert!(light.ray_traced_shadows());
+        light.set_ray_traced_shadows(false);
+        light.shadow_index = 0;
+        assert!(!light.ray_traced_shadows());
+    }
+}

@@ -10,5 +10,5 @@ fn packed_shadow_abi_and_bounded_pool() {
         16 + 128 * MAX_SHADOW_CASTERS
     );
     assert_eq!(MAX_SHADOW_FACES, 6 * MAX_SHADOW_CASTERS);
-    assert!(MAX_SHADOW_CASTERS > 42);
+    const { assert!(MAX_SHADOW_CASTERS > 42) };
 }

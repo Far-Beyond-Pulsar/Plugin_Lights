@@ -305,7 +305,7 @@ fn a_disabled_plugin_has_no_nodes_and_a_graph_naming_them_says_so() {
             "{kind}"
         );
         let expected = format!("missing node `{kind}` (plugin {PLUGIN} disabled)");
-        assert!(messages.iter().any(|m| *m == expected), "{messages:?}");
+        assert!(messages.contains(&expected), "{messages:?}");
     }
     // Enabled again, the registry follows.
     for (kind, ..) in NODES {
