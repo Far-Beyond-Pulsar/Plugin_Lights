@@ -52,6 +52,7 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     editor::build(p);
 }
 
+pub use lights_bake;
 pub use lights_component;
 #[cfg(feature = "editor")]
 pub use lights_editor;

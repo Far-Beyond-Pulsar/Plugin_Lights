@@ -62,6 +62,11 @@ inventory = { workspace = true }
 # with the meshes these tests light and pick against.
 pulsar_scenedb = { workspace = true }
 meshes_plugin = { workspace = true }
+# What else draws the room a bake is tested in (`tests/level_bake.rs`).
+default_pipelines_plugin = { workspace = true }
+materials_plugin = { workspace = true }
+post_plugin = { workspace = true }
+engine_state = { workspace = true }
 meshes_component = { workspace = true }
 helio-mesh-api = { workspace = true }
 helio-pass-object-batch = { workspace = true }
