@@ -45,7 +45,7 @@ fn scene_db(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) -> pulsar_scen
     helio_light_host::register_columns(&mut store, device);
     // Registered before any billboard exists: the column alone must not
     // wake the billboard pass.
-    BillboardComponent::register_gpu_columns_growable(&mut store, 64, device);
+    BillboardComponent::register_gpu_columns_growable(&store, 64, device);
     scene_db
         .world
         .attach_gpu_mirror(pulsar_scenedb::gpu::GpuMirrorHandle::new(

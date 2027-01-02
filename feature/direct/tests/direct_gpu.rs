@@ -2013,7 +2013,6 @@ impl LacquerPass {
             }),
             Some(helio_frame_api::gbuffer::LOBES_FORMAT.into()),
         ];
-        #[allow(clippy::disallowed_methods)] // a test's one-off pipeline, not a pass's
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Lacquer"),
             layout: None,

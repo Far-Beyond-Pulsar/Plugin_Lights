@@ -30,7 +30,6 @@ fn distances(faces: &[(Mat4, f32)]) -> Option<Vec<f32>> {
 }}",
         function("perspective_shadow_linear_depth")
     );
-    #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(source.into()),

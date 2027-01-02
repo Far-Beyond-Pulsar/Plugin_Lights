@@ -3,6 +3,9 @@
 //! the user changed; and a file without lamps imports as it always did.
 
 // The plugins as the editor links them: their roots, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use lights_plugin as _;
 use meshes_plugin as _;
 
