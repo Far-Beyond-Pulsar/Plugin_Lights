@@ -16,6 +16,8 @@ helio-pass-light-direct = { workspace = true }
 # The denoiser the lights' signals are filtered by.
 helio-pass-denoise = { workspace = true }
 helio-pass-shadow-matrix = { workspace = true }
+# The path tracer a lighting result is judged against.
+helio-pass-reference = { workspace = true }
 pulsar_scenedb = { workspace = true }
 wgpu = { workspace = true }
 
