@@ -309,10 +309,13 @@ impl ShadowDirtyBuffers {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ShadowFaceMode {
-    /// Drawn in place against the light's desired matrix.
+    /// Both layers are drawn in place against the light's desired matrix. The
+    /// CPU knows the static layer to be stale, or the light to follow the camera.
     InPlace = 0,
-    /// Static layer is being rebuilt across frames into the spread back tile;
-    /// only the dynamic layer draws in place against the published matrix.
+    /// Only the dynamic layer draws, in place against the published matrix: the
+    /// static layer is not known to be stale (the face may be clean altogether,
+    /// which the GPU's dirty words say), its rebuild waits for room in the
+    /// budget, or it is being rebuilt across frames into the spread back tile.
     Held = 1,
     /// Final slice of a spread static rebuild reaches the atlas; dynamic layer
     /// and transmittance draw against the spread frozen matrix.

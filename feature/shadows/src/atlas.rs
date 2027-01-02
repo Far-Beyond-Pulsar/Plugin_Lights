@@ -37,7 +37,6 @@ const RETIRE_WORD_CAPACITY: u64 = 2 + MAX_SHADOW_FACES as u64;
 const MAX_SPREAD_SLICES: u32 = 64;
 const MATRIX_ROW_BYTES: u64 = 96;
 const SYNC_SPLITS_BIT: u32 = 0x0100_0000;
-const STATIC_UNDRAWN_BIT: u32 = 0x0200_0000;
 
 fn spread_slices(triangles: u64, limit: u64) -> u32 {
     if limit == 0 {
@@ -46,6 +45,81 @@ fn spread_slices(triangles: u64, limit: u64) -> u32 {
     triangles
         .div_ceil(limit)
         .clamp(1, u64::from(MAX_SPREAD_SLICES)) as u32
+}
+
+/// How much a face needs its visit, least first: the faces that are known to
+/// be dirty take the frame's slots and budget before those that may be clean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Need {
+    /// The CPU knows of nothing: only the GPU knows whether a caster changed here.
+    Idle,
+    /// It was dirty a few frames ago.
+    Lingering,
+    /// The CPU knows it to be dirty, or it is a cascade following the camera.
+    Dirty,
+}
+
+/// What the CPU knows of a face when it plans the frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct FaceState {
+    /// Its static layer must be rebuilt whatever the GPU's bits say.
+    static_dirty: bool,
+    /// A sun cascade in a frame the camera moves.
+    cascade_live: bool,
+    /// The dirty bits last read back.
+    pending_bits: u32,
+    lingering: bool,
+    /// It has a drawn map and the GPU gates its draws, so a visit costs no
+    /// more than a look at its dirty words.
+    idle: bool,
+}
+
+impl FaceState {
+    /// `None`: the face is not visited.
+    fn need(&self) -> Option<Need> {
+        let visited = self.lingering || self.idle;
+        if self.static_dirty || self.cascade_live || (visited && self.pending_bits != 0) {
+            Some(Need::Dirty)
+        } else if self.lingering {
+            Some(Need::Lingering)
+        } else {
+            self.idle.then_some(Need::Idle)
+        }
+    }
+
+    /// Whether the visit opens the static layer. Some casters of that layer are
+    /// listed on the CPU, only for the faces it knows to need them: a face the
+    /// GPU alone knows to have moved keeps its layer and its matrix until its
+    /// bits are read back.
+    fn opens_static(&self) -> bool {
+        self.static_dirty || self.cascade_live || self.pending_bits & STATIC_DIRTY_BIT != 0
+    }
+}
+
+/// A face that wants a visit this frame.
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    face: usize,
+    static_dirty: bool,
+    opens_static: bool,
+    /// Its static layer is redrawn over several frames.
+    spread: bool,
+    /// While its static layer waits, its movable casters are drawn over the one
+    /// it has: it has one, drawn for the light as it is, and they may have
+    /// changed.
+    holds: bool,
+    need: Need,
+    urgency: f32,
+}
+
+/// Puts `candidates` in the order they take the frame's slots and budget.
+fn rank(candidates: &mut [Candidate]) {
+    candidates.sort_by(|a, b| {
+        b.need
+            .cmp(&a.need)
+            .then(b.urgency.total_cmp(&a.urgency))
+            .then(a.face.cmp(&b.face))
+    });
 }
 
 struct DirtyReadback {
@@ -87,8 +161,6 @@ struct RetireHandoff {
     schedule_frame: u64,
     static_generation: u64,
     material_epoch: u64,
-    /// The static layer was not opened this frame.
-    static_undrawn: bool,
     desired_matrices: Option<wgpu::Buffer>,
     published_matrices: Option<wgpu::Buffer>,
     frozen_matrices: Option<wgpu::Buffer>,
@@ -118,7 +190,6 @@ impl Default for RetireHandoff {
             schedule_frame: 0,
             static_generation: 0,
             material_epoch: 0,
-            static_undrawn: false,
             desired_matrices: None,
             published_matrices: None,
             frozen_matrices: None,
@@ -203,6 +274,8 @@ pub struct ShadowAtlasPass {
     material_refresh: MaterialRefresh,
     face_light_gen: Vec<u64>,
     face_last_update: Vec<u64>,
+    /// The frame a face's static rebuild last found no room in the budget.
+    face_deferred: Vec<u64>,
     face_strength: Vec<f32>,
     face_strength_written: Vec<(f32, u64)>,
     face_ownership: Vec<(u32, ShadowTile)>,
@@ -234,9 +307,7 @@ pub struct ShadowAtlasPass {
     unfinished: bool,
 
     // Reusable scratch
-    candidates: Vec<(usize, bool, bool, f32)>,
-    /// Drawn faces with nothing the CPU knows to redraw, and their scores.
-    idle: Vec<(usize, f32)>,
+    candidates: Vec<Candidate>,
     clear_scratch: Vec<[u32; 4]>,
     transmittance_clear_scratch: Vec<[u32; 4]>,
 }
@@ -701,6 +772,7 @@ impl ShadowAtlasPass {
             material_refresh: MaterialRefresh::new(MAX_SHADOW_FACES),
             face_light_gen: vec![u64::MAX; MAX_SHADOW_FACES],
             face_last_update: vec![0; MAX_SHADOW_FACES],
+            face_deferred: vec![0; MAX_SHADOW_FACES],
             face_strength: vec![0.0; MAX_SHADOW_FACES],
             face_strength_written: vec![(-1.0, u64::MAX); MAX_SHADOW_FACES],
             face_ownership: vec![(0, ShadowTile::default()); MAX_SHADOW_FACES],
@@ -723,7 +795,6 @@ impl ShadowAtlasPass {
             active_spread_job: None,
             unfinished: false,
             candidates: Vec::new(),
-            idle: Vec::new(),
             clear_scratch: Vec::new(),
             transmittance_clear_scratch: Vec::new(),
         };
@@ -803,7 +874,10 @@ impl ShadowAtlasPass {
         };
         for u in retired {
             if u.mode == ShadowFaceMode::Held {
-                self.face_last_update[u.face] = u.schedule_frame;
+                // A deferred face keeps its age, or it would never reach its turn.
+                if self.face_deferred[u.face] != u.schedule_frame {
+                    self.face_last_update[u.face] = u.schedule_frame;
+                }
                 continue;
             }
             if u.static_dirty {
@@ -992,8 +1066,6 @@ impl RenderPass for ShadowAtlasPass {
 
         let mut candidates = std::mem::take(&mut self.candidates);
         candidates.clear();
-        let mut idle = std::mem::take(&mut self.idle);
-        idle.clear();
         let fade_step = 1.0 / data.budget.fade_frames.max(1) as f32;
         for (slot, r) in residency.residents.iter().enumerate() {
             for (f, t) in r.tiles.iter().enumerate() {
@@ -1030,10 +1102,8 @@ impl RenderPass for ShadowAtlasPass {
                     || self.material_refresh.due(face, self.schedule_frame);
                 self.unfinished |= face_unfinished(static_dirty, self.face_strength[face], target);
                 let tris = hints.triangles.get(face).copied().unwrap_or(0);
-                let spread = !changed
-                    && self.face_last_update[face] != 0
-                    && r.flags & 16 == 0
-                    && spread_slices(tris, limit) > 1;
+                let cached = !changed && self.face_last_update[face] != 0;
+                let spread = cached && r.flags & 16 == 0 && spread_slices(tris, limit) > 1;
                 // Directional cascades follow the camera (and the 1-frame-lagged
                 // HiZ view-depth bounds) on the GPU in `ShadowMatrixPass` ->
                 // `ShadowDirty` BEFORE `dirty_readback` returns on the CPU. Keep
@@ -1045,25 +1115,50 @@ impl RenderPass for ShadowAtlasPass {
                 if directional_cascade_live {
                     self.recently_dirty[face] = self.recently_dirty[face].max(1);
                 }
-                if !static_dirty && self.recently_dirty[face] == 0 {
-                    // A caster spawned, moved or despawned this frame dirties
-                    // the face on the GPU, which the CPU hears of frames
-                    // later: offer its moving layer anyway, and let the dirty
-                    // word gate the clear and the draws. Without indirect
-                    // counts nothing gates them, so such a device waits.
-                    if self.supports_multi_draw_count && self.face_last_update[face] != 0 {
-                        idle.push((face, r.score));
-                    }
+                // The sun's splits are in the row of its face 4, which has no tile:
+                // cascade 0 publishes them, so it is visited for that row's bits too.
+                let splits_changed =
+                    r.light_type == 0 && f == 0 && self.recently_dirty[face + 4] > 0;
+                // A caster that spawned, moved or despawned this frame dirties
+                // the faces that see it on the GPU, which the CPU hears of
+                // frames later. So every drawn face is visited every frame, and
+                // the dirty words pick what is cleared and drawn. Without a GPU
+                // draw count nothing gates the draws, and a face waits for its
+                // words there.
+                let gated = self.supports_multi_draw_count && self.face_last_update[face] != 0;
+                let state = FaceState {
+                    static_dirty,
+                    cascade_live: directional_cascade_live,
+                    pending_bits: self.pending_bits[face],
+                    lingering: self.recently_dirty[face] > 0 || splits_changed,
+                    idle: gated,
+                };
+                let Some(need) = state.need() else {
                     continue;
-                }
+                };
+                // Idle faces go by score alone: when not all fit, the ones that
+                // matter most are looked at every frame, and the others wait
+                // for their dirty words.
                 let age = self
                     .schedule_frame
                     .saturating_sub(self.face_last_update[face]) as f32;
-                let urgency = if changed { 1.0e6 } else { r.score + age * 0.01 };
-                candidates.push((face, static_dirty, spread, urgency));
+                let urgency = match need {
+                    _ if changed => 1.0e6,
+                    Need::Idle => r.score,
+                    _ => r.score + age * 0.01,
+                };
+                candidates.push(Candidate {
+                    face,
+                    static_dirty,
+                    opens_static: state.opens_static(),
+                    spread,
+                    holds: cached && (state.idle || state.lingering),
+                    need,
+                    urgency,
+                });
             }
         }
-        candidates.sort_by(|a, b| b.3.total_cmp(&a.3).then(a.0.cmp(&b.0)));
+        rank(&mut candidates);
 
         let mut updates = 0u32;
         let mut texels = 0u32;
@@ -1072,14 +1167,14 @@ impl RenderPass for ShadowAtlasPass {
         if self.spread_enabled && self.spread_active.is_none() {
             let next = candidates
                 .iter()
-                .filter(|&&(face, static_dirty, spread, _)| {
-                    spread
-                        && (static_dirty
-                            || (self.pending_bits[face] & STATIC_DIRTY_BIT != 0
-                                && self.pending_frame > self.face_swapped[face]))
+                .filter(|c| {
+                    c.spread
+                        && (c.static_dirty
+                            || (self.pending_bits[c.face] & STATIC_DIRTY_BIT != 0
+                                && self.pending_frame > self.face_swapped[c.face]))
                 })
-                .min_by_key(|&&(face, ..)| self.face_swapped[face]);
-            if let Some(&(face, ..)) = next {
+                .min_by_key(|c| self.face_swapped[c.face]);
+            if let Some(&Candidate { face, .. }) = next {
                 let r = &residency.residents[face / 6];
                 let tris = hints.triangles.get(face).copied().unwrap_or(0);
                 self.spread_active = Some(SpreadRedraw {
@@ -1100,29 +1195,48 @@ impl RenderPass for ShadowAtlasPass {
         let redraw = self.spread_active;
         let swap = redraw.filter(|r| r.next + 1 == r.slices).map(|r| r.began);
 
-        for &(face, static_dirty, spread, _) in &candidates {
+        for &Candidate {
+            face,
+            static_dirty,
+            opens_static,
+            spread,
+            holds,
+            ..
+        } in &candidates
+        {
+            let held = ShadowFaceService {
+                face,
+                static_dirty: false,
+                mode: ShadowFaceMode::Held,
+            };
             if spread || redraw.is_some_and(|r| r.began.face == face) {
-                if self.recently_dirty[face] > 0
+                if holds
                     && swap.is_none_or(|s| s.face != face)
                     && free_visits < MAX_UNMETERED_FACES_PER_FRAME
                 {
                     free_visits += 1;
-                    self.selected.push(ShadowFaceService {
-                        face,
-                        static_dirty: false,
-                        mode: ShadowFaceMode::Held,
-                    });
+                    self.selected.push(held);
                 }
                 continue;
             }
             let r = &residency.residents[face / 6];
             let tile = r.tiles[face % 6];
-            let layers = 3;
+            let layers = if opens_static { 3 } else { 1 };
             let cost = tile.size * tile.size * layers;
             if static_dirty || !self.supports_multi_draw_count {
                 if updates + layers > data.budget.updates_per_frame
                     || texels + cost > data.budget.update_texels_per_frame
                 {
+                    // Without a GPU draw count the held draws are not
+                    // gated, and the budget is what bounds them.
+                    if holds
+                        && self.supports_multi_draw_count
+                        && free_visits < MAX_UNMETERED_FACES_PER_FRAME
+                    {
+                        free_visits += 1;
+                        self.face_deferred[face] = self.schedule_frame;
+                        self.selected.push(held);
+                    }
                     continue;
                 }
                 updates += layers;
@@ -1136,25 +1250,13 @@ impl RenderPass for ShadowAtlasPass {
             self.selected.push(ShadowFaceService {
                 face,
                 static_dirty,
-                mode: ShadowFaceMode::InPlace,
+                mode: if opens_static {
+                    ShadowFaceMode::InPlace
+                } else {
+                    ShadowFaceMode::Held
+                },
             });
         }
-        // Idle faces take the free visits the dirty ones left, best first. They
-        // are held: the static layer and the published matrix stay.
-        idle.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        for &(face, _) in idle
-            .iter()
-            .filter(|&&(face, _)| swap.is_none_or(|s| s.face != face))
-            .take(MAX_UNMETERED_FACES_PER_FRAME - free_visits)
-        {
-            free_visits += 1;
-            self.selected.push(ShadowFaceService {
-                face,
-                static_dirty: false,
-                mode: ShadowFaceMode::Held,
-            });
-        }
-        self.idle = idle;
         self.last_visits = (self.selected.len().saturating_sub(free_visits), free_visits);
         if let Some(began) = swap {
             self.selected.push(ShadowFaceService {
@@ -1195,14 +1297,7 @@ impl RenderPass for ShadowAtlasPass {
         }
         self.clear_scratch = clear_jobs;
 
-        let static_work = !self.supports_multi_draw_count
-            || self.selected.iter().any(|svc| {
-                svc.mode == ShadowFaceMode::InPlace
-                    && (svc.static_dirty
-                        || self.pending_bits[svc.face] & STATIC_DIRTY_BIT != 0
-                        || ((self.camera_moved || self.camera_moved_prev)
-                            && residency.residents[svc.face / 6].light_type == 0))
-            });
+        let static_work = static_jobs > 0;
         self.static_work = static_work;
         self.static_jobs = static_jobs;
 
@@ -1286,7 +1381,7 @@ impl RenderPass for ShadowAtlasPass {
 
         // Clear serviced static and dynamic depth pages before drawers run.
         if serviced > 0 {
-            if static_work && static_jobs > 0 {
+            if static_work {
                 ctx.begin_gpu_scope(&mut cmds, "ShadowAtlas: clear static");
                 let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ShadowAtlas: clear static"),
@@ -1402,7 +1497,6 @@ impl RenderPass for ShadowAtlasPass {
             h.schedule_frame = self.schedule_frame;
             h.static_generation = hints.static_generation;
             h.material_epoch = self.material_refresh.epoch();
-            h.static_undrawn = !static_work;
             h.desired_matrices = Some(desired.clone());
             h.published_matrices = Some(data.shadow_matrices.clone());
             h.frozen_matrices = Some(if self.spread_enabled {
@@ -1444,7 +1538,6 @@ impl RenderPass for ShadowAtlasRetirePass {
             published,
             frozen,
             dirty_gens,
-            static_undrawn,
         ) = {
             let mut h = self.handoff.lock().unwrap();
             if h.selected.is_empty() && h.spread_swap.is_none() {
@@ -1461,7 +1554,6 @@ impl RenderPass for ShadowAtlasRetirePass {
                 h.published_matrices.clone(),
                 h.frozen_matrices.clone(),
                 h.per_caster_dirty_gen.clone(),
-                h.static_undrawn,
             )
         };
 
@@ -1520,12 +1612,7 @@ impl RenderPass for ShadowAtlasRetirePass {
                 } else {
                     0
                 };
-                let undrawn = if static_undrawn && svc.mode == ShadowFaceMode::InPlace {
-                    STATIC_UNDRAWN_BIT
-                } else {
-                    0
-                };
-                svc.face as u32 | ((svc.mode as u32) << 16) | sync | undrawn
+                svc.face as u32 | ((svc.mode as u32) << 16) | sync
             }));
             ctx.write_buffer(&self.retire_jobs, 0, bytemuck::cast_slice(&retire));
             self.retire_scratch = retire;
@@ -1636,6 +1723,87 @@ mod tests {
         assert_eq!(spread_slices(100, 100), 1);
         assert_eq!(spread_slices(101, 100), 2);
         assert_eq!(spread_slices(u64::MAX, 100), MAX_SPREAD_SLICES);
+    }
+
+    fn candidate(face: usize, state: FaceState, urgency: f32) -> Candidate {
+        Candidate {
+            face,
+            static_dirty: state.static_dirty,
+            opens_static: state.opens_static(),
+            spread: false,
+            holds: false,
+            need: state.need().expect("visited"),
+            urgency,
+        }
+    }
+
+    #[test]
+    fn a_face_opens_its_static_layer_only_when_the_cpu_knows_to() {
+        let idle = FaceState {
+            idle: true,
+            ..Default::default()
+        };
+        let lingering = FaceState {
+            lingering: true,
+            ..Default::default()
+        };
+        assert_eq!(FaceState::default().need(), None);
+        assert_eq!(idle.need(), Some(Need::Idle));
+        assert_eq!(lingering.need(), Some(Need::Lingering));
+        assert!(!idle.opens_static() && !lingering.opens_static());
+        for visited in [idle, lingering] {
+            let moved_caster = FaceState {
+                pending_bits: 1,
+                ..visited
+            };
+            assert_eq!(moved_caster.need(), Some(Need::Dirty));
+            assert!(!moved_caster.opens_static());
+            let moved_light = FaceState {
+                pending_bits: 3,
+                ..visited
+            };
+            assert_eq!(moved_light.need(), Some(Need::Dirty));
+            assert!(moved_light.opens_static());
+        }
+        let rebuilt = FaceState {
+            static_dirty: true,
+            ..Default::default()
+        };
+        let cascade = FaceState {
+            cascade_live: true,
+            ..Default::default()
+        };
+        for known in [rebuilt, cascade] {
+            assert_eq!(known.need(), Some(Need::Dirty));
+            assert!(known.opens_static());
+        }
+    }
+
+    #[test]
+    fn dirty_faces_come_before_clean_ones_however_urgent() {
+        let idle = FaceState {
+            idle: true,
+            ..Default::default()
+        };
+        let lingering = FaceState {
+            lingering: true,
+            ..idle
+        };
+        let dirty = FaceState {
+            pending_bits: 1,
+            ..lingering
+        };
+        // More clean faces than there are slots, all of them more urgent.
+        let clean = MAX_UNMETERED_FACES_PER_FRAME + 10;
+        let mut candidates: Vec<_> = (0..clean)
+            .map(|face| candidate(face, idle, 100.0 + face as f32))
+            .collect();
+        candidates.push(candidate(clean, lingering, 2.0));
+        candidates.push(candidate(clean + 1, dirty, 0.5));
+        candidates.push(candidate(clean + 2, dirty, 1.0));
+        rank(&mut candidates);
+        let faces: Vec<_> = candidates.iter().take(4).map(|c| c.face).collect();
+        assert_eq!(faces, [clean + 2, clean + 1, clean, clean - 1]);
     }
 
     #[test]
