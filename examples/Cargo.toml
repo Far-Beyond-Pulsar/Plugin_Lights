@@ -28,7 +28,6 @@ helio-pass-reference = { workspace = true }
 helio-mats = { workspace = true, features = ["host-rows"] }
 pulsar_scenedb = { workspace = true }
 scenedb-inspector-agent = { workspace = true, optional = true }
-image = { workspace = true, features = ["png", "jpeg"] }
 glam = { workspace = true }
 winit = { workspace = true }
 env_logger = { workspace = true }

@@ -36,12 +36,11 @@ gpu = [
 ]
 # `#[derive(SceneStore)]` checks the deriving crate's own `gpu` feature.
 # The asset pickers of this crate's path properties.
-editor = ["gpu", "dep:gpui-ce", "dep:ui", "dep:ui_common", "pulsar_reflection/prims-gpui"]
+editor = ["gpu", "dep:gpui-ce", "dep:ui", "pulsar_reflection/prims-gpui"]
 
 [dependencies]
 gpui-ce = { workspace = true, optional = true }
 ui = { workspace = true, optional = true }
-ui_common = { workspace = true, optional = true }
 # The level's clock that the time of day follows, and who may move it.
 pulsar_air = { workspace = true }
 pulsar_class = { workspace = true }

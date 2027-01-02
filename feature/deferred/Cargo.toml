@@ -5,13 +5,17 @@ edition = "2021"
 description = "Helio render pass: helio-pass-deferred-light"
 license = "MPL-2.0"
 
+[package.metadata.cargo-shear]
+# Named only by what the macros expand to.
+ignored = ["pulsar_reflection"]
+
 [features]
 default = ["gpu"]
 # `#[derive(SceneStore)]` checks the deriving crate's own `gpu` feature.
 gpu = []
 # A row component for standalone hosts (`host_rows`): examples and tests
 # enable it; engines derive the rows from their own components.
-host-rows = ["dep:helio-components", "dep:pulsar_scenedb_derive", "dep:serde_json"]
+host-rows = ["dep:helio-components", "dep:pulsar_scenedb_derive"]
 
 [dependencies]
 helio-light-api = { workspace = true }
@@ -24,8 +28,6 @@ bytemuck  = { workspace = true, features = ["derive"] }
 pulsar_scenedb = { workspace = true }
 helio-components = { workspace = true, optional = true }
 pulsar_scenedb_derive = { workspace = true, optional = true }
-# `#[derive(SceneStore)]` expands to `::serde_json`, `::wgpu` and reflection paths.
-serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 pollster = { workspace = true }
