@@ -4,8 +4,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use engine_backend::scene::SharedScene;
 use engine_backend::scene::lock::SceneLockExt as _;
+use engine_backend::scene::{SharedScene, pump_assets};
 use engine_backend::services::render_runtimes;
 use engine_backend::subsystems::render::helio_renderer::pipelines;
 use engine_backend::subsystems::render::helio_renderer::{
@@ -25,6 +25,9 @@ use crate::{BakedLightingComponent, LightingQuality, extract};
 const PATIENCE: Duration = Duration::from_secs(300);
 /// The frames are drawn for the paths traced beside them: as small as one
 /// draws.
+/// The frames a scene run here is drawn with nothing left to load before it
+/// is taken as loaded.
+const SETTLED: u32 = 8;
 const SIZE: u32 = 64;
 
 /// Where a bake is.
@@ -58,6 +61,25 @@ pub fn bake(
     quality: BakeQuality,
     mut go_on: impl FnMut(Stage) -> bool,
 ) -> Result<Option<LevelBake>, String> {
+    traced(scene, quality, false, &mut go_on)
+}
+
+/// [`bake`] of a scene nothing else runs, one a process loaded to bake it: it
+/// is stepped here, so that what it names loads.
+pub(crate) fn bake_alone(
+    scene: &SharedScene,
+    quality: BakeQuality,
+    mut go_on: impl FnMut(Stage) -> bool,
+) -> Result<Option<LevelBake>, String> {
+    traced(scene, quality, true, &mut go_on)
+}
+
+fn traced(
+    scene: &SharedScene,
+    quality: BakeQuality,
+    alone: bool,
+    go_on: &mut dyn FnMut(Stage) -> bool,
+) -> Result<Option<LevelBake>, String> {
     let (device, queue) = render_runtimes::global()
         .device()
         .ok_or("there is no graphics card to bake with")?;
@@ -68,8 +90,18 @@ pub fn bake(
         return Err("this graphics card does not trace rays, which a bake needs".into());
     }
     let mut tracer = Tracer::new(&device, &queue, scene, quality)?;
+    tracer.steps = alone;
     let mut since = Instant::now();
-    while scene.read_traced().world.asset_work_pending() {
+    // A scene run here asks for what it names only as it is stepped.
+    let mut quiet = if alone { SETTLED } else { 0 };
+    loop {
+        if scene.read_traced().world.asset_work_pending() {
+            quiet = if alone { SETTLED } else { 0 };
+        } else if quiet == 0 {
+            break;
+        } else {
+            quiet -= 1;
+        }
         if !go_on(Stage::Loading) {
             return Ok(None);
         }
@@ -129,6 +161,9 @@ pub fn bake(
 }
 
 struct Tracer {
+    /// Whether it steps the scene, which nothing else runs.
+    steps: bool,
+    scene: SharedScene,
     renderer: SceneRenderer,
     device: wgpu::Device,
     view: wgpu::TextureView,
@@ -174,6 +209,8 @@ impl Tracer {
         };
         let _drawing = render_runtimes::global().drawing();
         Ok(Self {
+            steps: false,
+            scene: scene.clone(),
             renderer: SceneRenderer::new(
                 Arc::new(device.clone()),
                 Arc::new(queue.clone()),
@@ -207,6 +244,10 @@ impl Tracer {
             blend: Default::default(),
             cuts: 0,
         };
+        if self.steps {
+            pump_assets(&self.scene);
+            self.renderer.step_scene(&mut self.scene.write_traced());
+        }
         let mut drawn = Ok(());
         {
             let _drawing = render_runtimes::global().drawing();

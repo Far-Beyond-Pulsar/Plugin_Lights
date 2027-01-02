@@ -105,7 +105,7 @@ mod tests {
     #[test]
     fn registers_its_builders() {
         let installed = pulsar_nebula::installed();
-        for id in ["bake.lightmap", "bake.probes"] {
+        for id in ["bake.lightmap", "bake.probes", "bake.level.light"] {
             let builder = installed.builders.iter().find(|b| b.builder.id == id);
             assert_eq!(
                 builder.map(|b| b.plugin.as_str()),

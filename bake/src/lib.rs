@@ -18,5 +18,7 @@ pub mod file;
 pub mod host_part;
 #[cfg(feature = "gpu")]
 pub mod loaded;
+#[cfg(feature = "gpu")]
+pub mod remote;
 
 pub use component::*;

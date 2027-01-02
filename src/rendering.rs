@@ -56,6 +56,9 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         new: || Box::new(BakedLightPart::default()),
     });
 
+    // The editor's bake of a level, as Nebula runs it, on an agent too.
+    p.add(lights_bake::remote::builder(p.origin()));
+
     // The project's `shadows` settings group.
     p.add(SettingsGroupRegistration {
         origin: p.origin(),

@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use editor_task_queue::{TaskContext, TaskDescription, TaskDuration, TaskId};
 use engine_backend::scene::{SceneWorldExt as _, SharedScene, attachments};
-use lights_bake::bake::{self, Stage};
+use lights_bake::bake::Stage;
 use lights_bake::file::{self, LevelBake};
 use lights_bake::loaded::BakedLight;
+use lights_bake::remote;
 use lights_bake::{BAKED_LIGHTING_CLASS_NAME, BakedLightingComponent, LightingQuality};
 use parking_lot::{Mutex, RwLock};
 use rust_i18n::t;
@@ -78,22 +79,25 @@ pub fn start(state: &SharedState) -> Result<(), String> {
             at: Status::Running(Stage::Loading),
         });
     }
-    let held = lights_bake::of(&editor.scene.world()).map(|(_, held)| bake::quality(held));
-    let quality = held.unwrap_or_else(|| {
+    let held = lights_bake::of(&editor.scene.world()).map(|(_, held)| held.clone());
+    let held = held.unwrap_or_else(|| {
         let new = BakedLightingComponent::default();
-        let quality = bake::quality(&new);
-        add(&mut editor, new);
-        quality
+        add(&mut editor, new.clone());
+        new
     });
+    let level = editor.scene.current_scene.clone();
     drop(editor);
     let state = state.clone();
     let task = editor_task_queue::global().submit(
         TaskDescription::new(t!("Bake.Task").to_string(), "bake", TaskDuration::Long),
         move |ctx| {
-            let baked = bake::bake(&scene, quality, |stage| {
-                say(&ctx, stage);
-                !ctx.is_cancelled()
+            let ctx = Arc::new(ctx);
+            let heard = ctx.clone();
+            let go_on = Box::new(move |stage| {
+                say(&heard, stage);
+                !heard.is_cancelled()
             });
+            let baked = remote::run(&scene, level.as_deref(), &held, go_on);
             let ended = baked.and_then(|baked| match baked {
                 Some(baked) => keep(&ctx, &state, baked),
                 None => Ok(false),

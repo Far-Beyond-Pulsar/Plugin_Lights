@@ -51,6 +51,9 @@ struct Tracing {
     copies: usize,
     /// Paths the whole takes.
     paths: u64,
+    /// Those of them the bake asked for: a batch is rounded up to whole
+    /// copies of its starts.
+    asked: u64,
 }
 
 const WAITING: u8 = 0;
@@ -175,7 +178,7 @@ impl BakeJob {
                 return;
             };
             let tracing = self.tracing.take().expect("seen above");
-            self.paths_done += tracing.paths;
+            self.paths_done += tracing.asked;
             self.read_back(&tracing, &image);
         }
         // A graph rebuilt meanwhile has a tracer of its own, which begins anew.
@@ -223,6 +226,7 @@ impl BakeJob {
             batch: index,
             copies,
             paths: rows.len() as u64 * each,
+            asked: own.len() as u64 * u64::from(paths),
         };
         let starts = PathStarts {
             origin,
