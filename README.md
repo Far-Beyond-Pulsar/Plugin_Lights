@@ -1,4 +1,27 @@
-# Plugin_Lights
+# Lights
+
+Light your levels with point, spot, directional and rectangular lights. Reflection captures give shiny surfaces their surroundings, and IES profiles shape a lamp like a real fitting.
+
+## Get started
+
+1. Choose **Create > Point Light**, **Spot Light**, **Directional Light** or **Rect Light**.
+2. Move and rotate the light in the viewport.
+3. Set its **Intensity** and **Color** in Properties.
+
+The default intensity of a directional light is high. The guide [Lighting and sky](https://github.com/Far-Beyond-Pulsar/docs/blob/main/public/docs/guides/game-dev/lighting-and-sky.md) shows good starting values.
+
+The plugin comes with Pulsar and is on by default, so there is nothing to add to your project. To turn it off for a project, add this to the project's `Pulsar.toml`:
+
+```toml
+[plugins]
+"pulsar.lights" = false
+```
+
+## What you need
+
+- The Pulsar editor.
+
+## For developers
 
 Lights and reflection captures: the light list, shadow views, the lighting models, IES profiles and light icons.
 
@@ -7,7 +30,7 @@ Lights and reflection captures: the light list, shadow views, the lighting model
 [Helio](https://github.com/Far-Beyond-Pulsar/Helio). Pulsar-Native vendors this repository as a git submodule
 at `plugins/vendor/lights`.
 
-## What it owns
+### What it owns
 
 The plugin brings everything about its kind: its data and methods, the contracts other plugins read, how it is
 drawn, its settings and its editor UI. The engine and Helio do not know it by name.
@@ -53,7 +76,7 @@ drawn, its settings and its editor UI. The engine and Helio do not know it by na
 - **Its examples and GPU tests** draw whole scenes, so they also use the plugins for meshes, materials and view icons.
   The plugin itself does not need them.
 
-## Render graph nodes
+### Render graph nodes
 
 Every pass the plugin's feature adds to the default pipeline is a node of `.rendergraph` assets, registered from its feature (`registrar.node`, so only while the plugin is enabled) with generated pins, an `Enabled` parameter and the default placement below. A graph naming one while `pulsar.lights` is disabled fails validation with the plugin named. Test: `tests/graph_node.rs`; see Pulsar-Native's `docs/public/docs/engine-dev/rendering/render-graph.md` ("Plugin nodes").
 
@@ -67,7 +90,7 @@ Every pass the plugin's feature adds to the default pipeline is a node of `.rend
 | `helio.pass.lights_direct` | Lights: Direct Light | Lighting Inputs slot, order 1; the primary view only |
 | `helio.pass.deferred_light` | Lighting: Deferred | the deferred model's point `lighting.model.deferred` |
 
-## Building and testing
+### Building and testing
 
 Like [Plugin_Physics](https://github.com/Far-Beyond-Pulsar/Plugin_Physics), this plugin's crates are members
 of Pulsar-Native's workspace: their dependencies are `workspace = true`, and
@@ -91,7 +114,7 @@ dependency-first: merge here, re-pin `plugins/vendor/lights` in Pulsar-Native to
 this repository's `main`, then merge the Pulsar-Native PR (Pulsar-Native's
 `docs/public/docs/engine-dev/foundations/crates.md`, "Submodule pins").
 
-## Architecture
+### Architecture
 
 - [Every object kind is a plugin](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/plugin-migration.md): the
   rule, what Helio is, the plugin table and the "As built" notes of each
@@ -107,6 +130,6 @@ History before 2026-11-02 (when the plugin moved into Pulsar-Native) is in
 Helio's repository; this repository's history starts with that move
 (`git subtree split` of `plugins/vendor/lights`).
 
-## License
+### License
 
 MPL-2.0, as the rest of Pulsar (`LICENSE`).
