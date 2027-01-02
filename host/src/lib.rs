@@ -26,7 +26,8 @@ pub use pulsar_nebula::{ByteStore, DirStore};
 
 /// The lights' Helio features: the shadow views, the light binning, the
 /// light sampler, deferred lighting, the direct pass, the denoiser of its
-/// signals, the billboards and baked light.
+/// signals, the billboards, baked light and the reference path tracer the
+/// examples and tests judge the lighting against.
 pub fn features() -> helio_feature_api::FeatureSet {
     helio_feature_api::FeatureSet::new()
         .with(helio_pass_shadow_matrix::ShadowViewsFeature)
@@ -36,6 +37,7 @@ pub fn features() -> helio_feature_api::FeatureSet {
         .with(helio_pass_light_direct::DirectLightFeature)
         .with(helio_pass_denoise::DenoiseFeature)
         .with(helio_pass_baked_light::BakedLightingFeature)
+        .with(helio_pass_reference::ReferenceFeature)
         .with(helio_pass_billboard::BillboardFeature::new(vec![
             helio_pass_billboard::IconImage {
                 rows: helio_pass_billboard::BILLBOARD_INSTANCES.name(),
